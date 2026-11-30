@@ -46,6 +46,9 @@ const COMPACT_KEY: &str = "slskr-transfers-compact";
 enum Category {
     Active,
     Queued,
+    /// Queued until a set time: a failed download waiting to be retried, or an upload to
+    /// a user held after repeated failures.
+    Retrying,
     Succeeded,
     Failed,
     Cancelled,
@@ -69,15 +72,17 @@ enum Filter {
     All,
     Active,
     Queued,
+    Retrying,
     Completed,
     Failed,
 }
 
 impl Filter {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::All,
         Self::Active,
         Self::Queued,
+        Self::Retrying,
         Self::Completed,
         Self::Failed,
     ];
@@ -87,6 +92,7 @@ impl Filter {
             Self::All => "all",
             Self::Active => "active",
             Self::Queued => "queued",
+            Self::Retrying => "retrying",
             Self::Completed => "completed",
             Self::Failed => "failed",
         }
@@ -97,6 +103,7 @@ impl Filter {
             Self::All => "All",
             Self::Active => "Active",
             Self::Queued => "Queued",
+            Self::Retrying => "Retrying",
             Self::Completed => "Completed",
             Self::Failed => "Failed",
         }
@@ -107,7 +114,7 @@ impl Filter {
     /// finished stay listed next to the rest.
     fn completed(self) -> CompletedFilter {
         match self {
-            Self::All | Self::Active | Self::Queued => CompletedFilter::All,
+            Self::All | Self::Active | Self::Queued | Self::Retrying => CompletedFilter::All,
             Self::Completed => CompletedFilter::Succeeded,
             Self::Failed => CompletedFilter::Failed,
         }
@@ -118,6 +125,7 @@ impl Filter {
             Self::All => true,
             Self::Active => category == Category::Active,
             Self::Queued => category == Category::Queued,
+            Self::Retrying => category == Category::Retrying,
             Self::Completed => category == Category::Succeeded,
             Self::Failed => matches!(category, Category::Failed | Category::Cancelled),
         }
@@ -127,7 +135,7 @@ impl Filter {
     /// listed with all of their loaded files, so an album being transferred keeps its
     /// shape instead of each file appearing when it starts and leaving when it ends.
     fn by_user(self) -> bool {
-        matches!(self, Self::Active | Self::Queued)
+        matches!(self, Self::Active | Self::Queued | Self::Retrying)
     }
 }
 
@@ -142,6 +150,10 @@ pub(crate) struct Entry {
     size: u64,
     state: State,
     removed: bool,
+    /// When a queued transfer is next tried, if it waits for a set time.
+    retry_at: Option<Timestamp>,
+    ended_at: Option<Timestamp>,
+    error: Option<String>,
     /// Lower-case `username\nfilename` for the text filter.
     haystack: String,
 }
@@ -156,12 +168,18 @@ impl Entry {
             size: file.size,
             state: file.state,
             removed: file.removed,
+            retry_at: file.next_attempt_at,
+            ended_at: file.ended_at,
+            error: file.error.clone(),
             haystack: format!("{}\n{}", file.username, file.filename).to_lowercase(),
         }
     }
 
     fn category(&self) -> Category {
-        Category::of(self.state)
+        match Category::of(self.state) {
+            Category::Queued if self.retry_at.is_some() => Category::Retrying,
+            category => category,
+        }
     }
 
     fn matches(&self, file: &Transfer) -> bool {
@@ -172,6 +190,9 @@ impl Entry {
             && self.size == file.size
             && self.state == file.state
             && self.removed == file.removed
+            && self.retry_at == file.next_attempt_at
+            && self.ended_at == file.ended_at
+            && self.error == file.error
     }
 }
 
@@ -209,6 +230,7 @@ struct Counts {
     bytes: u64,
     active: usize,
     queued: usize,
+    retrying: usize,
     succeeded: usize,
     failed: usize,
     cancelled: usize,
@@ -220,6 +242,7 @@ impl Counts {
         self.bytes = self.bytes.saturating_add(other.bytes);
         self.active += other.active;
         self.queued += other.queued;
+        self.retrying += other.retrying;
         self.succeeded += other.succeeded;
         self.failed += other.failed;
         self.cancelled += other.cancelled;
@@ -234,6 +257,7 @@ impl Counts {
         match entry.category() {
             Category::Active => self.active += 1,
             Category::Queued => self.queued += 1,
+            Category::Retrying => self.retrying += 1,
             Category::Succeeded => self.succeeded += 1,
             Category::Failed => self.failed += 1,
             Category::Cancelled => self.cancelled += 1,
@@ -261,6 +285,10 @@ struct UserLayout {
     username: String,
     directories: Vec<DirLayout>,
     counts: Counts,
+    /// The earliest time a listed file waits for (see [`Category::Retrying`]).
+    retry_at: Option<Timestamp>,
+    /// The error of the listed file that failed last.
+    last_error: Option<(Timestamp, String)>,
 }
 
 fn directory_of(filename: &str) -> &str {
@@ -299,12 +327,28 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
                     username: entry.username.clone(),
                     directories: Vec::new(),
                     counts: Counts::default(),
+                    retry_at: None,
+                    last_error: None,
                 });
                 users.len() - 1
             });
         let directory = directory_of(&entry.filename);
         let layout = &mut users[user];
         layout.counts.add(entry);
+        if !entry.removed {
+            if entry.category() == Category::Retrying {
+                layout.retry_at = layout.retry_at.min(entry.retry_at).or(entry.retry_at);
+            }
+            if let (Some(ended), Some(error)) = (entry.ended_at, &entry.error)
+                && entry.category() == Category::Failed
+                && layout
+                    .last_error
+                    .as_ref()
+                    .is_none_or(|(last, _)| *last < ended)
+            {
+                layout.last_error = Some((ended, error.clone()));
+            }
+        }
         let position = *dir_positions.entry((user, directory)).or_insert_with(|| {
             layout.directories.push(DirLayout {
                 directory: directory.to_owned(),
@@ -501,7 +545,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             Filter::All => c.succeeded + c.failed + c.cancelled,
             Filter::Completed => c.succeeded,
             Filter::Failed => c.failed + c.cancelled,
-            Filter::Active | Filter::Queued => 0,
+            Filter::Active | Filter::Queued | Filter::Retrying => 0,
         });
         u32::try_from(completed)
             .unwrap_or(u32::MAX)
@@ -771,7 +815,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let compact = util::stored_flag(COMPACT_KEY);
     let busy = Signal::derive(move || working.with(Option::is_some));
     let has_failed = Signal::derive(move || counts.with(|counts| counts.failed > 0));
-    let has_open = Signal::derive(move || counts.with(|c| c.active + c.queued > 0));
+    let has_open = Signal::derive(move || counts.with(|c| c.active + c.queued + c.retrying > 0));
     let has_completed =
         Signal::derive(move || counts.with(|c| c.succeeded + c.failed + c.cancelled > 0));
     let header_actions = move || {
@@ -858,6 +902,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                                 Filter::All => c.files,
                                 Filter::Active => c.active,
                                 Filter::Queued => c.queued,
+                                Filter::Retrying => c.retrying,
                                 Filter::Completed => c.succeeded,
                                 Filter::Failed => c.failed + c.cancelled,
                             });
@@ -1155,6 +1200,9 @@ mod tests {
             size: 10,
             state,
             removed: false,
+            retry_at: None,
+            ended_at: None,
+            error: None,
             haystack: format!("{username}\n{filename}").to_lowercase(),
         }
     }
@@ -1247,6 +1295,43 @@ mod tests {
         assert_eq!(
             rows(&build_layout(&index, Filter::Active, "b.mp3")),
             vec![row("bob", "@@a\\Dir", &["2"])]
+        );
+    }
+
+    #[test]
+    fn queued_files_with_a_retry_time_are_retrying_and_show_why() {
+        let at = |seconds: i64| Timestamp::from_second(seconds).unwrap();
+        let held = |id: &str, retry: i64| Entry {
+            retry_at: Some(at(retry)),
+            ..entry(id, "dave", "@@d\\a.flac", State::QueuedLocally)
+        };
+        let failed = |id: &str, ended: i64, error: &str| Entry {
+            ended_at: Some(at(ended)),
+            error: Some(error.into()),
+            ..entry(id, "dave", "@@d\\a.flac", State::Rejected)
+        };
+        let index = [
+            failed("1", 10, "older"),
+            failed("2", 20, "User was offline"),
+            held("3", 300),
+            held("4", 200),
+            entry("5", "carol", "@@z\\q.flac", State::QueuedLocally),
+        ];
+        assert!(
+            build_layout(&index, Filter::Queued, "")
+                .iter()
+                .all(|user| user.username == "carol")
+        );
+        let layout = build_layout(&index, Filter::Retrying, "");
+        assert_eq!(
+            rows(&layout),
+            vec![row("dave", "@@d", &["1", "2", "3", "4"])]
+        );
+        assert_eq!(layout[0].counts.retrying, 2);
+        assert_eq!(layout[0].retry_at, Some(at(200)));
+        assert_eq!(
+            layout[0].last_error,
+            Some((at(20), "User was offline".to_owned()))
         );
     }
 }

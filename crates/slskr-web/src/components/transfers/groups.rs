@@ -300,6 +300,7 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
                     <span class="transfer-group__totals muted text-xs tabular">
                         {move || user.with(|user| user.as_ref().map(totals))}
                     </span>
+                    {move || user.with(|user| user.as_ref().and_then(|user| retry_note(user, page.now.get())))}
                 </div>
                 <div class="cluster transfer-group__badges">
                     {move || user.with(|user| user.as_ref().map(group_badges))}
@@ -355,6 +356,20 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
     }
 }
 
+/// For a user with files waiting to be retried: when the next try is, and why the last
+/// one failed.
+fn retry_note(user: &UserLayout, now: Timestamp) -> Option<impl IntoView + use<>> {
+    let at = user.retry_at?;
+    let mut note = format!("Next try {}", util::relative_time(at, now));
+    if let Some((_, error)) = &user.last_error {
+        note.push_str(" · last failed: ");
+        note.push_str(error);
+    }
+    Some(
+        view! { <span class="transfer-group__totals muted text-xs" title=date(Some(at))>{note}</span> },
+    )
+}
+
 fn totals(user: &UserLayout) -> String {
     let counts = user.counts;
     let folders = user.directories.len();
@@ -374,6 +389,13 @@ fn folder_status(counts: Counts) -> impl IntoView + use<> {
     let states = [
         (counts.active, "primary", "activity", "Active", "active"),
         (counts.queued, "warning", "clock", "Queued", "queued"),
+        (
+            counts.retrying,
+            "purple",
+            "rotate-cw",
+            "Retrying",
+            "retrying",
+        ),
         (counts.failed, "danger", "circle-alert", "Failed", "failed"),
         (counts.cancelled, "outline", "ban", "Cancelled", "cancelled"),
         (
@@ -406,6 +428,7 @@ fn group_badges(user: &UserLayout) -> impl IntoView + use<> {
     for (count, variant, label) in [
         (counts.active, "primary", "active"),
         (counts.queued, "warning", "queued"),
+        (counts.retrying, "purple", "retrying"),
         (counts.failed, "danger", "failed"),
     ] {
         if count > 0 {
@@ -525,6 +548,7 @@ pub(super) fn state_badge(state: State) -> (&'static str, &'static str) {
         Category::Active if state == State::Requested => ("neutral", "clock"),
         Category::Active => ("primary", "activity"),
         Category::Queued => ("warning", "clock"),
+        Category::Retrying => ("purple", "rotate-cw"),
         Category::Succeeded => ("success", "circle-check"),
         Category::Cancelled => ("outline", "ban"),
         Category::Failed => ("danger", "circle-alert"),
@@ -746,6 +770,9 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
 
 fn waiting_note(file: &Transfer, refreshed: Option<u32>, now: Timestamp) -> String {
     let place = file.place_in_queue.or(refreshed).filter(|place| *place > 0);
+    if let Some(at) = file.next_attempt_at.filter(|_| file.state.is_queued()) {
+        return format!("Next try {}", util::relative_time(at, now));
+    }
     let mut note = match (file.state, place) {
         (_, Some(place)) => format!("#{place} in queue"),
         (State::QueuedRemotely, None) => "Waiting in the peer's queue".to_owned(),

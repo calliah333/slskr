@@ -165,7 +165,7 @@ pub struct Transfer {
     pub error: Option<String>,
     #[serde(default)]
     pub attempts: u32,
-    /// When a failed download is retried.
+    /// When a failed download is retried, or a held upload may start.
     #[serde(default)]
     pub next_attempt_at: Option<Timestamp>,
     /// Removed from the transfer list (kept for reports).

@@ -15,6 +15,7 @@
 //! A user whose uploads fail [`FREE_USER_FAILURES`] times in a row, across all their
 //! files, with no success between, is held the same way as a whole: the queue starts
 //! none of their files until the delay has passed, then one, and a success clears it.
+//! Their queued files show the end of the hold as `next_attempt_at`.
 //! Peers that went offline, whose client hangs, or that abort every file would otherwise
 //! fail each queued file in turn (two free failures per file of a 16-track album is 32
 //! errors in a minute). On two days of live logs this would have avoided about 60% of
@@ -29,9 +30,16 @@
 //! refusals, timeouts, connections dropped mid-file and failures reading the file here
 //! never count, and any successful upload to the user clears every count.
 //! [`UploadBackoff::looping_files`] counts a user's looping files.
+//!
+//! A peer refuses an upload as "Cancelled" when it no longer has that download (Soulseek.NET
+//! and slskd do). After [`DROP_AFTER_REFUSALS`] such refusals with no success between,
+//! the peer has evidently dropped the rest of its queue too:
+//! [`UploadBackoff::refused`] says so, and the caller cancels the user's other queued
+//! files instead of offering them one per hold.
 
 use std::{collections::HashMap, time::Duration};
 
+use jiff::Timestamp;
 use slskr_types::transfers::{Transfer, TransferState};
 use tokio::time::Instant;
 
@@ -47,6 +55,8 @@ const FORGET_AFTER: Duration = Duration::from_hours(6);
 pub(super) const LOOP_FAILURES: u32 = 20;
 /// How long a file must have been aborted without a success for the user to count as looping.
 pub(super) const LOOP_DURATION: Duration = Duration::from_hours(24);
+/// "Cancelled" refusals, with no success between, after which the rest of a user's queue is dropped.
+const DROP_AFTER_REFUSALS: u32 = 3;
 
 struct Strikes {
     failures: u32,
@@ -64,6 +74,10 @@ struct Strikes {
 struct Streak {
     failures: u32,
     last: Instant,
+    /// `last` on the wall clock, for the time shown to users.
+    last_at: Timestamp,
+    /// "Cancelled" refusals since the last success (see [`DROP_AFTER_REFUSALS`]).
+    refusals: u32,
 }
 
 #[derive(Default)]
@@ -87,10 +101,41 @@ impl UploadBackoff {
         remaining(backoff(streak.failures, FREE_USER_FAILURES)?, streak.last)
     }
 
+    /// When the hold on `username` ends, if they are held.
+    pub(super) fn user_held_until(&self, username: &str) -> Option<Timestamp> {
+        let streak = self.users.get(username)?;
+        self.user_delay(username)?;
+        streak
+            .last_at
+            .checked_add(backoff(streak.failures, FREE_USER_FAILURES)?)
+            .ok()
+    }
+
+    /// Whether `username` refused enough uploads in a row as "Cancelled" that their other
+    /// queued files should be dropped; if so, starts the count again.
+    pub(super) fn refused(&mut self, username: &str) -> bool {
+        let Some(streak) = self.users.get_mut(username) else {
+            return false;
+        };
+        let due = streak.refusals >= DROP_AFTER_REFUSALS;
+        if due {
+            streak.refusals = 0;
+        }
+        due
+    }
+
     /// Records how an upload ended; `offset` is where the peer asked it to start,
-    /// `aborted` whether the peer accepted the upload and then dropped it, and `local`
-    /// whether it failed on this side.
-    pub(super) fn record(&mut self, t: &Transfer, offset: u64, aborted: bool, local: bool) {
+    /// `aborted` whether the peer accepted the upload and then dropped it, `local`
+    /// whether it failed on this side, and `dropped` whether the peer refused it as
+    /// "Cancelled".
+    pub(super) fn record(
+        &mut self,
+        t: &Transfer,
+        offset: u64,
+        aborted: bool,
+        local: bool,
+        dropped: bool,
+    ) {
         let key = (t.username.clone(), t.filename.clone());
         match t.state {
             TransferState::Succeeded => {
@@ -113,7 +158,12 @@ impl UploadBackoff {
                 let streak = self.users.entry(t.username.clone()).or_insert(Streak {
                     failures: 0,
                     last: Instant::now(),
+                    last_at: Timestamp::now(),
+                    refusals: 0,
                 });
+                if dropped {
+                    streak.refusals = streak.refusals.saturating_add(1);
+                }
                 let strikes = self.files.entry(key).or_insert(Strikes {
                     failures: 0,
                     aborts: 0,
@@ -131,6 +181,7 @@ impl UploadBackoff {
                 }
                 streak.failures = streak.failures.saturating_add(1);
                 streak.last = Instant::now();
+                streak.last_at = Timestamp::now();
                 strikes.failures = strikes.failures.saturating_add(1);
                 if aborted {
                     strikes.aborts = strikes.aborts.saturating_add(1);
@@ -209,7 +260,7 @@ mod tests {
             super::super::new_transfer(TransferDirection::Upload, USER, FILE.into(), 100, None);
         t.state = state;
         t.bytes_transferred = offset + bytes;
-        backoff.record(&t, offset, true, false);
+        backoff.record(&t, offset, true, false, false);
     }
 
     #[test]
@@ -276,7 +327,7 @@ mod tests {
             let mut t =
                 super::super::new_transfer(TransferDirection::Upload, USER, file.into(), 100, None);
             t.state = state;
-            backoff.record(&t, 0, aborted, false);
+            backoff.record(&t, 0, aborted, false, false);
         };
         for _ in 0..LOOP_FAILURES {
             end(&mut backoff, "a", TransferState::Errored, true);
@@ -307,7 +358,7 @@ mod tests {
             let mut t =
                 super::super::new_transfer(TransferDirection::Upload, USER, file.into(), 100, None);
             t.state = state;
-            backoff.record(&t, 0, false, local);
+            backoff.record(&t, 0, false, local, false);
         };
         for n in 0..FREE_USER_FAILURES - 1 {
             end(
@@ -330,5 +381,55 @@ mod tests {
         assert_eq!(backoff.user_delay(USER), Some(Duration::from_secs(120)));
         end(&mut backoff, "w", TransferState::Succeeded, false);
         assert_eq!(backoff.user_delay(USER), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_user_shows_when_the_hold_ends() {
+        let mut backoff = UploadBackoff::default();
+        assert_eq!(backoff.user_held_until(USER), None);
+        for n in 0..FREE_USER_FAILURES {
+            let mut t = super::super::new_transfer(
+                TransferDirection::Upload,
+                USER,
+                format!("f{n}"),
+                100,
+                None,
+            );
+            t.state = TransferState::Errored;
+            backoff.record(&t, 0, false, false, false);
+        }
+        let until = backoff.user_held_until(USER).expect("held");
+        let last = backoff.users[USER].last_at;
+        assert_eq!(until, last.checked_add(BASE_DELAY).unwrap());
+        tokio::time::advance(BASE_DELAY).await;
+        assert_eq!(backoff.user_held_until(USER), None);
+    }
+
+    #[test]
+    fn cancelled_refusals_without_a_success_drop_the_queue_once() {
+        let mut backoff = UploadBackoff::default();
+        let end = |backoff: &mut UploadBackoff, state: TransferState, dropped: bool| {
+            let mut t =
+                super::super::new_transfer(TransferDirection::Upload, USER, FILE.into(), 100, None);
+            t.state = state;
+            backoff.record(&t, 0, false, false, dropped);
+        };
+        for _ in 0..DROP_AFTER_REFUSALS - 1 {
+            end(&mut backoff, TransferState::Rejected, true);
+            // Other failures neither count nor reset the count.
+            end(&mut backoff, TransferState::Errored, false);
+        }
+        assert!(!backoff.refused(USER));
+        end(&mut backoff, TransferState::Rejected, true);
+        assert!(backoff.refused(USER));
+        assert!(!backoff.refused(USER), "the count starts again");
+
+        for _ in 0..DROP_AFTER_REFUSALS - 1 {
+            end(&mut backoff, TransferState::Rejected, true);
+        }
+        end(&mut backoff, TransferState::Succeeded, false);
+        end(&mut backoff, TransferState::Rejected, true);
+        assert!(!backoff.refused(USER), "a success clears the count");
+        assert!(!backoff.refused("other"));
     }
 }

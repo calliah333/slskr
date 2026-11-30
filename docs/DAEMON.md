@@ -357,9 +357,13 @@ seconds. A success, or a failure that resumed past the furthest byte reached, re
 records are kept in memory and forgotten after 6 h without a failure. A user whose
 uploads fail five times in a row across files, with no success, is held as a whole:
 `UploadQueue::dispatch` skips them for 1 min, doubling to 1 h, and the progress tick
-runs it again when the hold ends. Offline peers, hung clients and peers that abort every
-file otherwise fail each queued file in turn. Failures on this side (`local_failure`)
-count for neither.
+runs it again when the hold ends; their queued files carry the end of the hold as
+`next_attempt_at` (`Runtime::show_user_holds`). Offline peers, hung clients and peers
+that abort every file otherwise fail each queued file in turn. Failures on this side
+(`local_failure`) count for neither. A peer refuses an upload as `Cancelled` when it no
+longer has that download; after three such refusals with no success between, the
+user's other queued uploads are cancelled at once (`Runtime::drop_queued_uploads`, error
+"The user no longer wants this file") instead of being offered one per hold.
 
 Queued uploads are stored in groups (`transfers/inserts.rs`): a peer queues a folder as
 one request per file, so each new upload joins a queue and one writer task stores all

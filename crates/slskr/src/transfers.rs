@@ -105,6 +105,11 @@ struct Active {
     endpoint: Option<SocketAddr>,
     stored: bool,
     user_cancelled: bool,
+    /// `transfer.next_attempt_at` is the end of a hold on the whole user (see
+    /// [`Runtime::show_user_holds`]).
+    user_held: bool,
+    /// Cancelled because the peer refused other files as no longer wanted.
+    dropped: bool,
     /// A change other than byte progress waits to be persisted (on the next flush).
     dirty: bool,
     /// Byte progress waits to be persisted (every [`PROGRESS_PERSIST_INTERVAL`]).
@@ -142,6 +147,72 @@ impl Runtime {
             uploads, backoff, ..
         } = self;
         uploads.dispatch(users, cfg, slots, |user| backoff.user_delay(user));
+        self.show_user_holds();
+    }
+
+    /// Cancels the queued uploads of `username`, who refused several files as no longer
+    /// wanted (see [`backoff`]). Files already being sent are left to finish.
+    fn drop_queued_uploads(&mut self, username: &str) {
+        let mut dropped = 0;
+        for entry in self.active.values_mut() {
+            let t = &entry.transfer;
+            if t.direction == TransferDirection::Upload
+                && t.username == username
+                && t.state.is_queued()
+                && !entry.cancel.is_cancelled()
+            {
+                entry.dropped = true;
+                entry.cancel.cancel();
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            tracing::info!(
+                %username,
+                dropped,
+                "cancelled queued uploads: the user refused several as no longer wanted"
+            );
+        }
+    }
+
+    /// Sets `next_attempt_at` on the queued uploads of held users to when the hold ends,
+    /// and clears it once it has. A file's own hold (see
+    /// [`TransferService::hold_failing_upload`]) is left alone unless the user's is later.
+    fn show_user_holds(&mut self) {
+        let Runtime {
+            active, backoff, ..
+        } = self;
+        let mut holds = HashMap::<String, Option<Timestamp>>::new();
+        for entry in active.values_mut() {
+            let t = &entry.transfer;
+            if t.direction != TransferDirection::Upload || !t.state.is_queued() {
+                continue;
+            }
+            let until = match holds.get(&t.username) {
+                Some(until) => *until,
+                None => {
+                    let until = backoff.user_held_until(&t.username);
+                    holds.insert(t.username.clone(), until);
+                    until
+                }
+            };
+            match until {
+                Some(until)
+                    if t.next_attempt_at.is_none_or(|at| at < until)
+                        || entry.user_held && t.next_attempt_at != Some(until) =>
+                {
+                    entry.transfer.next_attempt_at = Some(until);
+                    entry.user_held = true;
+                    entry.touch();
+                }
+                None if entry.user_held => {
+                    entry.transfer.next_attempt_at = None;
+                    entry.user_held = false;
+                    entry.touch();
+                }
+                _ => {}
+            }
+        }
     }
 
     fn has(&self, direction: TransferDirection, username: &str, filename: &str) -> bool {
@@ -186,6 +257,8 @@ impl Runtime {
                 stored,
                 done: CancellationToken::new(),
                 user_cancelled: false,
+                user_held: false,
+                dropped: false,
                 dirty: false,
                 progress: false,
                 persisted_at: Instant::now(),
@@ -712,6 +785,7 @@ impl TransferService {
             };
             if let Some(entry) = runtime.active.get_mut(&t.id) {
                 entry.transfer.next_attempt_at = Timestamp::now().checked_add(delay).ok();
+                entry.user_held = false;
                 entry.touch();
             }
             delay
@@ -727,6 +801,7 @@ impl TransferService {
         crate::profiling::UPLOADS_HOLDING.add(-1);
         if let Some(entry) = self.runtime().active.get_mut(&t.id) {
             entry.transfer.next_attempt_at = None;
+            entry.user_held = false;
             entry.touch();
         }
     }
@@ -1158,6 +1233,9 @@ impl TransferService {
             let aborted = peer_aborted(t.state, &result);
             let (disposition, reason) = match &result {
                 Ok(_) => (TransferState::Succeeded, None),
+                Err(Error::Cancelled) if entry.dropped => {
+                    (TransferState::Cancelled, Some(DROPPED_ERROR.to_owned()))
+                }
                 Err(error) => (failure_state(error), Some(error_text(error))),
             };
             t.state = disposition;
@@ -1172,9 +1250,16 @@ impl TransferService {
             if transfer.direction == TransferDirection::Upload {
                 runtime.uploads.release(id);
                 runtime.history.record(&transfer);
-                runtime
-                    .backoff
-                    .record(&transfer, offset, aborted, local_failure(&result));
+                runtime.backoff.record(
+                    &transfer,
+                    offset,
+                    aborted,
+                    local_failure(&result),
+                    peer_dropped(&result),
+                );
+                if runtime.backoff.refused(&transfer.username) {
+                    runtime.drop_queued_uploads(&transfer.username);
+                }
                 runtime.dispatch_uploads(&self.0.users, &cfg, self.upload_slots(&cfg));
             }
             let completed = &mut runtime.completed[direction_index(transfer.direction)];
@@ -1632,6 +1717,15 @@ fn peer_aborted(prior: TransferState, result: &soulseek::Result<PathBuf>) -> boo
     )
 }
 
+/// Whether the peer refused an upload as "Cancelled": it no longer has that download.
+fn peer_dropped(result: &soulseek::Result<PathBuf>) -> bool {
+    matches!(result, Err(Error::TransferRejected(reason)) if reason.eq_ignore_ascii_case("Cancelled"))
+}
+
+/// The error of a queued upload cancelled because the peer refused others as no longer
+/// wanted (see [`Runtime::drop_queued_uploads`]).
+const DROPPED_ERROR: &str = "The user no longer wants this file";
+
 /// How the client words a peer closing the file connection before the resume offset
 /// (`soulseek::client::transfers::stream::upload`).
 const UPLOAD_OFFSET_FAILURE: &str = "Could not read the upload resume offset";
@@ -1721,6 +1815,61 @@ mod tests {
         runtime.remove(&second_id);
         assert!(!runtime.has(TransferDirection::Upload, "peer", file));
         assert!(runtime.files[direction_index(TransferDirection::Upload)].is_empty());
+    }
+
+    #[test]
+    fn refusals_drop_the_queue_and_holds_show_on_queued_files() {
+        let mut runtime = Runtime::default();
+        let mut ids = Vec::new();
+        for (file, state) in [
+            ("queued", TransferState::QueuedLocally),
+            ("sending", TransferState::InProgress),
+        ] {
+            let mut t = upload(file);
+            t.state = state;
+            ids.push(t.id.clone());
+            runtime.insert(t, CancellationToken::new(), None, true);
+        }
+        let entry = |runtime: &Runtime, i: usize| {
+            let e = &runtime.active[&ids[i]];
+            (
+                e.transfer.next_attempt_at,
+                e.cancel.is_cancelled(),
+                e.dropped,
+            )
+        };
+
+        // Five refusals hold the user; the queued file shows when the hold ends.
+        let refused = Err(Error::TransferRejected("Cancelled".into()));
+        assert!(peer_dropped(&refused));
+        assert!(!peer_dropped(&Err(Error::TransferRejected(
+            "Queued".into()
+        ))));
+        for n in 0..5 {
+            let mut t = upload(&format!("gone{n}"));
+            t.state = TransferState::Rejected;
+            runtime.backoff.record(&t, 0, false, false, n < 2);
+        }
+        runtime.show_user_holds();
+        let until = runtime.backoff.user_held_until("peer");
+        assert!(until.is_some());
+        assert_eq!(entry(&runtime, 0), (until, false, false));
+        assert_eq!(entry(&runtime, 1), (None, false, false), "not queued");
+
+        // The third refusal drops the queued file but not the one being sent.
+        assert!(!runtime.backoff.refused("peer"));
+        let mut t = upload("gone");
+        t.state = TransferState::Rejected;
+        runtime.backoff.record(&t, 0, false, false, true);
+        assert!(runtime.backoff.refused("peer"));
+        runtime.drop_queued_uploads("peer");
+        assert!(entry(&runtime, 0).1 && entry(&runtime, 0).2);
+        assert_eq!(entry(&runtime, 1), (None, false, false));
+
+        // Once the hold is gone, so is the time shown.
+        runtime.backoff.forget("peer");
+        runtime.show_user_holds();
+        assert_eq!(entry(&runtime, 0).0, None);
     }
 
     /// The `transfer_updated` batches of the published events (other events fail).
