@@ -102,11 +102,12 @@ impl Filter {
         }
     }
 
-    /// Which completed transfers the daemon pages through for this filter.
+    /// Which completed transfers the daemon pages through for this filter. Active and
+    /// Queued load the newest page of all of them, so the files their users just
+    /// finished stay listed next to the rest.
     fn completed(self) -> CompletedFilter {
         match self {
-            Self::All => CompletedFilter::All,
-            Self::Active | Self::Queued => CompletedFilter::None,
+            Self::All | Self::Active | Self::Queued => CompletedFilter::All,
             Self::Completed => CompletedFilter::Succeeded,
             Self::Failed => CompletedFilter::Failed,
         }
@@ -120,6 +121,13 @@ impl Filter {
             Self::Completed => category == Category::Succeeded,
             Self::Failed => matches!(category, Category::Failed | Category::Cancelled),
         }
+    }
+
+    /// Whether the filter picks users rather than files: a user with a matching file is
+    /// listed with all of their loaded files, so an album being transferred keeps its
+    /// shape instead of each file appearing when it starts and leaving when it ends.
+    fn by_user(self) -> bool {
+        matches!(self, Self::Active | Self::Queued)
     }
 }
 
@@ -269,10 +277,19 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
     let mut user_positions = HashMap::<&str, usize>::new();
     let mut dir_positions = HashMap::<(usize, &str), usize>::new();
     let mut names = HashMap::<&str, &str>::new();
+    let picked = filter.by_user().then(|| {
+        index
+            .iter()
+            .filter(|entry| !entry.removed && filter.matches(entry.category()))
+            .map(|entry| entry.username.as_str())
+            .collect::<HashSet<_>>()
+    });
     for entry in index {
-        if !filter.matches(entry.category())
-            || (!query.is_empty() && !entry.haystack.contains(&query))
-        {
+        let shown = match &picked {
+            Some(users) => users.contains(entry.username.as_str()),
+            None => filter.matches(entry.category()),
+        };
+        if !shown || (!query.is_empty() && !entry.haystack.contains(&query)) {
             continue;
         }
         let user = *user_positions
@@ -1206,5 +1223,32 @@ mod tests {
             vec![row("alice", "@@x", &["2"])]
         );
         assert!(build_layout(&index, Filter::Queued, "").is_empty());
+    }
+
+    #[test]
+    fn active_and_queued_list_whole_users() {
+        let index = [
+            entry("1", "bob", "@@a\\Dir\\a.mp3", State::Succeeded),
+            entry("2", "bob", "@@a\\Dir\\b.mp3", State::InProgress),
+            entry("3", "bob", "@@a\\Dir\\c.mp3", State::QueuedRemotely),
+            entry("4", "alice", "@@x\\y.flac", State::Succeeded),
+            entry("5", "carol", "@@z\\q.flac", State::QueuedLocally),
+        ];
+        assert_eq!(
+            rows(&build_layout(&index, Filter::Active, "")),
+            vec![row("bob", "@@a\\Dir", &["1", "2", "3"])]
+        );
+        assert_eq!(
+            rows(&build_layout(&index, Filter::Queued, "")),
+            vec![
+                row("bob", "@@a\\Dir", &["1", "2", "3"]),
+                row("carol", "@@z", &["5"]),
+            ]
+        );
+        // The text filter still narrows the files of a listed user.
+        assert_eq!(
+            rows(&build_layout(&index, Filter::Active, "b.mp3")),
+            vec![row("bob", "@@a\\Dir", &["2"])]
+        );
     }
 }
