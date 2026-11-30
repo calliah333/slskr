@@ -150,8 +150,8 @@ pub fn DropdownMenu(
     let icon_only = text.is_none();
     let trigger_class = join_classes(&[
         "btn",
-        &variant.map(|v| format!("btn--{v}")).unwrap_or_default(),
-        &size.map(|s| format!("btn--{s}")).unwrap_or_default(),
+        &variant.map_or_default(|v| format!("btn--{v}")),
+        &size.map_or_default(|s| format!("btn--{s}")),
         if icon_only { "btn--icon" } else { "" },
     ]);
     let menu_class = if align == Some("end") {

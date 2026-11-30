@@ -36,9 +36,7 @@ fn scan_status(scan: &ShareState) -> (&'static str, String) {
 
 #[component]
 pub fn Shares() -> impl IntoView {
-    let state = use_context::<AppContext>()
-        .map(|c| c.state)
-        .unwrap_or_default();
+    let state = use_context::<AppContext>().map_or_default(|c| c.state);
     let scan = Memo::new(move |_| state.with(|s| s.shares.clone()));
     let scanning = Memo::new(move |_| scan.with(|s| s.scanning));
     let shares = RwSignal::new(None::<Vec<Share>>);

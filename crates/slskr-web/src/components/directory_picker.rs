@@ -197,7 +197,7 @@ pub fn FolderList(
                                                     _ => {}
                                                 }/>
                                         </Show>
-                                        <span class="folder-row__path mono" title=entry.path.clone()>{entry.path.clone()}</span>
+                                        <span class="folder-row__path mono" title=entry.path>{entry.path.clone()}</span>
                                     </div>
                                     <div class="folder-row__actions">
                                         <button type="button" class="btn btn--action folder-rename" disabled=is_disabled
@@ -317,7 +317,7 @@ pub fn DirectoryPicker(open: RwSignal<bool>, on_pick: Callback<String>) -> impl 
                                 let label = if i == 0 {
                                     view! { <Icon name="hard-drive" size="sm"/><span class="sr-only">"/"</span> }.into_any()
                                 } else {
-                                    name.clone().into_any()
+                                    name.into_any()
                                 };
                                 if i == last {
                                     view! { {divider}<span class="active section" aria-current="location">{label}</span> }.into_any()

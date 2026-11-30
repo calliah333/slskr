@@ -1001,11 +1001,9 @@ fn apply_snapshot(
 }
 
 fn summary_badges(counts: Counts, speed: f64, is_download: bool) -> impl IntoView {
-    let plural = |n: usize| if n == 1 { "file" } else { "files" };
     let total = format!(
-        "{} {} · {}",
-        util::group_digits(counts.files),
-        plural(counts.files),
+        "{} · {}",
+        util::plural(counts.files, "file", "files"),
         util::format_bytes(counts.bytes as f64)
     );
     let mut badges = Vec::new();

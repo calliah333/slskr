@@ -175,8 +175,6 @@
 .search-box__field > .icon { left: 0.875rem; }
 .search-box__syntax { position: absolute; inset-inline-end: var(--space-1); top: 50%; transform: translateY(-50%); }
 .search-box__actions { display: flex; gap: var(--space-2); }
-.search-box__help { margin-top: var(--space-3); }
-.search-box__help > .icon { vertical-align: -0.1em; }
 @media (max-width: 639px) {
   .search-box__form { flex-wrap: wrap; }
   .search-box__field { flex-basis: 100%; }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    actions::{BrowseActions, MenuAnchor, copy_text, plural},
+    actions::{BrowseActions, MenuAnchor, copy_text},
     tree::Shares,
 };
 use crate::{
@@ -22,8 +22,7 @@ fn file_icon(file: &File) -> &'static str {
     let extension = if file.extension.is_empty() {
         util::get_file_name(&file.filename)
             .rsplit_once('.')
-            .map(|(_, extension)| extension.to_lowercase())
-            .unwrap_or_default()
+            .map_or_default(|(_, extension)| extension.to_lowercase())
     } else {
         file.extension.to_lowercase()
     };
@@ -88,7 +87,7 @@ pub fn Selection(
             shares.with_value(|shares| shares.remote_path(index, &shares.files[index][file]));
         let mut entries = vec![
             MenuEntry::item(
-                format!("Download {}", plural(selected, "file", "files")),
+                format!("Download {}", util::plural(selected, "file", "files")),
                 "download",
                 download_selection,
             )
@@ -136,7 +135,7 @@ pub fn Selection(
     let summary = {
         let own = format!(
             "{} ({})",
-            plural(file_count, "file", "files"),
+            util::plural(file_count, "file", "files"),
             util::format_bytes(shares.with_value(|s| {
                 s.files[index]
                     .iter()
@@ -147,8 +146,8 @@ pub fn Selection(
         if has_children {
             format!(
                 "{own} · {} with {} in total",
-                plural(node.end - index - 1, "subfolder", "subfolders"),
-                plural(all_count, "file", "files")
+                util::plural(node.end - index - 1, "subfolder", "subfolders"),
+                util::plural(all_count, "file", "files")
             )
         } else {
             own
@@ -170,12 +169,12 @@ pub fn Selection(
     let main_label = if recursive_main {
         format!(
             "Download this folder and its subfolders: {}",
-            plural(main_count, "file", "files")
+            util::plural(main_count, "file", "files")
         )
     } else {
         format!(
             "Download the {} in this folder",
-            plural(main_count, "file", "files")
+            util::plural(main_count, "file", "files")
         )
     };
 
@@ -194,8 +193,7 @@ pub fn Selection(
                 let length = file
                     .duration_ms
                     .filter(|ms| *ms > 0)
-                    .map(|ms| util::format_seconds(ms as f64 / 1000.0))
-                    .unwrap_or_default();
+                    .map_or_default(|ms| util::format_seconds(ms as f64 / 1000.0));
                 let meta = [attributes.as_str(), length.as_str()]
                     .into_iter()
                     .filter(|part| !part.is_empty())
@@ -281,7 +279,7 @@ pub fn Selection(
                     })}
                     <h2 class="card__title browse-folder__title" id="browse-folder-title">
                         <Icon name=if locked { "lock" } else { "folder-open" } size="lg" class="muted"/>
-                        <span class="break-all">{node.label.clone()}</span>
+                        <span class="break-all">{node.label}</span>
                     </h2>
                     <p class="card__description">{summary}</p>
                 </div>
@@ -334,7 +332,7 @@ pub fn Selection(
                 <Show when=move || { count.get() > 0 }>
                     <div class="selection-bar" role="region" aria-label="Selected files">
                         <span class="selection-bar__text" aria-live="polite">
-                            {move || format!("{} · {}", plural(count.get(), "file", "files"), util::format_bytes(size.get() as f64))}
+                            {move || format!("{} · {}", util::plural(count.get(), "file", "files"), util::format_bytes(size.get() as f64))}
                         </span>
                         <Button variant="primary" size="sm" icon="download" text="Download"
                             disabled=locked loading=pending

@@ -215,7 +215,7 @@ fn EventRow(event: Event, expanded: RwSignal<HashSet<String>>) -> impl IntoView 
                     <Icon name=icon/>{label}
                 </span>
             </td>
-            <td class="event-summary"><span class="truncate" title=summary.clone()>{summary.clone()}</span></td>
+            <td class="event-summary"><span class="truncate" title=summary>{summary.clone()}</span></td>
             <td class="shrink muted" title=format::full(event.timestamp)>{format::relative(event.timestamp)}</td>
         </tr>
         <tr class="event-detail" id=detail_id hidden=move || !open.get()>
@@ -223,7 +223,7 @@ fn EventRow(event: Event, expanded: RwSignal<HashSet<String>>) -> impl IntoView 
                 <dl class="dl text-sm event-meta">
                     <dt>"Type"</dt><dd class="mono">{event.kind.as_str()}</dd>
                     <dt>"Time"</dt><dd>{format::full(event.timestamp)}</dd>
-                    <dt>"ID"</dt><dd class="mono">{event.id.clone()}</dd>
+                    <dt>"ID"</dt><dd class="mono">{event.id}</dd>
                 </dl>
                 {move || open.get().then(|| {
                     let json = data.with_value(|data| serde_json::to_string_pretty(data).unwrap_or_default());

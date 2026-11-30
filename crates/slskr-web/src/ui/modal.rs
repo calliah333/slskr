@@ -167,14 +167,16 @@ pub fn Modal(
             });
         let classes = format!(
             "modal{}{}",
-            size.map(|s| format!(" modal--{s}")).unwrap_or_default(),
-            class.map(|c| format!(" {c}")).unwrap_or_default()
+            size.map_or_default(|s| format!(" modal--{s}")),
+            class.map_or_default(|c| format!(" {c}"))
         );
         let body_view = match children {
             Some(children) => children().into_any(),
             None => content.map(|c| view! { <p>{c}</p> }).into_any(),
         };
-        let footer_view = if !actions.is_empty() {
+        let footer_view = if actions.is_empty() {
+            footer.map(|f| view! { <div class="modal__footer">{f.run()}</div> }.into_any())
+        } else {
             let buttons = actions
                 .into_iter()
                 .map(|action| {
@@ -193,8 +195,6 @@ pub fn Modal(
                 })
                 .collect_view();
             Some(view! { <div class="modal__footer">{buttons}</div> }.into_any())
-        } else {
-            footer.map(|f| view! { <div class="modal__footer">{f.run()}</div> }.into_any())
         };
         let (title_id, labelled_by) = (title_id.get_value(), title_id.get_value());
         view! {

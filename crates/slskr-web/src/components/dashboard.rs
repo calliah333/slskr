@@ -146,14 +146,12 @@ fn fill<T: serde::de::DeserializeOwned + Send + Sync + 'static>(
 fn bytes(report: &TransferSummaryReport, direction: TransferDirection) -> u64 {
     report
         .get(&direction)
-        .map(|states| states.values().map(|summary| summary.total_bytes).sum())
-        .unwrap_or_default()
+        .map_or_default(|states| states.values().map(|summary| summary.total_bytes).sum())
 }
 fn count(report: &TransferSummaryReport, direction: TransferDirection) -> u64 {
     report
         .get(&direction)
-        .map(|states| states.values().map(|summary| summary.count).sum())
-        .unwrap_or_default()
+        .map_or_default(|states| states.values().map(|summary| summary.count).sum())
 }
 fn directory_label(path: Option<&str>) -> String {
     let path = path.unwrap_or_default();
@@ -166,20 +164,13 @@ fn directory_label(path: Option<&str>) -> String {
 fn pretty_bytes(bytes: u64) -> String {
     util::format_bytes(bytes as f64)
 }
-fn plural(count: u64, one: &str, many: &str) -> String {
-    format!(
-        "{} {}",
-        util::group_digits(count),
-        if count == 1 { one } else { many }
-    )
-}
 
 /// The hint of a live tile: files moving and the users they are with.
 fn active(files: u64, users: u64) -> String {
     format!(
         "{} active · {}",
         util::group_digits(files),
-        plural(users, "user", "users")
+        util::plural(users, "user", "users")
     )
 }
 
@@ -232,10 +223,10 @@ pub fn Dashboard() -> impl IntoView {
             let now = Utc::now();
             let end = DateTime::from_timestamp((now.timestamp().div_euclid(60) + 1) * 60, 0)
                 .unwrap_or(now);
-            let start = selected
-                .days
-                .map(|days| end - Duration::days(days))
-                .unwrap_or_else(|| DateTime::from_timestamp(0, 0).unwrap_or(end));
+            let start = selected.days.map_or_else(
+                || DateTime::from_timestamp(0, 0).unwrap_or(end),
+                |days| end - Duration::days(days),
+            );
             ReportWindow {
                 period,
                 start: start.to_rfc3339(),
@@ -403,11 +394,11 @@ fn SummaryStats(summary: Slot<TransferSummaryReport>) -> impl IntoView {
         <div class="stats summary-stats" aria-label="Period summary">
             {tile("Downloaded", "download", "series-download", |report| (
                 pretty_bytes(bytes(report, TransferDirection::Download)),
-                plural(count(report, TransferDirection::Download), "file", "files"),
+                util::plural(count(report, TransferDirection::Download), "file", "files"),
             ))}
             {tile("Uploaded", "upload", "series-upload", |report| (
                 pretty_bytes(bytes(report, TransferDirection::Upload)),
-                plural(count(report, TransferDirection::Upload), "file", "files"),
+                util::plural(count(report, TransferDirection::Upload), "file", "files"),
             ))}
             {tile("Share ratio", "arrow-up-down", "muted", |report| {
                 let down = bytes(report, TransferDirection::Download);
@@ -424,14 +415,6 @@ fn SummaryStats(summary: Slot<TransferSummaryReport>) -> impl IntoView {
                 (format!("{down} down · {up} up"), String::new())
             })}
         </div>
-    }
-}
-
-fn format_speed(speed: f64) -> String {
-    if speed < 1.0 || !speed.is_finite() {
-        "0 B/s".to_owned()
-    } else {
-        format!("{}/s", util::format_bytes_with(speed, 1, 4, ' ').trim())
     }
 }
 
@@ -494,20 +477,20 @@ fn LiveStats() -> impl IntoView {
     };
     view! {
         <section class="stats live-stats" aria-label="Live transfers">
-            {tile("Downloading", "download", false, |m| format_speed(m.downloads.in_progress.total_speed),
+            {tile("Downloading", "download", false, |m| util::format_speed(m.downloads.in_progress.total_speed),
                 view! {
                     {hint(|m| active(m.downloads.in_progress.files, m.downloads.in_progress.users))}
                     <Sparkline values=spark(false) class="series-download"/>
                 }.into_any())}
             {tile("Queued downloads", "clock", false, |m| util::group_digits(m.downloads.queued.files),
-                hint(|m| format!("{} · {}", pretty_bytes(m.downloads.queued.bytes), plural(m.downloads.queued.users, "user", "users"))))}
-            {tile("Uploading", "upload", true, |m| format_speed(m.uploads.in_progress.total_speed),
+                hint(|m| format!("{} · {}", pretty_bytes(m.downloads.queued.bytes), util::plural(m.downloads.queued.users, "user", "users"))))}
+            {tile("Uploading", "upload", true, |m| util::format_speed(m.uploads.in_progress.total_speed),
                 view! {
                     {hint(|m| active(m.uploads.in_progress.files, m.uploads.in_progress.users))}
                     <Sparkline values=spark(true) class="series-upload"/>
                 }.into_any())}
             {tile("Queued uploads", "clock", true, |m| util::group_digits(m.uploads.queued.files),
-                hint(|m| format!("{} · {}", pretty_bytes(m.uploads.queued.bytes), plural(m.uploads.queued.users, "user", "users"))))}
+                hint(|m| format!("{} · {}", pretty_bytes(m.uploads.queued.bytes), util::plural(m.uploads.queued.users, "user", "users"))))}
         </section>
     }
 }
@@ -666,7 +649,7 @@ fn errors_view(data: Reports) -> impl IntoView {
                                             let error = row.error.unwrap_or_default();
                                             view! {
                                                 <tr>
-                                                    <td class="report__error"><span class="truncate" title=error.clone()>{util::truncate(&error, 160)}</span></td>
+                                                    <td class="report__error"><span class="truncate" title=error>{util::truncate(&error, 160)}</span></td>
                                                     <td class="num">{util::group_digits(row.count)}</td>
                                                     <td class="num">{util::group_digits(row.distinct_users)}</td>
                                                 </tr>
@@ -698,11 +681,11 @@ fn errors_view(data: Reports) -> impl IntoView {
                                             let basename = util::get_file_name(&row.filename).to_owned();
                                             view! {
                                                 <tr>
-                                                    <td class="muted">{row.ended_at.map(|time| time_ago(time).into_any()).unwrap_or_else(|| "—".into_any())}</td>
+                                                    <td class="muted">{row.ended_at.map_or_else(|| "—".into_any(), |time| time_ago(time).into_any())}</td>
                                                     <td>{direction_badge(row.direction)}</td>
                                                     <td class="nowrap">{row.username}</td>
                                                     <td class="report__file"><span class="truncate" title=row.filename>{basename}</span></td>
-                                                    <td class="report__error"><span class="truncate" title=exception.clone()>{util::truncate(&exception, 160)}</span></td>
+                                                    <td class="report__error"><span class="truncate" title=exception>{util::truncate(&exception, 160)}</span></td>
                                                 </tr>
                                             }
                                         }).collect_view().into_any()

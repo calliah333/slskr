@@ -1,4 +1,3 @@
-use super::browse::group_digits;
 use crate::{
     config,
     services::{api, util},
@@ -131,8 +130,8 @@ fn UserProfile(profile: Profile) -> impl IntoView {
     };
     let dash = || "—".to_owned();
     let speed = statistics.map_or_else(dash, |s| util::format_speed(f64::from(s.average_speed)));
-    let files = statistics.map_or_else(dash, |s| group_digits(s.file_count));
-    let folders = statistics.map_or_else(dash, |s| group_digits(s.directory_count));
+    let files = statistics.map_or_else(dash, |s| util::group_digits(s.file_count));
+    let folders = statistics.map_or_else(dash, |s| util::group_digits(s.directory_count));
     let (info, info_error) = match info {
         Ok(info) => (Some(info), None),
         Err(error) => (None, Some(error)),
@@ -150,7 +149,7 @@ fn UserProfile(profile: Profile) -> impl IntoView {
         .map(|info| format!("{} slots in total", info.upload_slots));
     let queue = info
         .as_ref()
-        .map_or_else(dash, |info| group_digits(info.queue_length));
+        .map_or_else(dash, |info| util::group_digits(info.queue_length));
     let description = info
         .as_ref()
         .and_then(|info| info.description.clone())

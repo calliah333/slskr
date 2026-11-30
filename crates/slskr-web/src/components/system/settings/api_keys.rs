@@ -49,7 +49,7 @@ pub fn ApiKeys() -> impl IntoView {
 
     let keys = move || {
         form.settings
-            .with(|s| s.as_ref().map(|s| s.api_keys.clone()).unwrap_or_default())
+            .with(|s| s.as_ref().map_or_default(|s| s.api_keys.clone()))
     };
 
     let confirm_delete = move || {
@@ -267,7 +267,7 @@ fn CreateKeyDialog(open: RwSignal<bool>) -> impl IntoView {
                         </div>
                         <div class="input-group">
                             <input node_ref=key_ref type="text" readonly aria-label="New API key"
-                                class="input input--mono api-key-value" prop:value=key.key.clone()/>
+                                class="input input--mono api-key-value" prop:value=key.key/>
                             <button type="button" class="btn api-key-copy" on:click=copy>
                                 <Icon name=Signal::derive(move || if copied.get() { "check" } else { "copy" }.to_owned())/>
                                 {move || if copied.get() { "Copied" } else { "Copy" }}

@@ -83,10 +83,6 @@ fn round_fixed(value: f64, digits: usize) -> f64 {
     to_fixed(value, digits).parse().unwrap_or(f64::NAN)
 }
 
-fn clamp_decimals(decimals: i32) -> usize {
-    decimals.max(0) as usize
-}
-
 /// Formats a duration in seconds as `MM:SS`, or `HH:MM:SS` from one hour (hours wrap at 24).
 pub fn format_seconds(seconds: f64) -> String {
     if !seconds.is_finite() {
@@ -104,7 +100,7 @@ pub fn format_seconds(seconds: f64) -> String {
 /// Converts `bytes` to `unit` (`"B"`, `"KB"`, ... `"YB"`) rounded to `decimals`.
 ///
 /// For `"B"` this returns `"{bytes} B"` exactly like the JavaScript original.
-pub fn format_bytes_as_unit(bytes: f64, unit: &str, decimals: i32) -> String {
+pub fn format_bytes_as_unit(bytes: f64, unit: &str, decimals: usize) -> String {
     if unit == "B" {
         return format!("{} {unit}", js_number_to_string(bytes));
     }
@@ -116,54 +112,27 @@ pub fn format_bytes_as_unit(bytes: f64, unit: &str, decimals: i32) -> String {
         return "NaN".to_string();
     };
     let value = bytes / 1_024f64.powi(power as i32);
-    js_number_to_string(round_fixed(value, clamp_decimals(decimals)))
+    js_number_to_string(round_fixed(value, decimals))
 }
 
 /// Formats a byte count with two decimals, e.g. `1.18 MB`.
 pub fn format_bytes(bytes: f64) -> String {
-    format_bytes_with(bytes, 2, 0, ' ')
+    format_bytes_with(bytes, 2)
 }
 
-/// Formats a byte count with `decimals` decimals, left-padding the number to `padding` characters.
-pub fn format_bytes_with(
-    bytes: f64,
-    decimals: i32,
-    padding: usize,
-    padding_character: char,
-) -> String {
-    if bytes.is_nan() || bytes < 1.0 {
+/// Formats a byte count with `decimals` decimals; `0 B` below one byte or when not finite.
+pub fn format_bytes_with(bytes: f64, decimals: usize) -> String {
+    if !(1.0..f64::INFINITY).contains(&bytes) {
         return "0 B".to_string();
     }
     let index = ((bytes.ln() / 1_024f64.ln()).floor() as usize).min(SIZES.len() - 1);
-    let number = round_fixed(
-        bytes / 1_024f64.powi(index as i32),
-        clamp_decimals(decimals),
-    );
-    let number = js_number_to_string(number);
-    let width = number.chars().count();
-    let mut padded = String::with_capacity(padding.max(width) + 3);
-    padded.extend(std::iter::repeat_n(
-        padding_character,
-        padding.saturating_sub(width),
-    ));
-    padded.push_str(&number);
-    format!("{padded} {}", SIZES[index])
+    let number = round_fixed(bytes / 1_024f64.powi(index as i32), decimals);
+    format!("{} {}", js_number_to_string(number), SIZES[index])
 }
 
-/// Formats a transfer speed with one decimal, e.g. `1.2 MB/s`.
+/// Formats a transfer speed with one decimal, e.g. `1.2 MB/s`; `0 B/s` below 1 B/s.
 pub fn format_speed(bytes_per_second: f64) -> String {
-    format_speed_with(bytes_per_second, 1)
-}
-
-/// Formats a transfer speed with `decimals` decimals.
-pub fn format_speed_with(bytes_per_second: f64, decimals: i32) -> String {
-    if bytes_per_second == 0.0 || bytes_per_second.is_nan() {
-        return "0 B/s".to_string();
-    }
-    format!(
-        "{}/s",
-        format_bytes_with(bytes_per_second, decimals, 0, ' ')
-    )
+    format!("{}/s", format_bytes_with(bytes_per_second, 1))
 }
 
 /// `new Date(date).toLocaleString()` in the browser's locale.
@@ -288,6 +257,13 @@ pub fn group_digits(value: impl ToString) -> String {
     grouped
 }
 
+/// `count` with thousands separators and the noun for it: `1 file`, `1,024 files`.
+pub fn plural(count: impl ToString, one: &str, many: &str) -> String {
+    let count = count.to_string();
+    let noun = if count == "1" { one } else { many };
+    format!("{} {noun}", group_digits(count))
+}
+
 /// A count in at most four characters for tight spots (tab counts): `9,999`, `22.8k`,
 /// `555k`, `1.2M`.
 pub fn short_count(value: usize) -> String {
@@ -346,7 +322,8 @@ mod tests {
         assert_eq!(format_bytes(1.0), "1 B");
         assert_eq!(format_bytes(1_024.0), "1 KB");
         assert_eq!(format_bytes(1_234_567.0), "1.18 MB");
-        assert_eq!(format_bytes_with(1_536.0, 1, 4, ' '), " 1.5 KB");
+        assert_eq!(format_bytes_with(1_536.0, 1), "1.5 KB");
+        assert_eq!(format_bytes(f64::INFINITY), "0 B");
     }
 
     #[test]
@@ -379,6 +356,23 @@ mod tests {
     fn formats_speed() {
         assert_eq!(format_speed(0.0), "0 B/s");
         assert_eq!(format_speed(1_536.0), "1.5 KB/s");
+        assert_eq!(format_speed(0.5), "0 B/s");
+        assert_eq!(format_speed(f64::NAN), "0 B/s");
+    }
+
+    #[test]
+    fn pluralises() {
+        assert_eq!(plural(1usize, "file", "files"), "1 file");
+        assert_eq!(plural(0u64, "file", "files"), "0 files");
+        assert_eq!(plural(1_024usize, "file", "files"), "1,024 files");
+    }
+
+    #[test]
+    fn groups_digits() {
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(1000), "1,000");
+        assert_eq!(group_digits(12_345_678u64), "12,345,678");
     }
 
     #[test]

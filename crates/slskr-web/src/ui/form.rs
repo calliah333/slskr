@@ -115,7 +115,7 @@ pub fn Section(
 ) -> impl IntoView {
     let title_id = format!("{id}-title");
     view! {
-        <section class="card form-section" id=id aria-labelledby=title_id.clone()>
+        <section class="card form-section" id=id aria-labelledby=title_id>
             <div class="card__header">
                 <div class="form-section-head">
                     <h2 class="card__title form-section-title" id=title_id.clone()>{title}</h2>
@@ -205,9 +205,7 @@ pub fn Field(
     // Components share their parent's owner: like `Provider`, give the control an owner of
     // its own that is also current while it renders, so controls rendered later (inside
     // `Show`) find this field's context rather than a sibling's.
-    let owner = Owner::current()
-        .map(|owner| owner.child())
-        .unwrap_or_default();
+    let owner = Owner::current().map_or_default(|owner| owner.child());
     let control = owner.with(|| {
         provide_context(FieldContext {
             id: id.clone(),
@@ -221,7 +219,7 @@ pub fn Field(
     let control = OwnedView::new_with_owner(control, owner);
     let head = view! {
         <div class="form-field-head">
-            <label for=id.clone() id=label_id class="label form-label">{label}</label>
+            <label for=id id=label_id class="label form-label">{label}</label>
             {move || locked_reason.get().map(|reason| { let title = reason.clone(); view! {
                 <span class="form-locked" id=locked_id.clone() title=title>
                     <Icon name="lock" size="xs"/>
@@ -467,8 +465,8 @@ pub fn DurationInput(
     let bound = Bound::get();
     let is_locked = bound.is_locked();
     let initial = split_duration(&value.get_untracked());
-    let number = RwSignal::new(initial.as_ref().map(|(n, _)| n.clone()).unwrap_or_default());
-    let unit = RwSignal::new(initial.map(|(_, u)| u).unwrap_or_else(|| NEVER.to_owned()));
+    let number = RwSignal::new(initial.as_ref().map_or_default(|(n, _)| n.clone()));
+    let unit = RwSignal::new(initial.map_or_else(|| NEVER.to_owned(), |(_, u)| u));
     let joined = move || {
         let unit = unit.get_untracked();
         if unit == NEVER {
@@ -688,7 +686,7 @@ pub fn ChipInput(
         "chip-input"
     };
     view! {
-        <div class=class role="group" aria-label=label.clone()
+        <div class=class role="group" aria-label=label
             class:is-disabled=is_disabled
             class:is-invalid=move || invalid().is_some()
             on:click=move |_| {
@@ -861,7 +859,7 @@ mod tests {
         assert_eq!(split("2w"), Some(("2".into(), "w".into())));
         assert_eq!(split("1500ms"), Some(("1500".into(), "ms".into())));
         // What the picker wrote while the number is not valid yet.
-        assert_eq!(split("h"), Some(("".into(), "h".into())));
+        assert_eq!(split("h"), Some((String::new(), "h".into())));
         assert_eq!(split("x2d"), Some(("x2".into(), "d".into())));
     }
 }

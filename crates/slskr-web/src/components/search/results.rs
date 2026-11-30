@@ -271,8 +271,7 @@ fn quality_summary(files: &[File]) -> Option<String> {
     let extension = extensions
         .into_iter()
         .max_by_key(|(_, count)| *count)
-        .map(|(extension, _)| extension)
-        .unwrap_or_default();
+        .map_or_default(|(extension, _)| extension);
     let detail = if let Some(file) = files
         .iter()
         .find(|file| file.bit_depth.is_some() && file.sample_rate.is_some())
@@ -604,8 +603,7 @@ fn FolderCard(
 ) -> impl IntoView {
     let (username, directory) = row.with_untracked(|row| {
         row.as_ref()
-            .map(|row| (row.username.clone(), row.directory.clone()))
-            .unwrap_or_default()
+            .map_or_default(|row| (row.username.clone(), row.directory.clone()))
     });
     let name = folder_name(&directory);
     let username = StoredValue::new(username);

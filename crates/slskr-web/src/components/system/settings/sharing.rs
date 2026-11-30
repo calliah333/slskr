@@ -84,8 +84,7 @@ pub fn SharedFolders() -> impl IntoView {
     let entries = Signal::derive(move || {
         form.value(DIRECTORIES)
             .as_array()
-            .map(|items| items.iter().map(text_of).collect::<Vec<_>>())
-            .unwrap_or_default()
+            .map_or_default(|items| items.iter().map(text_of).collect::<Vec<_>>())
     });
     let set = Callback::new(move |items: Vec<String>| {
         form.set(

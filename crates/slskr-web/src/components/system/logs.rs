@@ -338,7 +338,7 @@ fn LogLine(line: Line) -> impl IntoView {
                 {format::clock(record.timestamp)}
             </time>
             <span class=badge>{level}</span>
-            <span class="log-line__context" title=context.clone()>{context.clone()}</span>
+            <span class="log-line__context" title=context>{context.clone()}</span>
             <span class="log-line__message">{record.message.unwrap_or_default()}</span>
         </div>
     }

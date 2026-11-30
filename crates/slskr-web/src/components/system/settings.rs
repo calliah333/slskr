@@ -277,7 +277,7 @@ pub fn SettingsPage() -> impl IntoView {
         })
     };
     let problem = Signal::derive(move || {
-        let invalid = form.client_errors.with(|errors| errors.len());
+        let invalid = form.client_errors.with(std::collections::BTreeMap::len);
         (invalid > 0).then(|| match invalid {
             1 => "Fix the highlighted field to save".to_owned(),
             n => format!("Fix the {n} highlighted fields to save"),

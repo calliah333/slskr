@@ -39,9 +39,7 @@ fn or_dash(value: Option<String>) -> String {
 
 #[component]
 pub fn Info() -> impl IntoView {
-    let state = use_context::<AppContext>()
-        .map(|c| c.state)
-        .unwrap_or_default();
+    let state = use_context::<AppContext>().map_or_default(|c| c.state);
     let config = RwSignal::new(None::<Config>);
     spawn_local_scoped_with_cancellation(async move {
         if let Ok(value) = api::get::<Config>("/config").await {
@@ -193,7 +191,7 @@ fn NetworkCard(state: RwSignal<State>) -> impl IntoView {
                 <dd>{move || network.with(|n| format!(
                     "Level {}{}",
                     n.branch_level,
-                    n.branch_root.as_ref().map(|root| format!(", root {root}")).unwrap_or_default()
+                    n.branch_root.as_ref().map_or_default(|root| format!(", root {root}"))
                 ))}</dd>
                 <dt>"Children"</dt>
                 <dd class="cluster">

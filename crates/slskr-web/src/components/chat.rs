@@ -400,21 +400,19 @@ pub fn Chat() -> impl IntoView {
     });
     let joined_rooms = use_context::<AppContext>().map(|c| c.state);
     let rooms = Signal::derive(move || {
-        let mut rows: Vec<RoomRow> = joined_rooms
-            .map(|state| {
-                state.with(|s| {
-                    s.rooms
-                        .iter()
-                        .map(|name| RoomRow {
-                            name: name.clone(),
-                            users: None,
-                            unread: 0,
-                            private: false,
-                        })
-                        .collect()
-                })
+        let mut rows: Vec<RoomRow> = joined_rooms.map_or_default(|state| {
+            state.with(|s| {
+                s.rooms
+                    .iter()
+                    .map(|name| RoomRow {
+                        name: name.clone(),
+                        users: None,
+                        unread: 0,
+                        private: false,
+                    })
+                    .collect()
             })
-            .unwrap_or_default();
+        });
         rows.sort_by_key(|r| r.name.to_lowercase());
         rows
     });
@@ -473,7 +471,7 @@ pub fn Chat() -> impl IntoView {
                                 {move || if compose_to.with(Option::is_some) {
                                     "New conversation".to_owned()
                                 } else {
-                                    presence.get().map(|p| presence_dot(p).1.to_owned()).unwrap_or_default()
+                                    presence.get().map_or_default(|p| presence_dot(p).1.to_owned())
                                 }}
                             </span>
                         </span>
@@ -543,7 +541,7 @@ async fn load_conversations(
     let selected = if list.iter().any(|c| c.username == selected) {
         selected
     } else {
-        list.first().map(|c| c.username.clone()).unwrap_or_default()
+        list.first().map_or_default(|c| c.username.clone())
     };
     let mut problem = None;
     if !selected.is_empty() {

@@ -31,16 +31,6 @@ struct BrowseInfo {
     locked_directories: usize,
 }
 
-pub(crate) use crate::services::util::group_digits;
-
-fn count(value: usize, one: &str, many: &str) -> String {
-    format!(
-        "{} {}",
-        group_digits(value),
-        if value == 1 { one } else { many }
-    )
-}
-
 /// Below this width the folder tree is a collapsible panel above the files.
 const NARROW: &str = "(max-width: 899px)";
 
@@ -303,9 +293,9 @@ pub fn Browse() -> impl IntoView {
             <div class="browse-result stack">
                 <div class="browse-summary">
                     <div class="browse-summary__text">
-                        <h2 class="browse-summary__name">{user.clone()}</h2>
+                        <h2 class="browse-summary__name">{user}</h2>
                         <p class="muted text-sm">
-                            {format!("{} in {} · {}", count(files, "file", "files"), count(directories, "folder", "folders"), util::format_bytes(size as f64))}
+                            {format!("{} in {} · {}", util::plural(files, "file", "files"), util::plural(directories, "folder", "folders"), util::format_bytes(size as f64))}
                             {(locked_directories > 0).then(|| view! {
                                 " · "<span class="browse-summary__locked"><Icon name="lock" size="xs"/>{format!("{locked_directories} locked")}</span>
                             })}
@@ -403,16 +393,5 @@ pub fn Browse() -> impl IntoView {
                 })}
             </div>
         </div>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn groups_digits() {
-        assert_eq!(super::group_digits(0), "0");
-        assert_eq!(super::group_digits(999), "999");
-        assert_eq!(super::group_digits(1000), "1,000");
-        assert_eq!(super::group_digits(12_345_678u64), "12,345,678");
     }
 }

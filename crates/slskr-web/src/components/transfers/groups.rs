@@ -219,20 +219,17 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
     let tree = Memo::new(move |_| {
         let root = page.share_root.get();
         user.with(|user| {
-            user.as_ref()
-                .map(|user| {
-                    let paths = user.directories.iter().map(|dir| dir.directory.as_str());
-                    folder_tree(paths, root.as_deref())
-                })
-                .unwrap_or_default()
+            user.as_ref().map_or_default(|user| {
+                let paths = user.directories.iter().map(|dir| dir.directory.as_str());
+                folder_tree(paths, root.as_deref())
+            })
         })
     });
     let folders = Memo::new(move |_| {
         let root = page.share_root.get();
         user.with(|user| {
             user.as_ref()
-                .map(|user| folder_files(user, root.as_deref()))
-                .unwrap_or_default()
+                .map_or_default(|user| folder_files(user, root.as_deref()))
         })
     });
     // Rows of open folders, depth first.
@@ -448,8 +445,7 @@ fn TransferDirectory(
             folders.with(|folders| {
                 folders
                     .get(dir)
-                    .map(|folder| folder.selectable.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|folder| folder.selectable.clone())
             })
         })
     });
@@ -471,7 +467,7 @@ fn TransferDirectory(
                         }))>
                         <Icon name=Signal::derive(move || if folded.get() { "chevron-right".to_owned() } else { "chevron-down".to_owned() })/>
                         <Icon name=Signal::derive(move || if folded.get() { "folder".to_owned() } else { "folder-open".to_owned() }) class="transfer-dir__icon"/>
-                        <span class="transfer-dir__path" title=title.clone()>
+                        <span class="transfer-dir__path" title=title>
                             <span class="transfer-dir__parent">{lead}</span>
                             <span class="transfer-dir__name">{name}</span>
                         </span>
@@ -538,8 +534,7 @@ pub(super) fn state_badge(state: State) -> (&'static str, &'static str) {
 fn file_icon(filename: &str) -> &'static str {
     let extension = filename
         .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|(_, extension)| extension.to_ascii_lowercase());
     match extension.as_str() {
         "mp3" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "wav" | "aiff" | "aif" | "alac"
         | "wma" | "ape" | "wv" => "file-audio",
@@ -764,10 +759,7 @@ fn waiting_note(file: &Transfer, refreshed: Option<u32>, now: DateTime<Utc>) -> 
 }
 
 fn finished_note(file: &Transfer, now: DateTime<Utc>) -> String {
-    let when = file
-        .ended_at
-        .map(|ended| relative(ended, now))
-        .unwrap_or_default();
+    let when = file.ended_at.map_or_default(|ended| relative(ended, now));
     let mut note = match file.state {
         State::Succeeded => format!("Finished {when}"),
         State::Cancelled => format!("Cancelled {when}"),
@@ -783,10 +775,7 @@ fn finished_note(file: &Transfer, now: DateTime<Utc>) -> String {
 }
 
 fn finished_title(file: &Transfer) -> String {
-    let when = file
-        .ended_at
-        .map(|ended| date(Some(ended)))
-        .unwrap_or_default();
+    let when = file.ended_at.map_or_default(|ended| date(Some(ended)));
     match &file.error {
         Some(error) if !error.is_empty() => format!("{error}\n{when}"),
         _ => when,
@@ -831,7 +820,7 @@ fn date(value: Option<DateTime<Utc>>) -> String {
 }
 
 fn bytes_transferred(file: &Transfer) -> String {
-    let total = util::format_bytes_with(file.size as f64, 1, 0, ' ');
+    let total = util::format_bytes_with(file.size as f64, 1);
     let (size, unit) = total.split_once(' ').unwrap_or((&total, "B"));
     let transferred = util::format_bytes_as_unit(file.bytes_transferred as f64, unit, 1);
     let transferred = if unit == "B" {

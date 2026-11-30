@@ -176,8 +176,7 @@ pub fn Setting(
         Signal::derive(move || {
             form.value(&k())
                 .as_array()
-                .map(|items| items.iter().map(text_of).collect())
-                .unwrap_or_default()
+                .map_or_default(|items| items.iter().map(text_of).collect())
         })
     };
     let set_list = Callback::new(move |items: Vec<String>| {

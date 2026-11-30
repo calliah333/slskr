@@ -186,8 +186,7 @@ fn Directory(root: &'static str) -> impl IntoView {
     let toggle_all = move |_| {
         let paths: Vec<String> = entries.with(|e| {
             e.as_ref()
-                .map(|e| e.iter().map(|x| x.path.clone()).collect())
-                .unwrap_or_default()
+                .map_or_default(|e| e.iter().map(|x| x.path.clone()).collect())
         });
         if all_selected.get_untracked() {
             selected.set(BTreeSet::new());
@@ -227,8 +226,7 @@ fn Directory(root: &'static str) -> impl IntoView {
         path.update(|p| {
             *p = p
                 .rsplit_once('/')
-                .map(|(parent, _)| parent.to_owned())
-                .unwrap_or_default();
+                .map_or_default(|(parent, _)| parent.to_owned());
         });
     };
 
@@ -298,7 +296,7 @@ fn Directory(root: &'static str) -> impl IntoView {
                                     let delete_target = entry_path.clone();
                                     let kind = if is_dir { "folder" } else { "file" };
                                     let name_cell = if is_dir {
-                                        let target = entry_path.clone();
+                                        let target = entry_path;
                                         view! {
                                             <button type="button" class="link-button files-entry files-dir"
                                                 on:click=move |_| path.set(target.clone())>

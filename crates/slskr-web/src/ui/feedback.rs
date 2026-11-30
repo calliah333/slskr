@@ -111,7 +111,7 @@ pub fn Loading(
     };
     let text_class = if show_label { "" } else { "sr-only" };
     view! {
-        <div class=class role="status" aria-label=label.clone()>
+        <div class=class role="status" aria-label=label>
             <span class="spinner spinner--lg" aria-hidden="true"></span>
             <span class=text_class>{label.clone()}</span>
         </div>

@@ -287,7 +287,7 @@ pub fn DirectoryTree(
             .collect::<Vec<_>>(),
     );
     let context = Arc::new(TreeContext {
-        shares: shares.clone(),
+        shares,
         expanded,
         selector: Selector::new(move || selected.get()),
         selected,
@@ -493,8 +493,11 @@ fn handle_key(event: &web_sys::KeyboardEvent, context: &TreeContext, flat: bool)
     };
     let Some(index) = row_index(&row) else { return };
     let next_row = |element: &web_sys::Element| {
-        std::iter::successors(element.next_element_sibling(), |e| e.next_element_sibling())
-            .find(|e| row_index(e).is_some())
+        std::iter::successors(
+            element.next_element_sibling(),
+            web_sys::Element::next_element_sibling,
+        )
+        .find(|e| row_index(e).is_some())
     };
     let previous_row = |element: &web_sys::Element| {
         std::iter::successors(element.previous_element_sibling(), |e| {

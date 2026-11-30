@@ -384,14 +384,13 @@ impl Form {
             original
                 .get("groups")
                 .and_then(Value::as_object)
-                .map(|groups| {
+                .map_or_default(|groups| {
                     groups
                         .keys()
                         .filter(|name| !BUILT_IN_GROUPS.contains(&name.as_str()))
                         .cloned()
                         .collect()
                 })
-                .unwrap_or_default()
         });
         self.draft.with(|draft| {
             let removed = |name: &str| draft.get(&format!("groups.{name}")) == Some(&Value::Null);

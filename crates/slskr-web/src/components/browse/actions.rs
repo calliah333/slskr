@@ -39,14 +39,6 @@ pub struct Notice {
     pub link: bool,
 }
 
-pub fn plural(count: usize, one: &str, many: &str) -> String {
-    format!(
-        "{} {}",
-        super::group_digits(count),
-        if count == 1 { one } else { many }
-    )
-}
-
 /// Page-wide browse actions, provided as context by `Browse`.
 #[derive(Clone, Copy)]
 pub struct BrowseActions {
@@ -110,7 +102,7 @@ impl BrowseActions {
                 match enqueue_downloads(username.clone(), files, root).await {
                     Ok(response) if response.failed.is_empty() => (
                         "success",
-                        format!("Queued {}", plural(total, "file", "files")),
+                        format!("Queued {}", util::plural(total, "file", "files")),
                         format!("from {username}"),
                         true,
                     ),
@@ -125,15 +117,14 @@ impl BrowseActions {
                         } else {
                             format!(
                                 "Queued {}, {} failed",
-                                plural(response.enqueued.len(), "file", "files"),
+                                util::plural(response.enqueued.len(), "file", "files"),
                                 response.failed.len()
                             )
                         },
                         response
                             .failed
                             .first()
-                            .map(|failure| failure.error.clone())
-                            .unwrap_or_default(),
+                            .map_or_default(|failure| failure.error.clone()),
                         true,
                     ),
                     Err(error) => (
@@ -176,7 +167,7 @@ impl BrowseActions {
             MenuEntry::item(
                 format!(
                     "Download folder ({}, {})",
-                    plural(count, "file", "files"),
+                    util::plural(count, "file", "files"),
                     util::format_bytes(size as f64)
                 ),
                 "download",
@@ -189,7 +180,7 @@ impl BrowseActions {
                 MenuEntry::item(
                     format!(
                         "Download folder + subfolders ({}, {})",
-                        plural(all, "file", "files"),
+                        util::plural(all, "file", "files"),
                         util::format_bytes(all_size as f64)
                     ),
                     "folder-open",
@@ -209,8 +200,7 @@ impl BrowseActions {
     pub fn open_folder_menu(self, index: usize, anchor: MenuAnchor) {
         let label = self
             .shares()
-            .map(|shares| format!("Folder {}", shares.nodes[index].label))
-            .unwrap_or_default();
+            .map_or_default(|shares| format!("Folder {}", shares.nodes[index].label));
         let entries = self.folder_entries(index);
         self.menu.set(Some(anchor.place(label, entries)));
     }
