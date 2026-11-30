@@ -1106,6 +1106,7 @@ pub(crate) fn client_options(c: &Config) -> Result<ClientOptions> {
         write_buffer_size: 16_384,
         write_queue_size: 50,
         connect_timeout: Duration::from_secs(10),
+        solicitation_timeout: Duration::from_secs(30),
         inactivity_timeout: Some(Duration::from_secs(15)),
         proxy: proxy(&s.proxy).context("soulseek.proxy")?,
     };

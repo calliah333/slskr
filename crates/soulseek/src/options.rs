@@ -132,6 +132,11 @@ pub struct ConnectionOptions {
     pub write_queue_size: usize,
     /// Timeout for establishing the connection.
     pub connect_timeout: Duration,
+    /// How long a peer has to connect back after the server is asked to solicit an
+    /// indirect connection. Longer than `connect_timeout`: the request goes through the
+    /// server and many clients answer it late (on live logs, three quarters of the peers
+    /// that missed a 10 s wait connected back within the next 20 s).
+    pub solicitation_timeout: Duration,
     /// Disconnect after this long without any read or write; `None` disables.
     pub inactivity_timeout: Option<Duration>,
     /// Proxy for outgoing connections.
@@ -145,6 +150,7 @@ impl Default for ConnectionOptions {
             write_buffer_size: 16384,
             write_queue_size: 250,
             connect_timeout: Duration::from_millis(10000),
+            solicitation_timeout: Duration::from_secs(30),
             inactivity_timeout: Some(Duration::from_millis(15000)),
             proxy: None,
         }

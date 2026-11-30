@@ -375,7 +375,7 @@ impl PeerManager {
                 username,
                 kind,
                 init_token,
-                options.connect_timeout,
+                options.solicitation_timeout,
                 session,
             );
             tokio::pin!(direct, indirect);
@@ -536,7 +536,7 @@ impl PeerManager {
         } else if let Some(late) = state.abandoned.remove(&token) {
             let late_ms = late.at.elapsed().as_millis() as u64;
             if late.at.elapsed() < ABANDONED_TTL {
-                tracing::info!(
+                tracing::debug!(
                     username = %late.username,
                     kind = late.kind.code(),
                     late_ms,
