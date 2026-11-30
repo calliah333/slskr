@@ -257,10 +257,6 @@ fn release_free_pages(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "db_tests.rs"]
-mod tests;
-
 /// `transfers` for `…/transfers.db`.
 fn label(path: &Path) -> String {
     path.file_stem().map_or_else(
@@ -268,3 +264,24 @@ fn label(path: &Path) -> String {
         |stem| stem.to_string_lossy().into_owned(),
     )
 }
+
+/// A time as the events and conversations databases store it: RFC 3339 with a `+00:00`
+/// offset and 0, 3, 6 or 9 fractional digits, the form older versions wrote, so new rows
+/// still compare as text with existing ones.
+pub(crate) fn rfc3339_text(time: jiff::Timestamp) -> String {
+    let nanos = time.subsec_nanosecond();
+    let digits = match nanos {
+        0 => 0,
+        _ if nanos % 1_000_000 == 0 => 3,
+        _ if nanos % 1_000 == 0 => 6,
+        _ => 9,
+    };
+    format!(
+        "{:.digits$}",
+        time.display_with_offset(jiff::tz::Offset::UTC)
+    )
+}
+
+#[cfg(test)]
+#[path = "db_tests.rs"]
+mod tests;

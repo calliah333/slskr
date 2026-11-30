@@ -1,6 +1,6 @@
 //! Transfers (`/api/transfers/...`) and download batches (`/api/batches`).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Whether a transfer is a download or an upload.
@@ -145,13 +145,13 @@ pub struct Transfer {
     pub root: Option<String>,
     pub size: u64,
     pub state: TransferState,
-    pub requested_at: DateTime<Utc>,
+    pub requested_at: Timestamp,
     #[serde(default)]
-    pub enqueued_at: Option<DateTime<Utc>>,
+    pub enqueued_at: Option<Timestamp>,
     #[serde(default)]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     #[serde(default)]
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
     #[serde(default)]
     pub bytes_transferred: u64,
     /// Bytes per second.
@@ -167,7 +167,7 @@ pub struct Transfer {
     pub attempts: u32,
     /// When a failed download is retried.
     #[serde(default)]
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub next_attempt_at: Option<Timestamp>,
     /// Removed from the transfer list (kept for reports).
     #[serde(default)]
     pub removed: bool,
@@ -187,10 +187,10 @@ pub struct Transfer {
 
 impl Transfer {
     /// Recomputes the derived fields.
-    pub fn refresh_derived(&mut self, now: DateTime<Utc>) {
+    pub fn refresh_derived(&mut self, now: Timestamp) {
         self.bytes_remaining = self.size.saturating_sub(self.bytes_transferred);
         self.elapsed_ms = self.started_at.map(|started| {
-            u64::try_from((self.ended_at.unwrap_or(now) - started).num_milliseconds()).unwrap_or(0)
+            u64::try_from((self.ended_at.unwrap_or(now) - started).as_millis()).unwrap_or(0)
         });
         self.percent_complete = if self.size == 0 {
             0.0
@@ -287,7 +287,7 @@ pub struct Batch {
     #[serde(default)]
     pub search_id: Option<String>,
     pub username: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     #[serde(default)]
     pub destination: Option<String>,
     #[serde(default)]
@@ -352,7 +352,6 @@ pub struct QueuePosition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn states_and_derived_fields() {
@@ -376,7 +375,7 @@ mod tests {
             "average_speed": 125.0
         }))
         .unwrap();
-        transfer.refresh_derived(Utc.with_ymd_and_hms(2024, 5, 1, 12, 0, 3).unwrap());
+        transfer.refresh_derived("2024-05-01T12:00:03Z".parse().unwrap());
         assert_eq!(transfer.bytes_remaining, 750);
         assert_eq!(transfer.percent_complete, 25.0);
         assert_eq!(transfer.elapsed_ms, Some(2000));

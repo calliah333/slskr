@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
+use jiff::Timestamp;
 use regex::{RegexSet, RegexSetBuilder};
 use sha1::{Digest, Sha1};
 use tokio_util::sync::CancellationToken;
@@ -94,7 +94,7 @@ pub(super) fn scan_roots(
     progress: impl Fn(u32),
 ) -> Result<Snapshot> {
     ensure!(!cancel.is_cancelled(), "share scan cancelled");
-    let scanned_at = Utc::now();
+    let scanned_at = Timestamp::now();
     let filters = RegexSetBuilder::new(&options.filters)
         .case_insensitive(true)
         .build()
@@ -266,7 +266,10 @@ fn scan_root(
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .map_or_else(String::new, str::to_lowercase);
-            let modified = metadata.modified().ok().map(chrono::DateTime::<Utc>::from);
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| Timestamp::try_from(time).ok());
             let cached_file = cached
                 .and_then(|share| share.directories.get(parent))
                 .and_then(|files| {

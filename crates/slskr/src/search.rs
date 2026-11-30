@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::IntoResponse,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use slskr_types::{
     realtime::{Event, Topic},
     search::{Search, SearchRequest, SearchResponse, SearchState},
@@ -155,7 +155,7 @@ impl SearchService {
     }
 
     async fn prune(&self, age: Duration) -> anyhow::Result<()> {
-        let cutoff = Utc::now() - chrono::TimeDelta::from_std(age)?;
+        let cutoff = Timestamp::now().checked_sub(age)?;
         let inner = self.0.clone();
         self.0
             .db
@@ -208,7 +208,7 @@ impl SearchService {
             query: query.search_text.clone(),
             state: SearchState::Requested,
             token: self.0.client.get_next_token(),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             ended_at: None,
             response_count: 0,
             file_count: 0,
@@ -340,7 +340,7 @@ impl SearchService {
                 else {
                     return Ok(());
                 };
-                search.set_state(state, Utc::now());
+                search.set_state(state, Timestamp::now());
                 store::update(db, &search)?;
                 {
                     let mut searches = inner.searches();
@@ -788,7 +788,7 @@ mod tests {
             query: "example".into(),
             state: SearchState::Requested,
             token,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             ended_at: None,
             response_count: 0,
             file_count: 0,
@@ -1009,7 +1009,8 @@ mod tests {
                 let mut searches = inner.searches();
                 let entry = searches.get_mut(id.as_ref()).unwrap();
                 entry.search.state = SearchState::Completed;
-                entry.search.ended_at = Some(Utc::now() - chrono::TimeDelta::minutes(10));
+                entry.search.ended_at =
+                    Some(Timestamp::now() - jiff::SignedDuration::from_mins(10));
                 entry.cancel = None;
                 store::update(db, &entry.search)
             })

@@ -7,7 +7,7 @@ use std::{
 };
 
 use axum::{extract::State, http::StatusCode};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use slskr_types::{
     config::Config,
@@ -202,9 +202,9 @@ fn directory(path: &FsPath, relative: &FsPath, recursive: bool) -> ApiResult<Fil
     })
 }
 
-fn date(value: io::Result<std::time::SystemTime>) -> DateTime<Utc> {
+fn date(value: io::Result<std::time::SystemTime>) -> Timestamp {
     value
         .ok()
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(Utc::now)
+        .and_then(|time| Timestamp::try_from(time).ok())
+        .unwrap_or_else(Timestamp::now)
 }

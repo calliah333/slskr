@@ -4,7 +4,7 @@ pub(crate) use reports::ReportCache;
 
 use std::collections::{HashSet, VecDeque};
 
-use chrono::{DateTime, Duration, Local, Utc};
+use jiff::{SignedDuration, Timestamp};
 use leptos::prelude::*;
 use leptos_router::components::A;
 use slskr_types::{
@@ -174,33 +174,11 @@ fn active(files: u64, users: u64) -> String {
     )
 }
 
-/// "just now", "5m ago", "3h ago", "2d ago", or the date when older than a month.
-pub(crate) fn relative_time(time: DateTime<Utc>) -> String {
-    let seconds = (Utc::now() - time).num_seconds();
-    let elapsed = seconds.unsigned_abs();
-    let text = if elapsed < 60 {
-        return "just now".to_owned();
-    } else if elapsed < 3_600 {
-        format!("{}m", elapsed / 60)
-    } else if elapsed < 86_400 {
-        format!("{}h", elapsed / 3_600)
-    } else if elapsed < 30 * 86_400 {
-        format!("{}d", elapsed / 86_400)
-    } else {
-        return time.with_timezone(&Local).format("%b %-d, %Y").to_string();
-    };
-    if seconds < 0 {
-        format!("in {text}")
-    } else {
-        format!("{text} ago")
-    }
-}
-
 /// A `<time>` with the relative time as text and the full local timestamp as its title.
-pub(crate) fn time_ago(time: DateTime<Utc>) -> impl IntoView {
-    let stamp = time.to_rfc3339();
+pub(crate) fn time_ago(time: Timestamp) -> impl IntoView {
+    let stamp = time.to_string();
     let full = util::format_date(&stamp);
-    view! { <time class="nowrap" datetime=stamp title=full>{relative_time(time)}</time> }
+    view! { <time class="nowrap" datetime=stamp title=full>{util::relative_time(time, Timestamp::now())}</time> }
 }
 
 #[component]
@@ -220,17 +198,16 @@ pub fn Dashboard() -> impl IntoView {
         let new_period = previous.is_none();
         let mut window = previous.unwrap_or_else(|| {
             // Share a window across page visits and sessions for the current minute.
-            let now = Utc::now();
-            let end = DateTime::from_timestamp((now.timestamp().div_euclid(60) + 1) * 60, 0)
-                .unwrap_or(now);
-            let start = selected.days.map_or_else(
-                || DateTime::from_timestamp(0, 0).unwrap_or(end),
-                |days| end - Duration::days(days),
-            );
+            let now = Timestamp::now();
+            let end =
+                Timestamp::from_second((now.as_second().div_euclid(60) + 1) * 60).unwrap_or(now);
+            let start = selected.days.map_or(Timestamp::UNIX_EPOCH, |days| {
+                end - SignedDuration::from_hours(24 * days)
+            });
             ReportWindow {
                 period,
-                start: start.to_rfc3339(),
-                end: end.to_rfc3339(),
+                start: start.to_string(),
+                end: end.to_string(),
                 requested_summary: false,
                 requested_tabs: HashSet::new(),
             }

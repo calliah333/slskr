@@ -1,7 +1,7 @@
 //! The event history (`GET /api/events/history`): notable things that happened, kept in
 //! `events.db`.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{conversations::PrivateMessage, rooms::RoomMessage, transfers::Transfer};
@@ -60,7 +60,7 @@ impl EventType {
 pub struct Event {
     /// UUID.
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(rename = "type")]
     pub kind: EventType,
     /// Depends on `type`, see [`EventType`].
@@ -69,7 +69,7 @@ pub struct Event {
 
 impl Event {
     /// A new event with a fresh id.
-    pub fn new(id: String, timestamp: DateTime<Utc>, data: EventData) -> Self {
+    pub fn new(id: String, timestamp: Timestamp, data: EventData) -> Self {
         let (kind, data) = match data {
             EventData::DownloadFileComplete(data) => {
                 (EventType::DownloadFileComplete, serde_json::to_value(data))
@@ -145,7 +145,7 @@ mod tests {
     fn event_json() {
         let event = Event::new(
             "x".into(),
-            DateTime::<Utc>::default(),
+            Timestamp::UNIX_EPOCH,
             EventData::DownloadDirectoryComplete(DirectoryComplete {
                 local_directory: "l".into(),
                 remote_directory: "r".into(),

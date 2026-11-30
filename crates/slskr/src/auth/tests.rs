@@ -500,7 +500,7 @@ async fn used_sessions_resend_the_cookie() {
     assert_eq!(set_cookie(&send(None).await.unwrap()), None);
 
     auth.sessions()
-        .backdate(&token, chrono::TimeDelta::hours(2));
+        .backdate(&token, jiff::SignedDuration::from_hours(2));
     let before = auth.sessions().lookup(&token).unwrap().expires_at;
     // A cross-site request does not slide the session.
     let response = send(Some("https://evil.example")).await.unwrap();

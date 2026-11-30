@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
+use jiff::Timestamp;
 use slskr_types::{
     application::{ConnectionWatchdogState, DistributedNetworkState, UserStatisticsState},
     config::Config,
@@ -249,7 +249,7 @@ impl AppState {
             let watchdog = ConnectionWatchdogState {
                 is_enabled: enabled,
                 is_attempting_connection: enabled,
-                next_attempt_at: enabled.then(|| Utc::now() + delay),
+                next_attempt_at: enabled.then(|| Timestamp::now() + delay),
             };
             if before != watchdog {
                 self.state

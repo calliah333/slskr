@@ -11,7 +11,7 @@ use std::{
 };
 
 use axum::{extract::State, response::IntoResponse};
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date, tz::Offset};
 use slskr_types::{
     config::Config,
     logs::{LogFile, LogRecord},
@@ -145,7 +145,7 @@ impl<S: Subscriber> Layer<S> for BufferLayer {
             visitor.message
         };
         self.0.push_line(LogRecord {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             context: Some(metadata.target().to_owned()),
             sub_context: None,
             level: Some(level.to_owned()),
@@ -162,7 +162,7 @@ struct FileWriter {
 }
 
 struct DayFile {
-    day: NaiveDate,
+    day: Date,
     file: File,
 }
 
@@ -170,7 +170,7 @@ struct LockedFile<'a>(MutexGuard<'a, DayFile>);
 
 impl FileWriter {
     fn open(dir: PathBuf) -> io::Result<Self> {
-        let day = Utc::now().date_naive();
+        let day = utc_today();
         let file = open_day(&dir, day)?;
         Ok(Self {
             dir,
@@ -179,11 +179,16 @@ impl FileWriter {
     }
 }
 
-fn open_day(dir: &std::path::Path, day: NaiveDate) -> io::Result<File> {
+/// The current UTC date.
+fn utc_today() -> Date {
+    Offset::UTC.to_datetime(Timestamp::now()).date()
+}
+
+fn open_day(dir: &std::path::Path, day: Date) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(format!("slskr-{}.log", day.format("%Y%m%d"))))
+        .open(dir.join(format!("slskr-{}.log", day.strftime("%Y%m%d"))))
 }
 
 impl<'a> MakeWriter<'a> for FileWriter {
@@ -191,7 +196,7 @@ impl<'a> MakeWriter<'a> for FileWriter {
 
     fn make_writer(&'a self) -> Self::Writer {
         let mut current = self.current.locked();
-        let today = Utc::now().date_naive();
+        let today = utc_today();
         if current.day != today {
             // Keep writing to the old file if the new one cannot be opened.
             if let Ok(file) = open_day(&self.dir, today) {
@@ -334,11 +339,11 @@ async fn list_files(
     Ok(Json(files))
 }
 
-fn file_date(value: io::Result<std::time::SystemTime>) -> DateTime<Utc> {
+fn file_date(value: io::Result<std::time::SystemTime>) -> Timestamp {
     value
         .ok()
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(Utc::now)
+        .and_then(|time| Timestamp::try_from(time).ok())
+        .unwrap_or_else(Timestamp::now)
 }
 
 async fn get_file(
@@ -413,13 +418,13 @@ mod tests {
     fn file_writer_moves_to_a_new_file_when_the_day_changes() {
         let dir = tempfile::tempdir().unwrap();
         let writer = FileWriter::open(dir.path().to_path_buf()).unwrap();
-        let yesterday = Utc::now().date_naive().pred_opt().unwrap();
+        let yesterday = utc_today().yesterday().unwrap();
         writer.current.locked().day = yesterday;
         writer.make_writer().write_all(b"today\n").unwrap();
         let today = dir
             .path()
-            .join(format!("slskr-{}.log", Utc::now().format("%Y%m%d")));
+            .join(format!("slskr-{}.log", utc_today().strftime("%Y%m%d")));
         assert_eq!(std::fs::read_to_string(today).unwrap(), "today\n");
-        assert_eq!(writer.current.locked().day, Utc::now().date_naive());
+        assert_eq!(writer.current.locked().day, utc_today());
     }
 }

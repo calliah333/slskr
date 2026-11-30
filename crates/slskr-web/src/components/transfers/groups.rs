@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use slskr_types::transfers::{QueuePosition, Transfer, TransferDirection, TransferState as State};
 
@@ -744,13 +744,13 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     .into_any()
 }
 
-fn waiting_note(file: &Transfer, refreshed: Option<u32>, now: DateTime<Utc>) -> String {
+fn waiting_note(file: &Transfer, refreshed: Option<u32>, now: Timestamp) -> String {
     let place = file.place_in_queue.or(refreshed).filter(|place| *place > 0);
     let mut note = match (file.state, place) {
         (_, Some(place)) => format!("#{place} in queue"),
         (State::QueuedRemotely, None) => "Waiting in the peer's queue".to_owned(),
         (State::QueuedLocally, None) => "Waiting for a free slot".to_owned(),
-        _ => format!("Requested {}", relative(file.requested_at, now)),
+        _ => format!("Requested {}", util::relative_time(file.requested_at, now)),
     };
     if file.attempts > 1 {
         note.push_str(&format!(" · attempt {}", file.attempts));
@@ -758,8 +758,10 @@ fn waiting_note(file: &Transfer, refreshed: Option<u32>, now: DateTime<Utc>) -> 
     note
 }
 
-fn finished_note(file: &Transfer, now: DateTime<Utc>) -> String {
-    let when = file.ended_at.map_or_default(|ended| relative(ended, now));
+fn finished_note(file: &Transfer, now: Timestamp) -> String {
+    let when = file
+        .ended_at
+        .map_or_default(|ended| util::relative_time(ended, now));
     let mut note = match file.state {
         State::Succeeded => format!("Finished {when}"),
         State::Cancelled => format!("Cancelled {when}"),
@@ -782,27 +784,6 @@ fn finished_title(file: &Transfer) -> String {
     }
 }
 
-/// "just now", "5m ago", "2h ago", "3d ago" (or "in 5m" for future times).
-fn relative(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let seconds = (now - then).num_seconds();
-    let (amount, future) = (seconds.unsigned_abs(), seconds < 0);
-    if amount < 45 {
-        return "just now".to_owned();
-    }
-    let text = if amount < 3_600 {
-        format!("{}m", (amount / 60).max(1))
-    } else if amount < 86_400 {
-        format!("{}h", amount / 3_600)
-    } else {
-        format!("{}d", amount / 86_400)
-    };
-    if future {
-        format!("in {text}")
-    } else {
-        format!("{text} ago")
-    }
-}
-
 /// "45s", "3m 10s", "1h 5m".
 fn short_duration(ms: u64) -> String {
     let seconds = ms / 1_000;
@@ -815,8 +796,8 @@ fn short_duration(ms: u64) -> String {
     }
 }
 
-fn date(value: Option<DateTime<Utc>>) -> String {
-    value.map_or_else(|| "—".into(), |date| util::format_date(&date.to_rfc3339()))
+fn date(value: Option<Timestamp>) -> String {
+    value.map_or_else(|| "—".into(), |date| util::format_date(&date.to_string()))
 }
 
 fn bytes_transferred(file: &Transfer) -> String {

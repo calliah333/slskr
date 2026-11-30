@@ -1,6 +1,6 @@
 //! The downloads and incomplete directories (`/api/files/{root}`).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// A file in a listed directory.
@@ -10,8 +10,8 @@ pub struct FilesystemFile {
     /// Path relative to the root (`downloads` or `incomplete`), `/`-separated.
     pub path: String,
     pub size: u64,
-    pub created_at: DateTime<Utc>,
-    pub modified_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub modified_at: Timestamp,
 }
 
 /// A directory listing. Subdirectories carry `files` and `directories` only in recursive
@@ -21,8 +21,8 @@ pub struct FilesystemDirectory {
     pub name: String,
     /// Path relative to the root, `/`-separated; empty for the root itself.
     pub path: String,
-    pub created_at: DateTime<Utc>,
-    pub modified_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub modified_at: Timestamp,
     #[serde(default)]
     pub files: Vec<FilesystemFile>,
     #[serde(default)]

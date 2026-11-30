@@ -2,13 +2,17 @@
 
 use std::collections::HashSet;
 
+use jiff::Timestamp;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use serde_json::Value;
 use slskr_types::events::{Event, EventType};
 
 use super::format;
 use crate::{
-    services::{api, util::get_file_name},
+    services::{
+        api,
+        util::{get_file_name, relative_time},
+    },
     ui::{Alert, Card, EmptyState, Icon},
 };
 
@@ -216,7 +220,7 @@ fn EventRow(event: Event, expanded: RwSignal<HashSet<String>>) -> impl IntoView 
                 </span>
             </td>
             <td class="event-summary"><span class="truncate" title=summary>{summary.clone()}</span></td>
-            <td class="shrink muted" title=format::full(event.timestamp)>{format::relative(event.timestamp)}</td>
+            <td class="shrink muted" title=format::full(event.timestamp)>{relative_time(event.timestamp, Timestamp::now())}</td>
         </tr>
         <tr class="event-detail" id=detail_id hidden=move || !open.get()>
             <td colspan="4">

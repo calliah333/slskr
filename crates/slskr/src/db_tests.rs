@@ -228,3 +228,18 @@ async fn opening_returns_pages_freed_before_a_restart() {
         "the restart did not wait out the maintenance interval"
     );
 }
+
+#[test]
+fn rfc3339_text_keeps_the_stored_form() {
+    // The form chrono's `to_rfc3339` wrote: `+00:00`, and 0, 3, 6 or 9 fractional digits.
+    for (nanos, text) in [
+        (0, "2024-05-01T12:00:00+00:00"),
+        (120_000_000, "2024-05-01T12:00:00.120+00:00"),
+        (123_400_000, "2024-05-01T12:00:00.123400+00:00"),
+        (123_456_789, "2024-05-01T12:00:00.123456789+00:00"),
+    ] {
+        let time = jiff::Timestamp::new(1_714_564_800, nanos).unwrap();
+        assert_eq!(super::rfc3339_text(time), text);
+        assert_eq!(text.parse::<jiff::Timestamp>().unwrap(), time);
+    }
+}

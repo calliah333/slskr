@@ -2,7 +2,7 @@
 //! HTML axis labels in theme text colours, a toggleable legend and a hover tooltip.
 //! Series colours come from `--chart-download` / `--chart-upload` (pages/search.css).
 
-use chrono::{DateTime, Local, Utc};
+use jiff::{SignedDuration, Timestamp};
 use leptos::prelude::*;
 use slskr_types::{
     telemetry::{TransferHistogram, TransferSummaryReport},
@@ -128,15 +128,15 @@ fn format_amount(amount: f64, bytes: bool) -> String {
 }
 
 /// Axis and tooltip date formats for the span shown.
-fn date_formats(first: DateTime<Utc>, last: DateTime<Utc>) -> (&'static str, &'static str) {
+fn date_formats(first: Timestamp, last: Timestamp) -> (&'static str, &'static str) {
     let span = last - first;
-    if span <= chrono::Duration::days(2) {
+    if span <= SignedDuration::from_hours(24 * 2) {
         ("%H:%M", "%b %-d, %H:%M")
-    } else if span <= chrono::Duration::days(14) {
+    } else if span <= SignedDuration::from_hours(24 * 14) {
         ("%a %-d", "%a %b %-d, %H:%M")
-    } else if span <= chrono::Duration::days(100) {
+    } else if span <= SignedDuration::from_hours(24 * 100) {
         ("%b %-d", "%b %-d, %H:%M")
-    } else if span <= chrono::Duration::days(400) {
+    } else if span <= SignedDuration::from_hours(24 * 400) {
         ("%b %-d", "%b %-d, %Y")
     } else {
         ("%b %Y", "%b %-d, %Y")
@@ -282,9 +282,8 @@ pub fn HistoryChart(
             .enumerate()
             .map(|(position, index)| {
                 let text = stamps.with_value(|stamps| {
-                    stamps[index]
-                        .with_timezone(&Local)
-                        .format(axis_format)
+                    crate::services::util::local(stamps[index])
+                        .strftime(axis_format)
                         .to_string()
                 });
                 let class = match position {
@@ -349,7 +348,7 @@ pub fn HistoryChart(
                     </div>
                     {move || hovered.get().map(|index| {
                         let row = amounts.with_value(|amounts| amounts[index]);
-                        let when = stamps.with_value(|stamps| stamps[index].with_timezone(&Local).format(tip_format).to_string());
+                        let when = stamps.with_value(|stamps| crate::services::util::local(stamps[index]).strftime(tip_format).to_string());
                         let x = (index as f64 + 0.5) / count as f64 * 100.0;
                         let (side, offset) = if x > 50.0 { ("right", 100.0 - x) } else { ("left", x) };
                         let style = format!("{side}: calc({offset}% - 0.5rem)");

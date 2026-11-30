@@ -1,6 +1,6 @@
 use std::{borrow::Cow, sync::LazyLock, time::Duration};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use rusqlite::{
     Connection, OptionalExtension, Row, params,
@@ -307,28 +307,24 @@ pub(crate) fn parse_direction(name: &str) -> TransferDirection {
 
 /// A transfer time as stored: nanoseconds since the Unix epoch, saturated outside the
 /// range `i64` covers (years 1677 to 2262).
-pub(crate) fn timestamp(time: DateTime<Utc>) -> i64 {
-    time.timestamp_nanos_opt()
-        .unwrap_or(if time.timestamp() < 0 {
-            i64::MIN
-        } else {
-            i64::MAX
-        })
+pub(crate) fn timestamp(time: Timestamp) -> i64 {
+    let nanos = time.as_nanosecond();
+    i64::try_from(nanos).unwrap_or(if nanos < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// A stored transfer time.
-pub(crate) fn date(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
-    Ok(row
-        .get::<_, Option<i64>>(i)?
-        .map(DateTime::from_timestamp_nanos))
+pub(crate) fn date(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<Timestamp>> {
+    Ok(row.get::<_, Option<i64>>(i)?.map(|nanos| {
+        Timestamp::from_nanosecond(i128::from(nanos)).unwrap_or(Timestamp::UNIX_EPOCH)
+    }))
 }
 
 /// Batch times stay RFC 3339 text; nothing compares them.
-fn rfc3339(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+fn rfc3339(time: Timestamp) -> String {
+    format!("{time:.9}")
 }
 
-fn text_date(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
+fn text_date(row: &Row<'_>, i: usize) -> rusqlite::Result<Option<Timestamp>> {
     row.get::<_, Option<String>>(i)?
         .map(|text| {
             text.parse().map_err(|error| {
@@ -368,14 +364,14 @@ fn transfer(row: &Row<'_>) -> rusqlite::Result<Transfer> {
         percent_complete: 0.0,
         remaining_ms: None,
     };
-    transfer.refresh_derived(Utc::now());
+    transfer.refresh_derived(Timestamp::now());
     Ok(transfer)
 }
 
 /// An upload started in the last week, for the upload limits.
 pub(super) struct Started {
     pub username: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub size: u64,
     pub succeeded: bool,
 }
@@ -392,7 +388,7 @@ pub(super) struct Recovered {
 pub(super) async fn initialize(db: &Database) -> anyhow::Result<Recovered> {
     db.call(|db| {
         let tx = db.transaction()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         tx.execute(
             "UPDATE transfers SET state = 1040, ended_at = ?1,
                 next_attempt_at = NULL, error_id = ?2
@@ -426,7 +422,7 @@ pub(super) async fn initialize(db: &Database) -> anyhow::Result<Recovered> {
             let mut stmt = tx.prepare("SELECT username, started_at, size, state FROM transfers
                 WHERE direction = 'Upload' AND (state & 16) != 0
                     AND ended_at >= ?1 AND started_at >= ?1")?;
-            stmt.query_map([timestamp(now - chrono::TimeDelta::days(7))], |row| Ok(Started {
+            stmt.query_map([timestamp(now - jiff::SignedDuration::from_hours(24 * 7))], |row| Ok(Started {
                 username: row.get(0)?,
                 started_at: date(row, 1)?.ok_or(rusqlite::Error::InvalidQuery)?,
                 size: row.get(2)?,
@@ -474,14 +470,14 @@ pub(super) struct Snapshot {
     id: String,
     size: u64,
     state: TransferState,
-    enqueued: Option<DateTime<Utc>>,
-    started: Option<DateTime<Utc>>,
-    ended: Option<DateTime<Utc>>,
+    enqueued: Option<Timestamp>,
+    started: Option<Timestamp>,
+    ended: Option<Timestamp>,
     bytes: u64,
     speed: f64,
     error: Option<String>,
     attempts: u32,
-    next_attempt: Option<DateTime<Utc>>,
+    next_attempt: Option<Timestamp>,
     removed: bool,
     position: Option<u32>,
 }
@@ -690,7 +686,7 @@ pub(super) async fn prune(db: &Database, r: &RetentionConfig) -> anyhow::Result<
     ];
     db.call(move |db| {
         let tx = db.transaction()?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut removed = Vec::new();
         {
             let mut stmt = tx.prepare_cached(
@@ -706,10 +702,7 @@ pub(super) async fn prune(db: &Database, r: &RetentionConfig) -> anyhow::Result<
                     (528, failed),
                     (1040, failed),
                 ] {
-                    let Some(cutoff) = age
-                        .and_then(|age| chrono::TimeDelta::from_std(age).ok())
-                        .and_then(|age| now.checked_sub_signed(age))
-                    else {
+                    let Some(cutoff) = age.and_then(|age| now.checked_sub(age).ok()) else {
                         continue;
                     };
                     for id in stmt
@@ -732,7 +725,7 @@ pub(super) async fn prune(db: &Database, r: &RetentionConfig) -> anyhow::Result<
 /// in the report rollups (the delete triggers skip rows marked `removed = 2`). Returns
 /// how many were deleted.
 pub(super) async fn purge(db: &Database) -> anyhow::Result<usize> {
-    let cutoff = Utc::now() - PURGE_AFTER;
+    let cutoff = Timestamp::now() - PURGE_AFTER;
     db.call(move |db| {
         let tx = db.transaction()?;
         tx.prepare_cached("UPDATE transfers SET removed = 2 WHERE removed AND ended_at < ?1")?
@@ -894,13 +887,13 @@ mod tests {
         insert(&db, vec![retry.clone(), live.clone(), upload.clone()])
             .await
             .unwrap();
-        let scheduled = Utc::now() + chrono::TimeDelta::minutes(1);
+        let scheduled = Timestamp::now() + jiff::SignedDuration::from_mins(1);
         retry.attempts = 2;
         retry.next_attempt_at = Some(scheduled);
         retry.bytes_transferred = 2;
         live.attempts = 2;
         live.state = TransferState::InProgress;
-        upload.started_at = Some(Utc::now());
+        upload.started_at = Some(Timestamp::now());
         upload.state = TransferState::InProgress;
         save(
             &db,
@@ -965,7 +958,7 @@ mod tests {
                 )?;
                 db.execute(
                     "UPDATE transfers SET state = 48, started_at = ?2, ended_at = ?2 WHERE id = ?1",
-                    params![key(&done), timestamp(Utc::now())],
+                    params![key(&done), timestamp(Timestamp::now())],
                 )?;
                 Ok(())
             }
@@ -999,7 +992,7 @@ mod tests {
             id: "batch-id".into(),
             search_id: None,
             username: "peer".into(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             transfers: Vec::new(),
             destination: Some("folder".into()),
             external_id: Some("record".into()),
@@ -1090,7 +1083,7 @@ mod tests {
     #[tokio::test]
     async fn completed_transfers_page_and_filter_and_the_summary_counts_them_all() {
         let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
-        let start = Utc::now();
+        let start = Timestamp::now();
         let mut rows = Vec::new();
         for i in 0..6_i64 {
             let mut t = new_transfer(
@@ -1107,7 +1100,7 @@ mod tests {
                 } else {
                     TransferState::Succeeded
                 };
-                t.ended_at = Some(start + chrono::Duration::seconds(i));
+                t.ended_at = Some(start + jiff::SignedDuration::from_secs(i));
                 save(&db, vec![Snapshot::new(&t)]).await.unwrap();
             }
             rows.push(t);
@@ -1229,7 +1222,7 @@ mod tests {
                 .is_empty()
         );
         done.state = TransferState::Succeeded;
-        done.ended_at = Some(Utc::now());
+        done.ended_at = Some(Timestamp::now());
         save(&db, vec![Snapshot::new(&done)]).await.unwrap();
 
         let ids = |list: Vec<Transfer>| list.into_iter().map(|t| t.id).collect::<Vec<_>>();
@@ -1334,7 +1327,7 @@ mod tests {
             let age_days = if t.filename.contains("old") { 40 } else { 1 };
             t.state = TransferState::Errored;
             t.error = Some("refused by 1.2.3.4:5".into());
-            t.ended_at = Some(Utc::now() - chrono::TimeDelta::days(age_days));
+            t.ended_at = Some(Timestamp::now() - jiff::SignedDuration::from_hours(24 * age_days));
             t.removed = t.filename.contains("removed");
             t
         });
@@ -1412,7 +1405,7 @@ mod tests {
                 let mut t = t.clone();
                 t.state = TransferState::Errored;
                 t.error = Some(error.into());
-                t.ended_at = Some(Utc::now());
+                t.ended_at = Some(Timestamp::now());
                 t
             })
             .collect();
@@ -1514,7 +1507,7 @@ mod tests {
                 let mut t = t.clone();
                 t.state = TransferState::Errored;
                 t.error = Some(error.into());
-                t.ended_at = Some(Utc::now());
+                t.ended_at = Some(Timestamp::now());
                 t
             })
             .collect();

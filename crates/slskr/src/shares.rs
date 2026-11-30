@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{extract::State, http::StatusCode};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use slskr_types::{config::Config, shares::Share};
 use tokio::{
@@ -56,7 +56,7 @@ impl ScanOptions {
 #[derive(Debug, Serialize, Deserialize)]
 struct Snapshot {
     options: ScanOptions,
-    scanned_at: DateTime<Utc>,
+    scanned_at: Timestamp,
     shares: BTreeMap<String, ShareContents>,
     /// Built from `shares` on first use; never written to the share cache.
     #[serde(skip)]
@@ -153,7 +153,7 @@ impl Attribute {
 struct ShareFile {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    modified: Option<DateTime<Utc>>,
+    modified: Option<Timestamp>,
     size: u64,
     extension: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -356,9 +356,7 @@ impl ShareService {
     fn needs_scan(&self, options: &Config) -> bool {
         self.snapshot_for(options).is_none_or(|snapshot| {
             options.shares.rescan_interval.is_some_and(|interval| {
-                Utc::now()
-                    .signed_duration_since(snapshot.scanned_at)
-                    .to_std()
+                std::time::Duration::try_from(Timestamp::now() - snapshot.scanned_at)
                     .is_ok_and(|age| age >= interval)
             })
         })
@@ -1000,7 +998,7 @@ mod tests {
                 directories: Vec::new(),
                 filters: Vec::new(),
             },
-            scanned_at: Utc::now(),
+            scanned_at: Timestamp::now(),
             shares: BTreeMap::new(),
             index: OnceLock::new(),
             browse: OnceLock::new(),

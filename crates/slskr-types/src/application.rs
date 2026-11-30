@@ -1,6 +1,6 @@
 //! Application state (`GET /api/application`, `state` event).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::server::ServerState;
@@ -58,7 +58,7 @@ impl Default for VersionState {
 pub struct ConnectionWatchdogState {
     pub is_enabled: bool,
     pub is_attempting_connection: bool,
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub next_attempt_at: Option<Timestamp>,
 }
 
 /// The logged-in Soulseek user.

@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::Timestamp;
 use slskr_types::{
     config::{Config, GroupConfig, QueueStrategy},
     transfers::{Transfer, TransferState},
@@ -297,7 +297,7 @@ impl UploadQueue {
 }
 
 struct Completion {
-    started: DateTime<Utc>,
+    started: Timestamp,
     size: u64,
     success: bool,
 }
@@ -319,7 +319,7 @@ impl UploadHistory {
 
     /// Records an upload read back from the store at startup.
     pub(super) fn record_start(&mut self, started: super::store::Started) {
-        if started.started_at >= Utc::now() - TimeDelta::days(7) {
+        if started.started_at >= Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7) {
             self.0
                 .entry(started.username)
                 .or_default()
@@ -332,7 +332,7 @@ impl UploadHistory {
     }
 
     pub(super) fn prune(&mut self) {
-        let cutoff = Utc::now() - TimeDelta::days(7);
+        let cutoff = Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7);
         self.0.retain(|_, entries| {
             entries.retain(|entry| entry.started >= cutoff);
             !entries.is_empty()
@@ -372,7 +372,7 @@ impl UploadHistory {
                 return Err("Too many files".into());
             }
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         for (days, period, limit) in [
             (
                 7,
@@ -396,7 +396,7 @@ impl UploadHistory {
             if limit == Limits::default() {
                 continue;
             }
-            let cutoff = now - TimeDelta::days(days);
+            let cutoff = now - jiff::SignedDuration::from_hours(24 * days);
             let mut failures = 0;
             let mut files = 0;
             let mut bytes = 0_u64;
@@ -510,7 +510,7 @@ mod tests {
             history.check([&upload].into_iter(), &cfg, "default", "peer", 500_001),
             Err("Too many megabytes".into())
         );
-        upload.started_at = Some(Utc::now());
+        upload.started_at = Some(Timestamp::now());
         upload.state = TransferState::Succeeded;
         history.record(&upload);
         assert_eq!(

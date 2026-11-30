@@ -1,6 +1,6 @@
 //! Chat rooms (`/api/rooms`).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::users::UserPresence;
@@ -22,7 +22,7 @@ pub struct Room {
 /// A message in a room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMessage {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub room: String,
     pub username: String,
     pub message: String,

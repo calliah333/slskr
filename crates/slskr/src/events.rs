@@ -9,7 +9,7 @@ use axum::{
     extract::State,
     http::{HeaderName, header::HeaderValue},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::Connection;
 use serde::Deserialize;
 use slskr_types::events::{Event, EventData, EventType};
@@ -81,7 +81,7 @@ impl EventService {
 
     /// Records an event in the history.
     pub fn raise(&self, data: EventData) {
-        let event = Event::new(Uuid::new_v4().to_string(), Utc::now(), data);
+        let event = Event::new(Uuid::new_v4().to_string(), Timestamp::now(), data);
         let _ = self.0.writer.send(event);
     }
 
@@ -113,7 +113,7 @@ async fn run_writer(database: Database, mut queue: mpsc::UnboundedReceiver<Event
                 }
             }
             _ = prune_timer.tick() => {
-                if let Err(error) = database.call(|conn| prune(conn, Utc::now())).await {
+                if let Err(error) = database.call(|conn| prune(conn, Timestamp::now())).await {
                     tracing::warn!(%error, "could not prune the event history");
                 }
             }
@@ -130,7 +130,7 @@ fn insert(conn: &mut Connection, events: &[Event]) -> rusqlite::Result<()> {
         for event in events {
             statement.execute(rusqlite::params![
                 event.id,
-                event.timestamp.to_rfc3339(),
+                crate::db::rfc3339_text(event.timestamp),
                 event.kind.as_str(),
                 event.data.to_string()
             ])?;
@@ -140,11 +140,11 @@ fn insert(conn: &mut Connection, events: &[Event]) -> rusqlite::Result<()> {
 }
 
 /// Removes events older than [`MAX_AGE`] and all but the newest [`MAX_EVENTS`].
-fn prune(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<usize> {
-    let cutoff = now - chrono::TimeDelta::from_std(MAX_AGE).unwrap_or(chrono::TimeDelta::MAX);
+fn prune(conn: &Connection, now: Timestamp) -> rusqlite::Result<usize> {
+    let cutoff = now.checked_sub(MAX_AGE).unwrap_or(Timestamp::MIN);
     let expired = conn
         .prepare_cached("DELETE FROM events WHERE timestamp < ?1")?
-        .execute([cutoff.to_rfc3339()])?;
+        .execute([crate::db::rfc3339_text(cutoff)])?;
     // The subquery is NULL, and nothing is deleted, while there are fewer events.
     let excess = conn
         .prepare_cached(
@@ -173,10 +173,8 @@ fn page(conn: &Connection, offset: u32, limit: u32) -> rusqlite::Result<(Vec<Eve
     let mut events = Vec::new();
     for row in rows {
         let (id, timestamp, kind, data) = row?;
-        let (Ok(timestamp), Some(kind)) = (
-            chrono::DateTime::parse_from_rfc3339(&timestamp),
-            EventType::parse(&kind),
-        ) else {
+        let (Ok(timestamp), Some(kind)) = (timestamp.parse::<Timestamp>(), EventType::parse(&kind))
+        else {
             continue;
         };
         let data = data
@@ -184,7 +182,7 @@ fn page(conn: &Connection, offset: u32, limit: u32) -> rusqlite::Result<(Vec<Eve
             .unwrap_or_default();
         events.push(Event {
             id,
-            timestamp: timestamp.with_timezone(&Utc),
+            timestamp,
             kind,
             data,
         });
@@ -213,18 +211,18 @@ mod tests {
     use super::*;
     use slskr_types::events::EventData;
 
-    fn event(at: DateTime<Utc>) -> Event {
+    fn event(at: Timestamp) -> Event {
         Event::new(Uuid::new_v4().to_string(), at, EventData::ServerConnected)
     }
 
     #[tokio::test]
     async fn history_is_newest_first_and_pruned_by_age_and_count() {
         let db = Database::open(std::path::Path::new(":memory:"), MIGRATIONS).unwrap();
-        let now = Utc::now();
-        let old = event(now - chrono::TimeDelta::days(31));
+        let now = Timestamp::now();
+        let old = event(now - jiff::SignedDuration::from_hours(24 * 31));
         // More than the cap, one second apart, the newest last.
         let recent: Vec<_> = (0..MAX_EVENTS + 5)
-            .map(|i| event(now - chrono::TimeDelta::seconds(i64::from(MAX_EVENTS + 5 - i))))
+            .map(|i| event(now - jiff::SignedDuration::from_secs(i64::from(MAX_EVENTS + 5 - i))))
             .collect();
         let newest = recent.last().unwrap().id.clone();
         let oldest_kept = recent[5].id.clone();

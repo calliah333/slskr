@@ -3,6 +3,10 @@
 //! Number formatting follows JavaScript semantics (`Number.prototype.toFixed`,
 //! `Number.prototype.toString`, `Math.round`).
 
+use jiff::{
+    Timestamp, ZonedDateTime,
+    tz::{Offset, TimeZone},
+};
 use wasm_bindgen::{JsCast, JsValue};
 
 const SIZES: [&str; 9] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
@@ -144,6 +148,44 @@ pub fn format_date(date: &str) -> String {
         .and_then(|function| function.call0(&value).ok())
         .and_then(|result| result.as_string())
         .unwrap_or_default()
+}
+
+/// `time` in the browser's time zone (UTC outside a browser, as in unit tests).
+pub fn local(time: Timestamp) -> ZonedDateTime {
+    time.to_zoned_datetime(TimeZone::fixed(local_offset(time)))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn local_offset(time: Timestamp) -> Offset {
+    let date = js_sys::Date::new(&JsValue::from_f64(time.as_millisecond() as f64));
+    // `getTimezoneOffset` is the minutes UTC is ahead of local time.
+    Offset::from_seconds((-date.get_timezone_offset() * 60.0) as i32).unwrap_or(Offset::UTC)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_offset(_: Timestamp) -> Offset {
+    Offset::UTC
+}
+
+/// How long ago `time` was, compactly for tables and notes: "just now" (under 45s),
+/// "5m ago" (under an hour), "3h ago" (under a day), "2d ago" (under a week), then the
+/// local date ("Nov 3, 2026"). Future times read "in 30s", "in 5m", "in 3h", "in 2d".
+pub fn relative_time(time: Timestamp, now: Timestamp) -> String {
+    let seconds = (now - time).as_secs();
+    let (amount, future) = (seconds.unsigned_abs(), seconds < 0);
+    let span = match (amount, future) {
+        (0..45, false) => return "just now".to_owned(),
+        (0..60, true) => format!("{amount}s"),
+        (0..3_600, _) => format!("{}m", (amount / 60).max(1)),
+        (3_600..86_400, _) => format!("{}h", amount / 3_600),
+        (86_400..604_800, _) => format!("{}d", amount / 86_400),
+        _ => return local(time).strftime("%b %-d, %Y").to_string(),
+    };
+    if future {
+        format!("in {span}")
+    } else {
+        format!("{span} ago")
+    }
 }
 
 /// Truncates `text` to `max_length` UTF-16 units, appending `...` when shortened.
@@ -303,6 +345,31 @@ pub fn stored_flag(key: &'static str) -> leptos::prelude::RwSignal<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_time_is_compact_and_switches_to_a_date_after_a_week() {
+        let now: Timestamp = "2026-11-30T12:00:00Z".parse().unwrap();
+        let ago = |seconds: i64| relative_time(now - jiff::SignedDuration::from_secs(seconds), now);
+        assert_eq!(ago(0), "just now");
+        assert_eq!(ago(44), "just now");
+        assert_eq!(ago(45), "1m ago");
+        assert_eq!(ago(5 * 60 + 59), "5m ago");
+        assert_eq!(ago(3_599), "59m ago");
+        assert_eq!(ago(3_600), "1h ago");
+        assert_eq!(ago(86_399), "23h ago");
+        assert_eq!(ago(86_400), "1d ago");
+        assert_eq!(ago(6 * 86_400 + 86_399), "6d ago");
+        // A week or more: the date, in the local zone (UTC in tests).
+        assert_eq!(ago(7 * 86_400), "Nov 23, 2026");
+        assert_eq!(ago(400 * 86_400), "Oct 26, 2025");
+        // Future times, such as a scheduled retry.
+        assert_eq!(ago(-1), "in 1s");
+        assert_eq!(ago(-30), "in 30s");
+        assert_eq!(ago(-90), "in 1m");
+        assert_eq!(ago(-2 * 3_600), "in 2h");
+        assert_eq!(ago(-3 * 86_400), "in 3d");
+        assert_eq!(ago(-8 * 86_400), "Dec 8, 2026");
+    }
 
     #[test]
     fn format_bytes_as_unit_converts_to_unit() {

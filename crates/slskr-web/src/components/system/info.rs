@@ -1,13 +1,16 @@
 //! System → Info: version, Soulseek connection, daemon addresses and paths, the
 //! distributed network, and restart/shutdown.
 
+use jiff::Timestamp;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use slskr_types::{application::State, config::Config, server::ConnectionState};
 
-use super::format;
 use crate::{
     components::app::AppContext,
-    services::{api, util::format_speed},
+    services::{
+        api,
+        util::{format_speed, relative_time},
+    },
     ui::{Alert, Badge, Card, Icon, Modal, ModalAction, StatusDot},
 };
 
@@ -122,7 +125,7 @@ fn ConnectionCard(state: RwSignal<State>, config: RwSignal<Option<Config>>) -> i
                         } else if w.is_attempting_connection {
                             "Attempting to connect…".to_owned()
                         } else if let Some(next) = w.next_attempt_at {
-                            format!("Next attempt {}", format::relative(next))
+                            format!("Next attempt {}", relative_time(next, Timestamp::now()))
                         } else {
                             "On".to_owned()
                         }

@@ -1,6 +1,6 @@
 //! Searches (`/api/searches`) and their live events.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::users::File;
@@ -70,9 +70,9 @@ pub struct Search {
     pub state: SearchState,
     /// The Soulseek search token.
     pub token: u32,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     #[serde(default)]
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
     #[serde(default)]
     pub response_count: u32,
     #[serde(default)]
@@ -83,7 +83,7 @@ pub struct Search {
 
 impl Search {
     /// Sets `state`, and `ended_at` (to `now`) when the search ends.
-    pub fn set_state(&mut self, state: SearchState, now: DateTime<Utc>) {
+    pub fn set_state(&mut self, state: SearchState, now: Timestamp) {
         self.state = state;
         if state.is_complete() && self.ended_at.is_none() {
             self.ended_at = Some(now);

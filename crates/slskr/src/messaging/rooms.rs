@@ -11,7 +11,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use slskr_types::{
     events::EventData,
     realtime::{Event as LiveEvent, Topic},
@@ -543,7 +543,7 @@ impl Session {
                     .users
                     .is_blacklisted(&message.username, None)
                 {
-                    let timestamp = Utc::now();
+                    let timestamp = Timestamp::now();
                     let is_self = self.is_self(&message.username);
                     let room = message.room;
                     self.update(
@@ -915,7 +915,7 @@ mod tests {
         Update::UserLeft("guest".into()).apply(&mut room);
         Update::TickerRemoved("guest".into()).apply(&mut room);
         assert!(room.tickers.is_empty());
-        let now = Utc::now();
+        let now = Timestamp::now();
         for i in 0..=MESSAGE_LIMIT {
             Update::Message(RoomMessage {
                 room: "private".into(),
@@ -991,7 +991,7 @@ mod tests {
             }
         );
         let message = RoomMessage {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             room: "room".into(),
             username: "guest".into(),
             message: "hi".into(),

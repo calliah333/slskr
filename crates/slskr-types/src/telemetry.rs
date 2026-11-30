@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::transfers::{TransferDirection, TransferState};
@@ -76,7 +76,7 @@ pub type TransferSummaryByState = BTreeMap<TransferState, TransferSummary>;
 pub type TransferSummaryReport = BTreeMap<TransferDirection, TransferSummaryByState>;
 
 /// `GET /api/reports/transfers/histogram`: bucket start → direction → state → summary.
-pub type TransferHistogram = BTreeMap<DateTime<Utc>, TransferSummaryReport>;
+pub type TransferHistogram = BTreeMap<Timestamp, TransferSummaryReport>;
 
 /// `GET /api/reports/transfers/leaderboard`.
 pub type TransferLeaderboard = Vec<TransferSummary>;
@@ -99,13 +99,13 @@ pub struct TransferErrorDetail {
     pub filename: String,
     pub size: u64,
     pub state: TransferState,
-    pub requested_at: DateTime<Utc>,
+    pub requested_at: Timestamp,
     #[serde(default)]
-    pub enqueued_at: Option<DateTime<Utc>>,
+    pub enqueued_at: Option<Timestamp>,
     #[serde(default)]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     #[serde(default)]
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
     #[serde(default)]
     pub bytes_transferred: u64,
     #[serde(default)]
@@ -187,7 +187,7 @@ mod tests {
         );
 
         let mut histogram = TransferHistogram::new();
-        histogram.insert(DateTime::<Utc>::default(), report);
+        histogram.insert(Timestamp::UNIX_EPOCH, report);
         let text = serde_json::to_string(&histogram).unwrap();
         assert!(text.starts_with(r#"{"1970-01-01T00:00:00Z":"#));
         assert_eq!(

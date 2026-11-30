@@ -136,7 +136,7 @@ impl LiveList {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
+    use jiff::Timestamp;
     use slskr_types::transfers::TransferState;
 
     use super::*;
@@ -149,7 +149,7 @@ mod tests {
             "filename": format!("dir\\{id}"),
             "size": 10,
             "state": state,
-            "requested_at": Utc::now(),
+            "requested_at": Timestamp::now(),
         });
         serde_json::from_value(file).unwrap()
     }

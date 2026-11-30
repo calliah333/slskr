@@ -1,13 +1,13 @@
 //! Log records (`GET /api/logs`, `log` events) and log files (`/api/logs/files`).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// A buffered log record.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogRecord {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// The emitting module.
     pub context: Option<String>,
     pub sub_context: Option<String>,
@@ -21,6 +21,6 @@ pub struct LogRecord {
 pub struct LogFile {
     pub name: String,
     pub size: u64,
-    pub created_at: DateTime<Utc>,
-    pub modified_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub modified_at: Timestamp,
 }

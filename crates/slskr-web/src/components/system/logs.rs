@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use jiff::Timestamp;
 use leptos::{html::Div, prelude::*, task::spawn_local_scoped_with_cancellation};
 use slskr_types::logs::{LogFile, LogRecord};
 
@@ -15,7 +16,7 @@ use crate::{
     services::{
         api,
         events::{Event, Topic, use_events},
-        util::{self, download_file, encode_uri_component, format_bytes},
+        util::{self, download_file, encode_uri_component, format_bytes, relative_time},
     },
     ui::{Alert, Card, EmptyState, Icon, Modal},
 };
@@ -230,7 +231,7 @@ fn LiveLog() -> impl IntoView {
                 .map(|line| {
                     format!(
                         "{} {:<5} {}: {}\n",
-                        line.record.timestamp.to_rfc3339(),
+                        line.record.timestamp,
                         line.level.to_uppercase(),
                         line.record.context.as_deref().unwrap_or("-"),
                         line.record.message.as_deref().unwrap_or("")
@@ -238,7 +239,7 @@ fn LiveLog() -> impl IntoView {
                 })
                 .collect()
         });
-        let name = format!("slskr-{}.log", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        let name = format!("slskr-{}.log", Timestamp::now().strftime("%Y%m%d-%H%M%S"));
         if let Err(err) = download_file(text.as_bytes(), &name, Some("text/plain")) {
             error.set(Some(format!("Could not save the log: {err:?}")));
         }
@@ -334,7 +335,7 @@ fn LogLine(line: Line) -> impl IntoView {
         .unwrap_or_default();
     view! {
         <div class=class>
-            <time class="log-line__time" datetime=record.timestamp.to_rfc3339() title=format::full(record.timestamp)>
+            <time class="log-line__time" datetime=record.timestamp.to_string() title=format::full(record.timestamp)>
                 {format::clock(record.timestamp)}
             </time>
             <span class=badge>{level}</span>
@@ -430,7 +431,7 @@ fn LogFiles() -> impl IntoView {
                                                 </td>
                                                 <td class="num muted">{format_bytes(file.size as f64)}</td>
                                                 <td class="hide-sm muted nowrap" title=format::full(file.modified_at)>
-                                                    {format::relative(file.modified_at)}
+                                                    {relative_time(file.modified_at, Timestamp::now())}
                                                 </td>
                                                 <td class="actions">
                                                     <button type="button" class="btn btn--action"

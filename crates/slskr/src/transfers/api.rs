@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use slskr_types::transfers::{
@@ -458,7 +458,7 @@ async fn create_batch(
         id: optional_id(request.id, "id")?.unwrap_or_else(|| Uuid::new_v4().to_string()),
         search_id: optional_id(request.search_id, "search_id")?,
         username: request.username,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         destination: request.destination,
         external_id: request.external_id,
         transfers: Vec::new(),

@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::Timestamp;
 use slskr_types::{
     config::{Config, DownloadsConfig, OnConflict},
     events::{DirectoryComplete, EventData, FileComplete},
@@ -711,9 +711,7 @@ impl TransferService {
                 return;
             };
             if let Some(entry) = runtime.active.get_mut(&t.id) {
-                entry.transfer.next_attempt_at = TimeDelta::from_std(delay)
-                    .ok()
-                    .and_then(|delay| Utc::now().checked_add_signed(delay));
+                entry.transfer.next_attempt_at = Timestamp::now().checked_add(delay).ok();
                 entry.touch();
             }
             delay
@@ -852,7 +850,7 @@ impl TransferService {
             if let Some(at) = next.take() {
                 tokio::select! {
                     _ = cancel.cancelled() => {},
-                    _ = tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()) => {},
+                    _ = tokio::time::sleep(Duration::try_from(at - Timestamp::now()).unwrap_or_default()) => {},
                 }
             }
             let result = match self.wait_for_login(&cancel).await {
@@ -921,7 +919,7 @@ impl TransferService {
         id: &str,
         retry: &DownloadsConfig,
         error: &Error,
-    ) -> Option<DateTime<Utc>> {
+    ) -> Option<Timestamp> {
         let mut runtime = self.runtime();
         let entry = runtime.active.get_mut(id)?;
         let t = &mut entry.transfer;
@@ -932,10 +930,9 @@ impl TransferService {
             .retry_delay
             .saturating_mul(1_u32 << t.attempts.saturating_sub(1).min(30))
             .min(retry.retry_max_delay);
-        let at = TimeDelta::from_std(delay)
-            .ok()
-            .and_then(|delay| Utc::now().checked_add_signed(delay))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        let at = Timestamp::now()
+            .checked_add(delay)
+            .unwrap_or(Timestamp::MAX);
         t.next_attempt_at = Some(at);
         t.state = TransferState::QueuedLocally;
         t.error = Some(error_text(error));
@@ -1110,10 +1107,12 @@ impl TransferService {
             || t.direction == TransferDirection::Upload && state == TransferState::QueuedLocally)
             && t.enqueued_at.is_none()
         {
-            t.enqueued_at = Some(Utc::now());
+            t.enqueued_at = Some(Timestamp::now());
         }
         if t.started_at.is_none() {
-            t.started_at = wire.start_time.map(DateTime::<Utc>::from);
+            t.started_at = wire
+                .start_time
+                .and_then(|time| Timestamp::try_from(time).ok());
         }
         entry.remote_size_invalid = wire.size > i64::MAX as u64;
         if !entry.remote_size_invalid {
@@ -1163,9 +1162,9 @@ impl TransferService {
             };
             t.state = disposition;
             t.error = reason;
-            t.ended_at = Some(Utc::now());
+            t.ended_at = Some(Timestamp::now());
             t.next_attempt_at = None;
-            t.refresh_derived(Utc::now());
+            t.refresh_derived(Timestamp::now());
             let transfer = t.clone();
             entry.touch();
             let offset = entry.offset;
@@ -1262,7 +1261,7 @@ impl TransferService {
             let mut runtime = self.runtime();
             let bus = &self.0.core.bus;
             let publish = bus.wants(Topic::Transfers);
-            let (instant, now) = (Instant::now(), Utc::now());
+            let (instant, now) = (Instant::now(), Timestamp::now());
             let mut changed = Vec::new();
             let mut updates = Vec::new();
             let mut directions = [false; 2];
@@ -1343,7 +1342,7 @@ impl TransferService {
         // Batches are published under the runtime lock (see `flush_with`).
         let runtime = self.runtime();
         let seq = self.0.core.bus.seq();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut transfers = runtime
             .active
             .values()
@@ -1370,7 +1369,7 @@ impl TransferService {
     }
 
     fn overlay(&self, transfers: &mut [Transfer]) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let runtime = self.runtime();
         for transfer in transfers {
             if let Some(entry) = runtime.active.get(&transfer.id) {
@@ -1553,7 +1552,7 @@ fn new_transfer(
         root: None,
         size,
         state: TransferState::QueuedLocally,
-        requested_at: Utc::now(),
+        requested_at: Timestamp::now(),
         enqueued_at: None,
         started_at: None,
         ended_at: None,
@@ -1704,7 +1703,7 @@ mod tests {
         let file = r"Music\a.flac";
         let mut runtime = Runtime::default();
         let mut first = upload(file);
-        first.ended_at = Some(Utc::now());
+        first.ended_at = Some(Timestamp::now());
         first.state = TransferState::Succeeded;
         let first_id = first.id.clone();
         runtime.insert(first, CancellationToken::new(), None, true);

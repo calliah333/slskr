@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use jiff::Timestamp;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use leptos_router::{components::A, hooks::use_params_map};
 use slskr_types::files::FilesystemDirectory;
@@ -11,7 +12,7 @@ use crate::{
     config,
     services::{
         api,
-        util::{encode_uri_component, format_bytes},
+        util::{encode_uri_component, format_bytes, relative_time},
     },
     ui::{Alert, Card, EmptyState, Icon, Modal},
 };
@@ -78,7 +79,7 @@ struct Entry {
     path: String,
     is_dir: bool,
     size: Option<u64>,
-    modified: chrono::DateTime<chrono::Utc>,
+    modified: Timestamp,
 }
 
 #[component]
@@ -320,7 +321,7 @@ fn Directory(root: &'static str) -> impl IntoView {
                                             </td>
                                             <td class="files-name">{name_cell}</td>
                                             <td class="num muted">{size.map_or_else(|| "—".to_owned(), |s| format_bytes(s as f64))}</td>
-                                            <td class="hide-sm muted nowrap" title=format::full(modified)>{format::relative(modified)}</td>
+                                            <td class="hide-sm muted nowrap" title=format::full(modified)>{relative_time(modified, Timestamp::now())}</td>
                                             <td class="actions">
                                                 <button type="button" class="btn btn--action is-danger"
                                                     aria-label=format!("Delete {kind} {name}") title=format!("Delete {kind}")

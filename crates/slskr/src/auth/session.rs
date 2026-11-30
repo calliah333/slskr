@@ -15,7 +15,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -56,22 +56,22 @@ type TokenHash = [u8; 32];
 pub struct SessionRecord {
     pub username: String,
     pub role: Role,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub last_seen_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub last_seen_at: Timestamp,
 }
 
 enum Write {
     Insert(TokenHash, SessionRecord),
     Touch {
         hash: TokenHash,
-        expires_at: DateTime<Utc>,
-        last_seen_at: DateTime<Utc>,
+        expires_at: Timestamp,
+        last_seen_at: Timestamp,
     },
     Delete(TokenHash),
     /// Credentials changed: drop every session and remember the new fingerprint.
     Reset(Vec<u8>),
-    Prune(DateTime<Utc>),
+    Prune(Timestamp),
     Flush,
 }
 
@@ -92,19 +92,17 @@ pub struct SessionStore {
     inner: Arc<Inner>,
 }
 
-fn timestamp(time: DateTime<Utc>) -> String {
+fn timestamp(time: Timestamp) -> String {
     // Fixed width, so SQL text comparison orders like time.
-    time.to_rfc3339_opts(SecondsFormat::Millis, true)
+    format!("{time:.3}")
 }
 
-fn parse_timestamp(text: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|time| time.with_timezone(&Utc))
+fn parse_timestamp(text: &str) -> Option<Timestamp> {
+    text.parse().ok()
 }
 
-fn delta(duration: Duration) -> TimeDelta {
-    TimeDelta::from_std(duration).unwrap_or(TimeDelta::MAX)
+fn delta(duration: Duration) -> SignedDuration {
+    SignedDuration::try_from(duration).unwrap_or(SignedDuration::MAX)
 }
 
 /// SHA-256 of a presented token; `None` unless it is a well-formed token.
@@ -235,7 +233,7 @@ impl SessionStore {
     ) -> anyhow::Result<Self> {
         let database = Database::open(path, MIGRATIONS)?;
         let (username, password) = (username.to_owned(), password.to_owned());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let (salt, sessions) = database
             .call(move |connection| {
                 let transaction = connection.transaction()?;
@@ -355,14 +353,14 @@ impl SessionStore {
 
     /// Creates a session and returns its token.
     pub async fn create(&self, username: &str, role: Role) -> anyhow::Result<String> {
-        self.create_at(username, role, Utc::now()).await
+        self.create_at(username, role, Timestamp::now()).await
     }
 
     async fn create_at(
         &self,
         username: &str,
         role: Role,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> anyhow::Result<String> {
         let raw: [u8; TOKEN_BYTES] = crate::random();
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
@@ -382,10 +380,10 @@ impl SessionStore {
 
     /// The unexpired session for `token`, without refreshing it.
     pub fn lookup(&self, token: &str) -> Option<SessionRecord> {
-        self.lookup_at(token, Utc::now())
+        self.lookup_at(token, Timestamp::now())
     }
 
-    fn lookup_at(&self, token: &str, now: DateTime<Utc>) -> Option<SessionRecord> {
+    fn lookup_at(&self, token: &str, now: Timestamp) -> Option<SessionRecord> {
         let hash = hash_token(token)?;
         let record = self.sessions().get(&hash).cloned()?;
         if record.expires_at > now {
@@ -400,10 +398,10 @@ impl SessionStore {
     /// Extends an unexpired session when its last refresh is at least
     /// [`REFRESH_INTERVAL`] old. Returns true when it was extended (re-send the cookie).
     pub fn touch(&self, token: &str) -> bool {
-        self.touch_at(token, Utc::now())
+        self.touch_at(token, Timestamp::now())
     }
 
-    fn touch_at(&self, token: &str, now: DateTime<Utc>) -> bool {
+    fn touch_at(&self, token: &str, now: Timestamp) -> bool {
         let Some(hash) = hash_token(token) else {
             return false;
         };
@@ -461,10 +459,10 @@ impl SessionStore {
 
     /// Removes expired sessions; returns how many were removed from memory.
     pub fn prune(&self) -> usize {
-        self.prune_at(Utc::now())
+        self.prune_at(Timestamp::now())
     }
 
-    fn prune_at(&self, now: DateTime<Utc>) -> usize {
+    fn prune_at(&self, now: Timestamp) -> usize {
         let removed = {
             let mut sessions = self.sessions_mut();
             let before = sessions.len();
@@ -486,7 +484,7 @@ impl SessionStore {
 
     /// Moves a session's timestamps `by` into the past.
     #[cfg(test)]
-    pub(crate) fn backdate(&self, token: &str, by: TimeDelta) {
+    pub(crate) fn backdate(&self, token: &str, by: SignedDuration) {
         let hash = hash_token(token).expect("token");
         if let Some(record) = self.sessions_mut().get_mut(&hash) {
             record.created_at -= by;
@@ -526,8 +524,8 @@ mod tests {
 
     const TTL: Duration = Duration::from_secs(30 * 86_400);
 
-    fn hours(n: i64) -> TimeDelta {
-        TimeDelta::hours(n)
+    fn hours(n: i64) -> SignedDuration {
+        SignedDuration::from_hours(n)
     }
 
     #[tokio::test]
@@ -566,14 +564,14 @@ mod tests {
     #[tokio::test]
     async fn expiry_and_sliding_refresh() {
         let store = SessionStore::memory(Duration::from_secs(10 * 3_600));
-        let start = Utc::now();
+        let start = Timestamp::now();
         let token = store
             .create_at("admin", Role::Administrator, start)
             .await
             .unwrap();
 
         // Not due within the refresh interval.
-        assert!(!store.touch_at(&token, start + TimeDelta::minutes(59)));
+        assert!(!store.touch_at(&token, start + SignedDuration::from_mins(59)));
         let record = store.lookup_at(&token, start).unwrap();
         assert_eq!(record.expires_at, start + hours(10));
 
@@ -583,7 +581,7 @@ mod tests {
         assert_eq!(record.last_seen_at, start + hours(2));
         assert_eq!(record.expires_at, start + hours(12));
         // Only once per interval.
-        assert!(!store.touch_at(&token, start + hours(2) + TimeDelta::minutes(30)));
+        assert!(!store.touch_at(&token, start + hours(2) + SignedDuration::from_mins(30)));
 
         // Valid just before expiry, gone at it, and never refreshed once expired.
         assert!(store.lookup_at(&token, start + hours(11)).is_some());
@@ -595,7 +593,7 @@ mod tests {
     #[tokio::test]
     async fn prune_removes_only_expired() {
         let store = SessionStore::memory(Duration::from_secs(3_600));
-        let start = Utc::now();
+        let start = Timestamp::now();
         let old = store
             .create_at("a", Role::Administrator, start)
             .await
@@ -620,7 +618,7 @@ mod tests {
         let token = store.create("admin", Role::Administrator).await.unwrap();
         let removed = store.create("admin", Role::Administrator).await.unwrap();
         store.remove(&removed).await.unwrap();
-        let start = Utc::now() + hours(2);
+        let start = Timestamp::now() + hours(2);
         assert!(store.touch_at(&token, start));
         store.flush().await.unwrap();
         drop(store);
@@ -662,7 +660,7 @@ mod tests {
             .await
             .unwrap();
         let token = store
-            .create_at("a", Role::Administrator, Utc::now() - hours(1))
+            .create_at("a", Role::Administrator, Timestamp::now() - hours(1))
             .await
             .unwrap();
         store.flush().await.unwrap();

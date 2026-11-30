@@ -9,7 +9,7 @@ use crate::{auth::Authenticated, db::Database};
 // Transfer times are stored as nanoseconds since the epoch (see the transfer store).
 use crate::transfers::{stored_date as datetime, stored_id, stored_time as timestamp};
 use axum::extract::State;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use slskr_types::telemetry::{
     LeaderboardSortBy, SortOrder, TransferDirectorySummary, TransferErrorDetail,
@@ -25,42 +25,45 @@ macro_rules! completed_states {
         "16, 48, 80, 144, 272, 528, 1040"
     };
 }
-// Reference genesis (2020-12-30 06:22 UTC) and DateTime's year 1–9999 bounds.
-const GENESIS: DateTime<Utc> = utc(1_609_309_320, 0);
-const MIN_TIME: DateTime<Utc> = utc(-62_135_596_800, 0);
-const MAX_TIME: DateTime<Utc> = utc(253_402_300_799, 999_999_999);
+// Reference genesis (2020-12-30 06:22 UTC), and the widest default window: year 1 to the latest
+// time jiff represents.
+const GENESIS: Timestamp = utc(1_609_309_320, 0);
+const MIN_TIME: Timestamp = utc(-62_135_596_800, 0);
+const MAX_TIME: Timestamp = Timestamp::MAX;
 /// Upper bound on histogram buckets, a guard for the bucket width computed from
 /// `buckets` (at most 1000) and the window.
 const MAX_HISTOGRAM_BUCKETS: i64 = 10_000;
 
 /// First bucket start, snapped to the Unix epoch like the SQL bucket formula.
-fn histogram_begin(start: DateTime<Utc>, seconds: i64) -> i64 {
-    start.timestamp() / seconds * seconds
+fn histogram_begin(start: Timestamp, seconds: i64) -> i64 {
+    floor_second(start) / seconds * seconds
 }
 
 /// Number of `seconds`-wide buckets that start before `end`.
-fn histogram_bucket_count(start: DateTime<Utc>, end: DateTime<Utc>, seconds: i64) -> i64 {
+fn histogram_bucket_count(start: Timestamp, end: Timestamp, seconds: i64) -> i64 {
     let seconds = seconds.max(1);
-    let end = end.timestamp() + i64::from(end.timestamp_subsec_nanos() > 0);
+    let end = floor_second(end) + i64::from(end.subsec_nanosecond() != 0);
     let span = (end - histogram_begin(start, seconds)).max(0);
     (span + seconds - 1) / seconds
 }
 
-fn empty_histogram(start: DateTime<Utc>, end: DateTime<Utc>, seconds: i64) -> TransferHistogram {
+fn empty_histogram(start: Timestamp, end: Timestamp, seconds: i64) -> TransferHistogram {
     let mut histogram = TransferHistogram::new();
     let mut bucket = histogram_begin(start, seconds);
-    while let Some(at) = DateTime::from_timestamp(bucket, 0).filter(|&at| at < end) {
+    while let Some(at) = Timestamp::from_second(bucket).ok().filter(|&at| at < end) {
         histogram.insert(at, empty_summary());
         bucket += seconds;
     }
     histogram
 }
 
-const fn utc(seconds: i64, nanos: u32) -> DateTime<Utc> {
-    match DateTime::from_timestamp(seconds, nanos) {
-        Some(time) => time,
-        None => panic!("invalid report timestamp"),
-    }
+const fn utc(seconds: i64, nanos: i32) -> Timestamp {
+    Timestamp::constant(seconds, nanos)
+}
+
+/// Whole seconds since the Unix epoch, rounded down (also before 1970).
+fn floor_second(time: Timestamp) -> i64 {
+    i64::try_from(time.as_nanosecond().div_euclid(1_000_000_000)).unwrap_or(i64::MIN)
 }
 
 /// Whole milliseconds of an average in seconds.
@@ -79,14 +82,14 @@ struct Split {
 impl Split {
     const HOUR: i64 = 3600;
 
-    fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
-        let first = start.timestamp().div_euclid(Self::HOUR) * Self::HOUR;
-        let full_start = if start.timestamp() == first && start.timestamp_subsec_nanos() == 0 {
+    fn new(start: Timestamp, end: Timestamp) -> Self {
+        let first = floor_second(start).div_euclid(Self::HOUR) * Self::HOUR;
+        let full_start = if floor_second(start) == first && start.subsec_nanosecond() == 0 {
             first
         } else {
             first + Self::HOUR
         };
-        let full_end = end.timestamp().div_euclid(Self::HOUR) * Self::HOUR;
+        let full_end = floor_second(end).div_euclid(Self::HOUR) * Self::HOUR;
         // Stored times are nanoseconds, clamped like `timestamp` outside i64.
         let nanos = |seconds: i64| {
             seconds
@@ -185,7 +188,7 @@ impl ReportsService {
         }
     }
 
-    async fn oldest_requested(&self) -> anyhow::Result<Option<DateTime<Utc>>> {
+    async fn oldest_requested(&self) -> anyhow::Result<Option<Timestamp>> {
         self.database
             .call(|db| {
                 // The first stored transfer, or the first rollup hour: removed rows
@@ -203,8 +206,8 @@ impl ReportsService {
 
     pub async fn summary(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         direction: Option<&str>,
         username: Option<&str>,
     ) -> anyhow::Result<TransferSummaryReport> {
@@ -239,8 +242,8 @@ impl ReportsService {
 
     pub async fn histogram(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         interval_seconds: i64,
         direction: Option<&str>,
         username: Option<&str>,
@@ -288,7 +291,7 @@ impl ReportsService {
                     a, b, c, d, e, f, seconds, direction, username
                 ])?;
                 while let Some(row) = rows.next()? {
-                    let Some(summary) = DateTime::from_timestamp(row.get(0)?, 0)
+                    let Some(summary) = Timestamp::from_second(row.get(0)?).ok()
                         .and_then(|at| histogram.get_mut(&at))
                     else {
                         continue;
@@ -317,8 +320,8 @@ impl ReportsService {
     /// Fast chart totals from completed hours, with the raw rows at the two edges.
     async fn chart(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         seconds: i64,
     ) -> anyhow::Result<TransferHistogram> {
         let split = Split::new(start, end);
@@ -338,7 +341,8 @@ impl ReportsService {
                 let [a, b, c, d, e, f] = split.params();
                 let mut rows = stmt.query(rusqlite::params![a, b, c, d, e, f, seconds])?;
                 while let Some(row) = rows.next()? {
-                    let Some(summary) = DateTime::from_timestamp(row.get(0)?, 0)
+                    let Some(summary) = Timestamp::from_second(row.get(0)?)
+                        .ok()
                         .and_then(|at| histogram.get_mut(&at))
                     else {
                         continue;
@@ -363,8 +367,8 @@ impl ReportsService {
     pub async fn leaderboard(
         &self,
         direction: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         sort: LeaderboardSortBy,
         order: SortOrder,
         page: Page,
@@ -417,8 +421,8 @@ impl ReportsService {
     pub async fn errors(
         &self,
         direction: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         username: Option<&str>,
         order: SortOrder,
         page: Page,
@@ -451,8 +455,8 @@ impl ReportsService {
     pub async fn error_pareto(
         &self,
         direction: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         username: Option<&str>,
         page: Page,
     ) -> anyhow::Result<Vec<TransferErrorSummary>> {
@@ -495,8 +499,8 @@ impl ReportsService {
     pub async fn user_report(
         &self,
         username: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> anyhow::Result<UserTransferReport> {
         let mut result = UserTransferReport::new();
         let mut summary = self.summary(start, end, None, Some(username)).await?;
@@ -549,8 +553,8 @@ impl ReportsService {
 
     pub async fn directories(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         username: Option<&str>,
         page: Page,
     ) -> anyhow::Result<Vec<TransferDirectorySummary>> {
@@ -588,8 +592,8 @@ fn empty_summary() -> TransferSummaryReport {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Window {
-    start: Option<DateTime<Utc>>,
-    end: Option<DateTime<Utc>>,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
     direction: Option<TransferDirection>,
     username: Option<String>,
     limit: Option<u32>,
@@ -602,9 +606,9 @@ struct Window {
 impl Window {
     fn bounds(
         &self,
-        default_start: DateTime<Utc>,
-        default_end: DateTime<Utc>,
-    ) -> ApiResult<(DateTime<Utc>, DateTime<Utc>)> {
+        default_start: Timestamp,
+        default_end: Timestamp,
+    ) -> ApiResult<(Timestamp, Timestamp)> {
         let start = self.start.unwrap_or(default_start);
         let end = self.end.unwrap_or(default_end);
         if start >= end {
@@ -613,9 +617,9 @@ impl Window {
         Ok((start, end))
     }
 
-    fn recent_bounds(&self) -> ApiResult<(DateTime<Utc>, DateTime<Utc>)> {
-        let now = Utc::now();
-        self.bounds(now - Duration::days(7), now)
+    fn recent_bounds(&self) -> ApiResult<(Timestamp, Timestamp)> {
+        let now = Timestamp::now();
+        self.bounds(now - SignedDuration::from_hours(24 * 7), now)
     }
 
     fn direction(&self) -> Option<&'static str> {
@@ -645,12 +649,12 @@ impl Window {
     }
 
     /// Bucket width in seconds.
-    fn histogram_seconds(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> ApiResult<i64> {
+    fn histogram_seconds(&self, start: Timestamp, end: Timestamp) -> ApiResult<i64> {
         let buckets = self.buckets.unwrap_or(100);
         if !(1..=1000).contains(&buckets) {
             return Err(ApiError::bad_request("buckets must be between 1 and 1000"));
         }
-        Ok((end.signed_duration_since(start).num_seconds() / i64::from(buckets)).max(1))
+        Ok(((end - start).as_secs() / i64::from(buckets)).max(1))
     }
 }
 
@@ -714,9 +718,9 @@ async fn chart(
                 })
             })
             .await?
-            .and_then(|hour| DateTime::from_timestamp(hour, 0))
+            .and_then(|hour| Timestamp::from_second(hour).ok())
             .unwrap_or(GENESIS)
-            .min(end - Duration::hours(1));
+            .min(end - SignedDuration::from_hours(1));
     }
     let seconds = q.histogram_seconds(start, end)?;
     let hours = (seconds + 3599) / 3600;
@@ -729,7 +733,7 @@ async fn leaderboard(
     Query(q): Query<Window>,
 ) -> ApiResult<Json<TransferLeaderboard>> {
     let direction = q.required_direction()?;
-    let (start, end) = q.bounds(GENESIS, Utc::now())?;
+    let (start, end) = q.bounds(GENESIS, Timestamp::now())?;
     let page = q.paging()?;
     Ok(Json(
         reports
@@ -791,7 +795,7 @@ async fn user_report(
     if username.trim().is_empty() {
         return Err(ApiError::bad_request("username is required"));
     }
-    let (start, end) = q.bounds(GENESIS, Utc::now())?;
+    let (start, end) = q.bounds(GENESIS, Timestamp::now())?;
     Ok(Json(reports.user_report(&username, start, end).await?))
 }
 
@@ -823,8 +827,8 @@ pub fn routes() -> Routes {
 mod tests {
     use super::*;
 
-    const START: DateTime<Utc> = utc(1_767_225_600, 0);
-    const END: DateTime<Utc> = utc(1_767_225_720, 250_000_000);
+    const START: Timestamp = utc(1_767_225_600, 0);
+    const END: Timestamp = utc(1_767_225_720, 250_000_000);
 
     #[test]
     fn queries_use_snake_case_names_and_values() {
@@ -865,10 +869,10 @@ mod tests {
     async fn histogram_rejects_unbounded_bucket_counts() {
         assert_eq!(histogram_bucket_count(START, END, 120), 2);
         assert_eq!(
-            histogram_bucket_count(START, START + Duration::minutes(4), 120),
+            histogram_bucket_count(START, START + SignedDuration::from_mins(4), 120),
             2
         );
-        let end = utc(253_402_214_400, 0);
+        let end = utc(253_402_128_000, 0);
         assert!(histogram_bucket_count(GENESIS, end, 120) > MAX_HISTOGRAM_BUCKETS);
         assert!(
             fixture()
@@ -958,8 +962,8 @@ mod tests {
     #[tokio::test]
     async fn chart_keeps_exact_edges_and_tracks_transfer_changes() {
         let (reports, _directory) = fixture();
-        let start = START - Duration::minutes(5);
-        let end = START + Duration::hours(2) + Duration::minutes(2);
+        let start = START - SignedDuration::from_mins(5);
+        let end = START + SignedDuration::from_hours(2) + SignedDuration::from_mins(2);
         let chart = |histogram: &TransferHistogram, hour, direction, state| {
             let summary = &histogram[&hour][&direction][&state];
             (summary.count, summary.total_bytes)
@@ -1024,7 +1028,7 @@ mod tests {
         assert_eq!(
             chart(
                 &updated,
-                START + Duration::hours(1),
+                START + SignedDuration::from_hours(1),
                 TransferDirection::Download,
                 TransferState::Succeeded
             ),
@@ -1033,7 +1037,7 @@ mod tests {
         assert_eq!(
             chart(
                 &updated,
-                START + Duration::hours(2),
+                START + SignedDuration::from_hours(2),
                 TransferDirection::Download,
                 TransferState::Succeeded
             ),
@@ -1070,7 +1074,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(histogram.len(), 2);
-        let final_bucket = &histogram[&(START + Duration::minutes(2))];
+        let final_bucket = &histogram[&(START + SignedDuration::from_mins(2))];
         // d2 alone: 600 bytes over the exact 2.25 s (whole seconds once made it 2 s).
         assert_eq!(
             final_bucket[&TransferDirection::Download][&TransferState::Succeeded].average_speed,
@@ -1232,8 +1236,8 @@ mod tests {
         }
 
         // Whole hours come from the rollups and the edges from the transfers.
-        let start = START - Duration::minutes(30);
-        let end = START + Duration::hours(2) + Duration::minutes(30);
+        let start = START - SignedDuration::from_mins(30);
+        let end = START + SignedDuration::from_hours(2) + SignedDuration::from_mins(30);
         let summary = reports
             .summary(start, end, Some("Upload"), None)
             .await

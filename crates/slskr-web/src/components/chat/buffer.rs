@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date};
 use leptos::{ev::KeyboardEvent, html, prelude::*};
 
 use crate::{
@@ -43,14 +43,14 @@ pub(crate) fn use_own_nick() -> Signal<String> {
 pub(crate) const OFFLINE_REASON: &str = "Not connected to the Soulseek server";
 
 /// `14:05` in local time.
-pub(crate) fn clock(at: &DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%H:%M").to_string()
+pub(crate) fn clock(at: &Timestamp) -> String {
+    util::local(*at).strftime("%H:%M").to_string()
 }
 
 /// The full local timestamp, for `title` attributes.
-pub(crate) fn full_time(at: &DateTime<Utc>) -> String {
-    at.with_timezone(&Local)
-        .format("%A, %-d %B %Y %H:%M:%S")
+pub(crate) fn full_time(at: &Timestamp) -> String {
+    util::local(*at)
+        .strftime("%A, %-d %B %Y %H:%M:%S")
         .to_string()
 }
 
@@ -85,7 +85,7 @@ pub(crate) enum Body {
 pub(crate) struct Entry {
     /// Unique and stable (the list's `For` key).
     pub key: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// Sent by us (messages) or caused by us (local event lines): keeps the view at the
     /// bottom.
     pub own: bool,
@@ -93,7 +93,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub fn message(key: String, at: DateTime<Utc>, nick: String, own: bool, text: String) -> Self {
+    pub fn message(key: String, at: Timestamp, nick: String, own: bool, text: String) -> Self {
         Self {
             key,
             at,
@@ -117,7 +117,7 @@ pub(crate) fn push_event(
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let entry = Entry {
         key: format!("event:{}", NEXT.fetch_add(1, Ordering::Relaxed)),
-        at: Utc::now(),
+        at: Timestamp::now(),
         own,
         body: Body::Event {
             tone,
@@ -144,7 +144,7 @@ pub(crate) fn merge(mut messages: Vec<Entry>, events: Events, buffer: &str) -> V
 /// Rows the buffer renders: day changes and lines.
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    Day(NaiveDate),
+    Day(Date),
     Line { entry: Entry, repeat: bool },
 }
 
@@ -157,8 +157,8 @@ impl Row {
     }
 }
 
-fn local_day(at: &DateTime<Utc>) -> NaiveDate {
-    at.with_timezone(&Local).date_naive()
+fn local_day(at: &Timestamp) -> Date {
+    util::local(*at).date()
 }
 
 fn rows(entries: &[Entry]) -> Vec<Row> {
@@ -272,7 +272,7 @@ pub(crate) fn BufferView(
                     <For each=move || rows.get() key=Row::key children=move |row| match row {
                         Row::Day(day) => view! {
                             <div class="line line--day" role="separator">
-                                {format!("\u{2014} {} \u{2014}", day.format("%A, %-d %B %Y"))}
+                                {format!("\u{2014} {} \u{2014}", day.strftime("%A, %-d %B %Y"))}
                             </div>
                         }.into_any(),
                         Row::Line { entry, repeat } => line_view(entry, repeat, own_nick).into_any(),
@@ -291,7 +291,7 @@ pub(crate) fn BufferView(
 
 fn line_view(entry: Entry, repeat: bool, own_nick: Signal<String>) -> impl IntoView {
     let title = full_time(&entry.at);
-    let datetime = entry.at.to_rfc3339();
+    let datetime = entry.at.to_string();
     let time = view! {
         <time class="line__time" datetime=datetime title=title>{clock(&entry.at)}</time>
     };
@@ -566,13 +566,12 @@ pub(crate) fn focus_later(id: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use std::assert_matches;
 
     fn message(key: &str, nick: &str, minute: u32) -> Entry {
         Entry::message(
             key.into(),
-            Utc.with_ymd_and_hms(2026, 11, 22, 12, minute, 0).unwrap(),
+            format!("2026-11-22T12:{minute:02}:00Z").parse().unwrap(),
             nick.into(),
             false,
             "x".into(),

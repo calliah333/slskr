@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use leptos::prelude::*;
 use leptos_router::{
     NavigateOptions,
@@ -84,7 +84,7 @@ fn room_entries(messages: &[RoomMessage]) -> Vec<Entry> {
         .map(|m| {
             let base = format!(
                 "{}:{}:{}",
-                m.timestamp.timestamp_millis(),
+                m.timestamp.as_millisecond(),
                 m.username,
                 m.message
             );
@@ -133,7 +133,7 @@ pub fn Rooms() -> impl IntoView {
     let events: Events = RwSignal::new(Vec::new());
     // Unread counts of the other rooms, and when each room was last read.
     let unread = RwSignal::new(HashMap::<String, u32>::new());
-    let last_seen = StoredValue::new(HashMap::<String, DateTime<Utc>>::new());
+    let last_seen = StoredValue::new(HashMap::<String, Timestamp>::new());
     let room_list = RwSignal::new(Vec::<RoomInfo>::new());
     let conversations = RwSignal::new(Vec::<Conversation>::new());
     let queries_loaded = RwSignal::new(false);
@@ -256,9 +256,9 @@ pub fn Rooms() -> impl IntoView {
                         .try_update_value(|seen| {
                             *seen
                                 .entry(room.clone())
-                                .or_insert_with(|| newest.unwrap_or(DateTime::<Utc>::MIN_UTC))
+                                .or_insert_with(|| newest.unwrap_or(Timestamp::MIN))
                         })
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+                        .unwrap_or(Timestamp::MIN);
                     let count = value
                         .iter()
                         .filter(|m| !m.is_self && m.timestamp > seen)

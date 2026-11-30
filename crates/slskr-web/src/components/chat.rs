@@ -362,7 +362,7 @@ pub fn Chat() -> impl IntoView {
                     .map(|m| {
                         let mine = m.direction == MessageDirection::Out;
                         Entry::message(
-                            format!("{}:{}", m.timestamp.timestamp_millis(), m.id),
+                            format!("{}:{}", m.timestamp.as_millisecond(), m.id),
                             m.timestamp,
                             if mine {
                                 own.clone()

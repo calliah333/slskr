@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::{Serialize, de::DeserializeOwned};
 use slskr_types::search::{Search, SearchResponse, SearchState};
@@ -72,7 +72,7 @@ pub(super) fn load(db: &mut Connection) -> rusqlite::Result<Vec<Search>> {
             .query_map([], decode)?
             .collect::<rusqlite::Result<_>>()?
     };
-    let now = Utc::now();
+    let now = Timestamp::now();
     for search in &mut searches {
         if search.ended_at.is_none() || !search.state.is_complete() {
             // An unclean exit can interrupt a search, but its committed results are still available.

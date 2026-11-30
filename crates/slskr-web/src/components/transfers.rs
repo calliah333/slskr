@@ -14,8 +14,8 @@ mod live;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
 use gloo_net::http::Method;
+use jiff::Timestamp;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use slskr_types::shares::Share;
 use slskr_types::transfers::{
@@ -374,7 +374,7 @@ struct Page {
     /// The transfer shown in the details dialog.
     details: RwSignal<Option<String>>,
     /// Refreshed every 30 s for relative times ("2h ago").
-    now: RwSignal<DateTime<Utc>>,
+    now: RwSignal<Timestamp>,
     /// Whether folders start collapsed (remembered; a folder's own toggle overrides it).
     collapse: RwSignal<bool>,
     /// Uploads: the name peers see for the one shared folder, when there is only one.
@@ -442,7 +442,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let working = RwSignal::new(None::<Operation>);
     let selected = RwSignal::new(HashSet::<String>::new());
     let details = RwSignal::new(None::<String>);
-    let now = RwSignal::new(Utc::now());
+    let now = RwSignal::new(Timestamp::now());
     let filter = RwSignal::new(Filter::All);
     let query = RwSignal::new(String::new());
     let confirm_cancel = RwSignal::new(false);
@@ -681,7 +681,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             ticks = ticks.wrapping_add(1);
             since_fetch += 1;
             if ticks.is_multiple_of(30) {
-                now.set(Utc::now());
+                now.set(Timestamp::now());
             }
             if stale.get_value() {
                 render();

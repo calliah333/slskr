@@ -1,6 +1,6 @@
 //! Private messages (`/api/conversations`).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Whether a message was received or sent.
@@ -17,7 +17,7 @@ pub enum MessageDirection {
 pub struct PrivateMessage {
     /// The server's message id (received messages); unique per user.
     pub id: i32,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// The other party.
     pub username: String,
     pub direction: MessageDirection,

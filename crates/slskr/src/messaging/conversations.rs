@@ -1,7 +1,7 @@
 //! Persistent private conversations and message delivery acknowledgements.
 
 use axum::{extract::State, http::StatusCode};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
 use serde::Deserialize;
 use slskr_types::{
@@ -106,7 +106,7 @@ impl ConversationService {
         let bus = self.bus.clone();
         let message = self.db.call(move |db| {
             let record = PrivateMessage {
-                timestamp: message.timestamp.into(),
+                timestamp: Timestamp::try_from(message.timestamp).unwrap_or_else(|_| Timestamp::now()),
                 id: message.id as i32,
                 username: message.username,
                 direction: MessageDirection::In,
@@ -121,7 +121,7 @@ impl ConversationService {
                  VALUES (?1,?2,?3,'In',?4,0,?5)
                  ON CONFLICT(username,id,timestamp) DO UPDATE
                  SET is_acknowledged=0, was_replayed=excluded.was_replayed, revision=revision+1",
-                params![record.username, record.id, record.timestamp.to_rfc3339(), record.message, record.is_replayed],
+                params![record.username, record.id, crate::db::rfc3339_text(record.timestamp), record.message, record.is_replayed],
             )?;
             tx.commit()?;
             publish_message(&bus, db, &record);
@@ -253,14 +253,14 @@ impl ConversationService {
             .await?;
         let record = PrivateMessage {
             id: 0,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             username: username.clone(),
             direction: MessageDirection::Out,
             message: message.clone(),
             is_acknowledged: true,
             is_replayed: false,
         };
-        let timestamp = record.timestamp.to_rfc3339();
+        let timestamp = crate::db::rfc3339_text(record.timestamp);
         let (bus, published) = (self.bus.clone(), record.clone());
         self.db.call(move |db| {
             let tx = db.transaction()?;
@@ -343,9 +343,13 @@ fn read_conversation(row: &Row<'_>) -> rusqlite::Result<Conversation> {
 }
 
 fn read_message(row: &Row<'_>) -> rusqlite::Result<PrivateMessage> {
-    let timestamp = DateTime::parse_from_rfc3339(row.get_ref(0)?.as_str()?)
-        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))?
-        .with_timezone(&Utc);
+    let timestamp = row
+        .get_ref(0)?
+        .as_str()?
+        .parse::<Timestamp>()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+        })?;
     let direction = match row.get_ref(3)?.as_str()? {
         "In" => MessageDirection::In,
         "Out" => MessageDirection::Out,
@@ -583,12 +587,12 @@ mod tests {
             activate(db, "alice")?;
             assert_eq!(unacknowledged_messages(db, "missing", None)?, None);
             assert_eq!(unacknowledged_messages(db, "alice", Some(0))?, None);
-            let first = Utc::now();
+            let first = Timestamp::now();
             for id in 1..=102 {
                 db.execute(
                     "INSERT INTO private_messages (username,id,timestamp,direction,message,is_acknowledged)
                      VALUES ('alice',?1,?2,'In','hello',?3)",
-                    params![id, (first + chrono::TimeDelta::seconds(id)).to_rfc3339(), id > 2],
+                    params![id, crate::db::rfc3339_text(first + jiff::SignedDuration::from_secs(id)), id > 2],
                 )?;
             }
             let recent = recent_messages(db, "alice", false)?;

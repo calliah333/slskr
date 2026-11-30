@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use chrono::Utc;
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use slskr_types::{
     config::Config,
@@ -369,8 +369,10 @@ impl Partial {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or(&self.filename);
-                    last_tick = (last_tick + 1)
-                        .max(Utc::now().timestamp_micros() as i128 * 10 + 621_355_968_000_000_000);
+                    last_tick = (last_tick + 1).max(
+                        i128::from(Timestamp::now().as_microsecond()) * 10
+                            + 621_355_968_000_000_000,
+                    );
                     let mut renamed = format!("{stem}_{last_tick}");
                     if let Some(extension) = name.extension().and_then(|s| s.to_str()) {
                         renamed.push('.');
@@ -694,7 +696,7 @@ mod tests {
             id: "b".into(),
             search_id: None,
             username: "peer".into(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             destination: Some("Explicit".into()),
             external_id: None,
             transfers: Vec::new(),
