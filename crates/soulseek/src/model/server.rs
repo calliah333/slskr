@@ -114,21 +114,6 @@ pub struct RoomTicker {
     pub message: String,
 }
 
-/// An interest recommendation (item and score/count).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Recommendation {
-    pub item: String,
-    pub score: i32,
-}
-
-/// A user's liked and hated interests.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserInterests {
-    pub username: String,
-    pub liked: Vec<String>,
-    pub hated: Vec<String>,
-}
-
 /// Server-provided parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerInfo {

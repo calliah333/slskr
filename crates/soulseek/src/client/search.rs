@@ -1,5 +1,6 @@
 //! Outgoing search lifetimes and incoming search responses.
 
+use crate::sync::{Locked as _, Shared as _};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -9,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{SoulseekClient, require_non_blank};
 use crate::error::{Error, Result};
-use crate::events::Event;
 use crate::model::{
     Search, SearchQuery, SearchResponse, SearchScope, SearchScopeType, SearchState,
 };
@@ -84,7 +84,7 @@ impl SearchManager {
     }
 
     fn session(&self) -> MutexGuard<'_, Session> {
-        self.session.lock().unwrap_or_else(|e| e.into_inner())
+        self.session.locked()
     }
 
     fn register(&self, client: &SoulseekClient, search: &Search) -> Result<Registration<'_>> {
@@ -163,11 +163,7 @@ impl SearchManager {
         let username = username.into();
         let query = query.into();
         let inner = client.inner();
-        let deduplicate = inner
-            .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .deduplicate_search_requests;
+        let deduplicate = inner.options.reading().deduplicate_search_requests;
         let disconnected = {
             let mut session = self.session();
             if !inner.state().is_logged_in()
@@ -181,11 +177,6 @@ impl SearchManager {
             session.disconnected.clone()
         };
 
-        inner.emit(Event::SearchRequestReceived {
-            username: username.clone(),
-            token,
-            query: query.clone(),
-        });
         let client = client.clone();
         tokio::spawn(async move {
             let inner = client.inner();
@@ -205,46 +196,31 @@ impl SearchManager {
             response.username = local_username;
             response.token = token;
             let frame = response.to_bytes();
-            let delivered = tokio::select! {
+            tokio::select! {
                 biased;
-                _ = disconnected.cancelled() => false,
-                result = inner.peers.send_to(&client, &username, frame, &disconnected) => result.is_ok(),
-            };
-            inner.emit(if delivered {
-                Event::SearchResponseDelivered {
-                    username,
-                    token,
-                    query,
-                    response,
-                }
-            } else {
-                Event::SearchResponseDeliveryFailed {
-                    username,
-                    token,
-                    query,
-                    response,
-                }
-            });
+                _ = disconnected.cancelled() => {}
+                _ = inner.peers.send_to(&client, &username, frame, &disconnected) => {}
+            }
         });
     }
 }
 
 impl SoulseekClient {
     /// Searches the network within `scope` and streams accepted responses to
-    /// `responses` (also raised as [`Event::SearchResponseReceived`]).
+    /// `responses`.
     ///
     /// `token`: unique search token (generated when `None`); a token in use →
     /// [`Error::DuplicateToken`] (`"An active search with token {token} is already in progress"`).
-    /// The query must contain at least one term after
-    /// `remove_single_character_search_terms` ([`Error::Argument`]); an invalid
+    /// The query must contain at least one term of two or more characters
+    /// ([`Error::Argument`]); an invalid
     /// scope → [`Error::Argument`]. At most
     /// [`crate::options::ClientOptions::maximum_concurrent_searches`] run at once; others wait in
-    /// state `QUEUED`. States raised via [`Event::SearchStateChanged`] (and
-    /// [`SearchOptions::state_changed`]): `REQUESTED` → `IN_PROGRESS` →
+    /// state `QUEUED`. States raised via
+    /// [`SearchOptions::state_changed`]: `REQUESTED` → `IN_PROGRESS` →
     /// `COMPLETED |` one of `TIMED_OUT` (no accepted response for `search_timeout`),
     /// `RESPONSE_LIMIT_REACHED`, `FILE_LIMIT_REACHED`, `CANCELLED`, `ERRORED`.
-    /// Responses are filtered per [`SearchOptions`] (files by `file_filter`, then
-    /// minimum file count, upload speed, queue length, `response_filter`).
+    /// Responses are filtered per [`SearchOptions`] (minimum file count, upload speed,
+    /// queue length).
     ///
     /// Returns the final [`Search`] on timeout or limits; cancellation of
     /// `cancel` → [`Error::Cancelled`] (after the `CANCELLED` state is raised).
@@ -264,10 +240,8 @@ impl SoulseekClient {
         for subject in &scope.subjects {
             require_non_blank(subject, "search scope subject")?;
         }
-        if options.remove_single_character_search_terms {
-            query.terms.retain(|term| term.chars().nth(1).is_some());
-            query = SearchQuery::new(query.terms, query.exclusions);
-        }
+        query.terms.retain(|term| term.chars().nth(1).is_some());
+        query = SearchQuery::new(query.terms, query.exclusions);
         if !query.terms.iter().any(|term| !term.trim().is_empty()) {
             return Err(Error::Argument(
                 "Search query must contain at least one non-exclusion term".into(),
@@ -281,7 +255,7 @@ impl SoulseekClient {
         };
         let manager = &inner.searches;
         let registration = manager.register(self, &search)?;
-        update_state(self, &mut search, &options, SearchState::REQUESTED);
+        update_state(&mut search, &options, SearchState::REQUESTED);
 
         let result = tokio::select! {
             biased;
@@ -289,14 +263,14 @@ impl SoulseekClient {
             _ = registration.disconnected.cancelled() => Err(search_disconnected()),
             result = async {
                 let slots = manager.slots.get_or_init(|| {
-                    let limit = inner.options.read().unwrap_or_else(|e| e.into_inner())
+                    let limit = inner.options.reading()
                         .maximum_concurrent_searches;
                     Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))
                 });
                 let _permit = if let Ok(permit) = slots.try_acquire() {
                     permit
                 } else {
-                    update_state(self, &mut search, &options, SearchState::QUEUED);
+                    update_state(&mut search, &options, SearchState::QUEUED);
                     slots.acquire().await.expect("search semaphore is never closed")
                 };
                 let (tx, rx) = mpsc::unbounded_channel();
@@ -312,8 +286,8 @@ impl SoulseekClient {
                     Error::Timeout(_) | Error::Cancelled | Error::Connection(_) => err,
                     _ => Error::Other(format!("Failed to search for {} ({}): {err}", search.search_text(), search.token)),
                 })?;
-                update_state(self, &mut search, &options, SearchState::IN_PROGRESS);
-                Ok(collect_responses(self, &mut search, &options, &responses, rx).await)
+                update_state(&mut search, &options, SearchState::IN_PROGRESS);
+                Ok(collect_responses(&mut search, &options, &responses, rx).await)
             } => result,
         };
         let end_state = match &result {
@@ -321,12 +295,7 @@ impl SoulseekClient {
             Err(Error::Cancelled) => SearchState::CANCELLED,
             Err(_) => SearchState::ERRORED,
         };
-        update_state(
-            self,
-            &mut search,
-            &options,
-            SearchState::COMPLETED | end_state,
-        );
+        update_state(&mut search, &options, SearchState::COMPLETED | end_state);
         result.map(|_| search)
     }
 }
@@ -335,22 +304,10 @@ fn search_disconnected() -> Error {
     Error::Connection("The server disconnected during the search".into())
 }
 
-fn update_state(
-    client: &SoulseekClient,
-    search: &mut Search,
-    options: &SearchOptions,
-    state: SearchState,
-) {
+fn update_state(search: &mut Search, options: &SearchOptions, state: SearchState) {
     let previous = std::mem::replace(&mut search.state, state);
     if let Some(callback) = &options.state_changed {
         callback(previous, search);
-    }
-    let inner = client.inner();
-    if inner.events.receiver_count() != 0 {
-        inner.emit(Event::SearchStateChanged {
-            previous,
-            search: search.clone(),
-        });
     }
 }
 
@@ -408,7 +365,6 @@ async fn send_request(client: &SoulseekClient, search: &Search) -> Result<()> {
 }
 
 async fn collect_responses(
-    client: &SoulseekClient,
     search: &mut Search,
     options: &SearchOptions,
     responses: &mpsc::UnboundedSender<SearchResponse>,
@@ -445,21 +401,7 @@ async fn collect_responses(
         search.locked_file_count = search
             .locked_file_count
             .saturating_add(count(response.locked_file_count()));
-        let inner = client.inner();
-        if responses.is_closed() {
-            inner.emit(Event::SearchResponseReceived {
-                token: search.token,
-                response,
-            });
-        } else {
-            if inner.events.receiver_count() != 0 {
-                inner.emit(Event::SearchResponseReceived {
-                    token: search.token,
-                    response: response.clone(),
-                });
-            }
-            let _ = responses.send(response);
-        }
+        let _ = responses.send(response);
         if search.response_count as usize >= options.response_limit {
             return SearchState::RESPONSE_LIMIT_REACHED;
         }
@@ -477,15 +419,7 @@ fn filter_response(options: &SearchOptions, response: &mut SearchResponse) -> bo
     if !options.filter_responses {
         return true;
     }
-    if let Some(filter) = &options.file_filter {
-        response.files.retain(|file| filter(file));
-        response.locked_files.retain(|file| filter(file));
-    }
     response.file_count() + response.locked_file_count() >= options.minimum_response_file_count
         && response.upload_speed >= options.minimum_peer_upload_speed
         && response.queue_length < options.maximum_peer_queue_length
-        && options
-            .response_filter
-            .as_ref()
-            .is_none_or(|filter| filter(response))
 }

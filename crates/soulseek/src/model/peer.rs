@@ -35,12 +35,6 @@ pub struct UserInfo {
     pub upload_permissions: Option<u32>,
 }
 
-impl UserInfo {
-    pub fn has_picture(&self) -> bool {
-        self.picture.is_some()
-    }
-}
-
 /// A peer's shares listing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BrowseResponse {

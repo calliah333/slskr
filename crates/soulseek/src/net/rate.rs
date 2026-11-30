@@ -1,3 +1,4 @@
+use crate::sync::Locked as _;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -76,7 +77,7 @@ impl RateLimiter {
 
     pub fn set_rate(&self, bytes_per_second: u64) {
         {
-            let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bucket = self.bucket.locked();
             if bucket.rate == bytes_per_second {
                 return;
             }
@@ -103,7 +104,7 @@ impl RateLimiter {
         }
         loop {
             let (deadline, changed) = {
-                let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+                let mut bucket = self.bucket.locked();
                 if bucket.rate == 0 {
                     return Reservation {
                         limiter: None,
@@ -141,7 +142,7 @@ impl RateLimiter {
 
     fn refund(&self, bytes: usize) {
         {
-            let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bucket = self.bucket.locked();
             if bucket.rate == 0 {
                 return;
             }

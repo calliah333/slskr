@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 
 use crate::error::{Error, Result};
-use crate::model::{File, Search, SearchResponse, SearchState, Transfer, TransferState};
+use crate::model::{Search, SearchState, Transfer, TransferState};
 
 /// Severity of diagnostic messages; a message is emitted when its level is at
 /// most [`ClientOptions::minimum_diagnostic_level`] (`None` disables all).
@@ -394,10 +394,6 @@ pub struct ClientOptionsPatch {
     pub distributed_connection_options: Option<ConnectionOptions>,
 }
 
-/// Predicate applied to search responses.
-pub type SearchResponseFilter = Arc<dyn Fn(&SearchResponse) -> bool + Send + Sync>;
-/// Predicate applied to files within search responses.
-pub type SearchFileFilter = Arc<dyn Fn(&File) -> bool + Send + Sync>;
 /// Callback invoked with `(previous state, search)` when a search changes state.
 pub type SearchStateChangedCallback = Arc<dyn Fn(SearchState, &Search) + Send + Sync>;
 
@@ -418,13 +414,7 @@ pub struct SearchOptions {
     pub minimum_peer_upload_speed: u32,
     /// Maximum queue length of an accepted response.
     pub maximum_peer_queue_length: u64,
-    /// Whether single-character terms are removed from the query.
-    pub remove_single_character_search_terms: bool,
-    /// Extra response predicate.
-    pub response_filter: Option<SearchResponseFilter>,
-    /// Extra file predicate.
-    pub file_filter: Option<SearchFileFilter>,
-    /// Per-search state change callback (also raised as [`crate::Event::SearchStateChanged`]).
+    /// Per-search state change callback.
     pub state_changed: Option<SearchStateChangedCallback>,
 }
 
@@ -438,9 +428,6 @@ impl Default for SearchOptions {
             minimum_response_file_count: 1,
             minimum_peer_upload_speed: 0,
             maximum_peer_queue_length: i32::MAX as u64,
-            remove_single_character_search_terms: true,
-            response_filter: None,
-            file_filter: None,
             state_changed: None,
         }
     }
@@ -459,15 +446,6 @@ impl fmt::Debug for SearchOptions {
             )
             .field("minimum_peer_upload_speed", &self.minimum_peer_upload_speed)
             .field("maximum_peer_queue_length", &self.maximum_peer_queue_length)
-            .field(
-                "remove_single_character_search_terms",
-                &self.remove_single_character_search_terms,
-            )
-            .field(
-                "response_filter",
-                &self.response_filter.as_ref().map(|_| "<fn>"),
-            )
-            .field("file_filter", &self.file_filter.as_ref().map(|_| "<fn>"))
             .field(
                 "state_changed",
                 &self.state_changed.as_ref().map(|_| "<fn>"),
@@ -496,39 +474,26 @@ pub type TransferGovernor =
     Arc<dyn Fn(&Transfer, usize) -> BoxFuture<'static, usize> + Send + Sync>;
 /// Resolves when an upload slot is available; an error fails the upload.
 pub type SlotAwaiter = Arc<dyn Fn(&Transfer) -> BoxFuture<'static, Result<()>> + Send + Sync>;
-/// Invoked once when an upload slot acquired via the [`SlotAwaiter`] is released.
-pub type SlotReleased = Arc<dyn Fn(&Transfer) + Send + Sync>;
 /// Invoked with `(previous state, transfer)` on each state change.
 pub type TransferStateChangedCallback = Arc<dyn Fn(TransferState, &Transfer) + Send + Sync>;
 /// Invoked with `(previous bytes transferred, transfer)` on progress.
 pub type TransferProgressCallback = Arc<dyn Fn(u64, &Transfer) + Send + Sync>;
 /// Invoked after each chunk with `(transfer, attempted, granted, actual)` byte counts.
 pub type TransferReporter = Arc<dyn Fn(&Transfer, usize, usize, usize) + Send + Sync>;
-/// Given the transfer and the remote size, returns the size to use, or `None` to
-/// abort with [`Error::TransferSizeMismatch`].
-pub type SizeMismatchResolver = Arc<dyn Fn(&Transfer, u64) -> Option<u64> + Send + Sync>;
 
 /// Options of a single transfer (Soulseek.NET `TransferOptions`).
 #[derive(Clone)]
 pub struct TransferOptions {
-    /// After an upload completes, how long to wait for the downloader to close the connection.
-    pub maximum_linger_time: Duration,
     /// Rate governor; `None` grants every request in full.
     pub governor: Option<TransferGovernor>,
     /// Upload slot awaiter; `None` means a slot is always available.
     pub slot_awaiter: Option<SlotAwaiter>,
-    /// Upload slot release callback.
-    pub slot_released: Option<SlotReleased>,
     /// Per-transfer state change callback (also raised as [`crate::Event::TransferStateChanged`]).
     pub state_changed: Option<TransferStateChangedCallback>,
-    /// Per-transfer progress callback (also raised as [`crate::Event::TransferProgressUpdated`]).
+    /// Per-transfer progress callback.
     pub progress_updated: Option<TransferProgressCallback>,
     /// Throughput reporter.
     pub reporter: Option<TransferReporter>,
-    /// Size mismatch policy. Without a resolver a mismatch aborts the download,
-    /// except when the remote size is 0 and the local size is ≥ `i32::MAX`
-    /// (remote 32-bit overflow), in which case the local size is kept.
-    pub size_mismatch_resolver: Option<SizeMismatchResolver>,
     /// Seek the upload input to `start_offset` before sending.
     pub seek_input_stream_automatically: bool,
     /// Seek the download output to `start_offset` before writing.
@@ -538,43 +503,14 @@ pub struct TransferOptions {
 impl Default for TransferOptions {
     fn default() -> Self {
         Self {
-            maximum_linger_time: Duration::from_millis(3000),
             governor: None,
             slot_awaiter: None,
-            slot_released: None,
             state_changed: None,
             progress_updated: None,
             reporter: None,
-            size_mismatch_resolver: None,
             seek_input_stream_automatically: true,
             seek_output_stream_automatically: true,
         }
-    }
-}
-
-impl fmt::Debug for TransferOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fn cb<T>(o: &Option<T>) -> Option<&'static str> {
-            o.as_ref().map(|_| "<fn>")
-        }
-        f.debug_struct("TransferOptions")
-            .field("maximum_linger_time", &self.maximum_linger_time)
-            .field("governor", &cb(&self.governor))
-            .field("slot_awaiter", &cb(&self.slot_awaiter))
-            .field("slot_released", &cb(&self.slot_released))
-            .field("state_changed", &cb(&self.state_changed))
-            .field("progress_updated", &cb(&self.progress_updated))
-            .field("reporter", &cb(&self.reporter))
-            .field("size_mismatch_resolver", &cb(&self.size_mismatch_resolver))
-            .field(
-                "seek_input_stream_automatically",
-                &self.seek_input_stream_automatically,
-            )
-            .field(
-                "seek_output_stream_automatically",
-                &self.seek_output_stream_automatically,
-            )
-            .finish()
     }
 }
 

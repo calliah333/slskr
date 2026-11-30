@@ -8,7 +8,7 @@ crate-private interfaces so four modules can be written in parallel.
 
 | owner | files | public `SoulseekClient` methods it implements |
 |---|---|---|
-| **Core** | `net/mod.rs`, `net/connection.rs`, `net/message_connection.rs`, `net/listener.rs`, `net/waiter.rs`, `net/rate.rs`, `client/mod.rs` (ClientInner, delegation cleanup), `client/server.rs` (server connection + `ServerIncoming` dispatch), `client/server_ops.rs` | connect, disconnect, reconfigure, ping_server, change_password, set_status, set_shared_counts, send_upload_speed, start/stop_public_chat, get_user_endpoint, get_user_status, get_user_statistics, get_user_privileged, watch_user, unwatch_user, privileges, private messages, rooms, private rooms, interests/recommendations |
+| **Core** | `net/mod.rs`, `net/connection.rs`, `net/message_connection.rs`, `net/listener.rs`, `net/waiter.rs`, `net/rate.rs`, `client/mod.rs` (ClientInner, delegation cleanup), `client/server.rs` (server connection + `ServerIncoming` dispatch), `client/server_ops.rs` | connect, disconnect, reconfigure, ping_server, set_shared_counts, send_upload_speed, get_user_endpoint, get_user_status, get_user_statistics, watch_user, get_privileges, private messages, rooms, add_private_room_member |
 | **Peers** | `client/peers.rs` (PeerManager), `client/peer_handler.rs` | browse, get_directory_contents, get_user_info, connect_to_user |
 | **Transfers** | `client/transfers.rs` (TransferManager) | enqueue_download, enqueue_upload, get_download_place_in_queue |
 | **Search** | `client/search.rs` (SearchManager + responder), `client/distributed.rs` (DistributedManager) | search |
@@ -116,9 +116,9 @@ Peers provides:
   SearchResponse -> `searches.handle_search_response(&client, response: SearchResponse)`;
   Browse/Info/FolderContents requests answered via `Resolvers`; responses complete waiter keys.
 
-Transfers provides: `handle_incoming_transfer_connection`, `handle_peer_message`, `on_disconnected`, `enqueue_download`, `enqueue_upload`, `get_download_place_in_queue`; keeps `ClientInner` transfer snapshot maps (used by `downloads()`/`uploads()`) up to date and raises TransferStateChanged/TransferProgressUpdated/DownloadDenied/DownloadFailed events; uses `upload_limiter`/`download_limiter` and `TransferOptions.governor`.
+Transfers provides: `handle_incoming_transfer_connection`, `handle_peer_message`, `on_disconnected`, `enqueue_download`, `enqueue_upload`, `get_download_place_in_queue`; keeps `ClientInner` transfer snapshot maps (used by `downloads()`/`uploads()`) up to date and raises TransferStateChanged events (progress goes to `TransferOptions.progress_updated`); uses `upload_limiter`/`download_limiter` and `TransferOptions.governor`.
 
-Search provides: `search` (public), `handle_search_response`, `respond` (incoming search -> `Resolvers::search` -> deliver `SearchResponse` frame via `peers.send_to`; raise SearchRequestReceived / SearchResponseDelivered / SearchResponseDeliveryFailed; dedupe per `deduplicate_search_requests`), DistributedManager (parent selection from NetInfo candidates, branch level/root/child depth, HaveNoParents/AcceptChildren/BranchLevel/BranchRoot/ChildDepth server commands, children up to `distributed_child_limit`, forwarding search requests to children, ping, Distributed* events, `DistributedNetworkInfo` snapshot via `distributed.info()`).
+Search provides: `search` (public), `handle_search_response`, `respond` (incoming search -> `Resolvers::search` -> deliver `SearchResponse` frame via `peers.send_to`; dedupe per `deduplicate_search_requests`), DistributedManager (parent selection from NetInfo candidates, branch level/root/child depth, HaveNoParents/AcceptChildren/BranchLevel/BranchRoot/ChildDepth server commands, children up to `distributed_child_limit`, forwarding search requests to children, ping, DistributedParentAdopted/DistributedChildDisconnected/PromotedToDistributedBranchRoot events, `DistributedNetworkInfo` snapshot via `distributed.info()`).
 
 ## Testing
 

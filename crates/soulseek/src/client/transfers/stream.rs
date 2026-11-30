@@ -1,3 +1,4 @@
+use crate::sync::Shared as _;
 use std::io::{self, SeekFrom};
 use std::time::Duration;
 
@@ -198,17 +199,12 @@ async fn transmit_data(
         }
     }
     drop(input);
-    linger(&mut socket, transfer.options.maximum_linger_time).await;
+    linger(&mut socket, MAXIMUM_LINGER_TIME).await;
     Ok(())
 }
 
 fn settings(transfer: &ActiveTransfer, direction: Direction) -> (Option<Duration>, usize) {
-    let options = transfer
-        .client
-        .inner
-        .options
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
+    let options = transfer.client.inner.options.reading();
     let conn = &options.transfer_connection_options;
     let chunk_size = match direction {
         Direction::Download => conn.read_buffer_size,
@@ -269,6 +265,9 @@ async fn socket_io<T>(
 fn stream_error(error: io::Error) -> Error {
     Error::TransferStream(error.to_string())
 }
+
+/// After an upload completes, how long to wait for the downloader to close the connection.
+const MAXIMUM_LINGER_TIME: Duration = Duration::from_secs(3);
 
 async fn linger(socket: &mut TcpStream, limit: Duration) {
     if limit.is_zero() {

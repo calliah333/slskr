@@ -72,10 +72,6 @@ impl File {
             .map(|a| a.value)
     }
 
-    pub fn attribute_count(&self) -> usize {
-        self.attributes.len()
-    }
-
     /// Bit rate in kbps.
     pub fn bit_rate(&self) -> Option<u32> {
         self.attribute(FileAttributeType::BitRate)

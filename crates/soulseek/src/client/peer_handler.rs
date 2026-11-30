@@ -1,5 +1,6 @@
 //! Dispatch of complete frames from an identified peer message connection.
 
+use crate::sync::Locked as _;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -58,7 +59,7 @@ pub(super) struct BrowseTracking {
 pub(super) type Tracking = Arc<Mutex<BrowseTracking>>;
 
 fn lock(tracking: &Tracking) -> std::sync::MutexGuard<'_, BrowseTracking> {
-    tracking.lock().unwrap_or_else(|e| e.into_inner())
+    tracking.locked()
 }
 
 /// Observes frames as the reader receives them, so a browse can stop its response
@@ -219,7 +220,6 @@ pub(super) fn spawn(
                     } else {
                         None
                     };
-                    let events = inner.events.clone();
                     drop(client);
                     let slot = tokio::select! {
                         biased;
@@ -237,7 +237,7 @@ pub(super) fn spawn(
                             biased;
                             _ = cancel.cancelled() => {},
                             _ = connection.closed() => {},
-                            _ = answer(resolvers.as_ref(), &username, &connection, request, local_username, &events) => {},
+                            _ = answer(resolvers.as_ref(), &username, &connection, request, local_username) => {},
                         }
                     });
                 }
@@ -271,7 +271,6 @@ async fn answer(
     connection: &MessageConnection,
     request: PeerIncoming,
     local_username: Option<String>,
-    events: &tokio::sync::broadcast::Sender<Event>,
 ) {
     let remote = connection.remote();
     let frame = match request {
@@ -317,11 +316,6 @@ async fn answer(
             };
             let token = request.token;
             let query = request.query;
-            let _ = events.send(Event::SearchRequestReceived {
-                username: username.into(),
-                token,
-                query: query.clone(),
-            });
             let Some(mut response) = resolvers
                 .search(username.into(), token, SearchQuery::parse(&query))
                 .await
@@ -331,23 +325,7 @@ async fn answer(
             };
             response.username = local_username;
             response.token = token;
-            let result = connection.send(response.to_bytes()).await;
-            let username = username.into();
-            let _ = events.send(if result.is_ok() {
-                Event::SearchResponseDelivered {
-                    username,
-                    token,
-                    query,
-                    response,
-                }
-            } else {
-                Event::SearchResponseDeliveryFailed {
-                    username,
-                    token,
-                    query,
-                    response,
-                }
-            });
+            let _ = connection.send(response.to_bytes()).await;
             return;
         }
         _ => unreachable!("only peer requests require resolver replies"),

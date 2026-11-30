@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::io::Cursor;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -182,10 +183,10 @@ async fn queued_download_resumes_a_file_and_limits_output_to_the_reported_size()
             let offer = TransferRequest { direction: Direction::Upload, token: 42, filename: FILE.into(), file_size: 11 }.to_bytes();
             message.write_all(&offer).await.unwrap();
             message.write_all(&offer).await.unwrap();
-            assert!(matches!(
+            assert_matches!(
                 PeerIncoming::decode(read_frame(&mut message).await).unwrap(),
                 PeerIncoming::TransferResponse(response) if response == TransferResponse::allowed(42, Some(11))
-            ));
+            );
             reverse.send(()).unwrap();
             let mut file = peer.accept().await;
             assert_eq!(InitIncoming::decode(read_frame(&mut file).await).unwrap(), InitIncoming::PierceFirewall(PierceFirewall { token: FIREWALL_TOKEN }));
@@ -275,8 +276,8 @@ async fn upload_reports_when_the_peer_closes_before_sending_the_resume_offset() 
                 .await
                 .unwrap();
             let error = transfer.wait().await.unwrap_err();
-            assert!(matches!(error, Error::Connection(message)
-                if message.contains("upload resume offset") && message.contains("Remote connection closed")));
+            assert_matches!(error, Error::Connection(message)
+                if message.contains("upload resume offset") && message.contains("Remote connection closed"));
         };
         let remote = async {
             let mut message = accept_init(&peer, "P").await;
@@ -298,7 +299,7 @@ async fn download_reports_eof_instead_of_succeeding_with_partial_data() {
                 Ok(Box::new(Cursor::new(Vec::<u8>::new())) as Box<dyn crate::client::TransferOutput>)
             })));
             let handle = client.enqueue_download(PEER, FILE, output, Some(3), 0, None, TransferOptions::default(), CancellationToken::new()).await.unwrap();
-            assert!(matches!(handle.wait().await, Err(Error::Connection(message)) if message.contains("after 2 of 3 bytes")));
+            assert_matches!(handle.wait().await, Err(Error::Connection(message)) if message.contains("after 2 of 3 bytes"));
         };
         let remote = async {
             let mut message = accept_init(&peer, "P").await;
@@ -328,7 +329,7 @@ async fn upload_seeks_before_reporting_an_early_end_of_source() {
             let handle = client.enqueue_upload(
                 PEER, FILE, source, None, TransferOptions::default(), CancellationToken::new(),
             ).await.unwrap();
-            assert!(matches!(handle.wait().await, Err(Error::TransferStream(message)) if message.contains("after 5 of 6 bytes")));
+            assert_matches!(handle.wait().await, Err(Error::TransferStream(message)) if message.contains("after 5 of 6 bytes"));
         };
         let remote = async {
             let mut message = accept_init(&peer, "P").await;
@@ -376,7 +377,7 @@ async fn stalled_download_uses_the_transfer_socket_idle_timeout() {
                 )
                 .await
                 .unwrap();
-            assert!(matches!(handle.wait().await, Err(Error::Timeout(_))));
+            assert_matches!(handle.wait().await, Err(Error::Timeout(_)));
             timed_out.notify_one();
         };
         let remote = async {
@@ -444,10 +445,10 @@ async fn re_offer_for_an_active_download_is_not_rejected() {
                 .to_bytes()
             };
             message.write_all(&offer(42)).await.unwrap();
-            assert!(matches!(
+            assert_matches!(
                 PeerIncoming::decode(read_frame(&mut message).await).unwrap(),
                 PeerIncoming::TransferResponse(response) if response == TransferResponse::allowed(42, Some(3))
-            ));
+            );
             // A re-offer under a new token while the download is still wanted must not be
             // answered with "Cancelled" (upstream only rejects unknown downloads).
             message.write_all(&offer(43)).await.unwrap();
@@ -534,7 +535,7 @@ async fn download_slot_is_held_from_before_the_request() {
             cancel.cancel();
         };
         let (second, ()) = tokio::join!(second, probe);
-        assert!(matches!(second, Err(Error::Cancelled)));
+        assert_matches!(second, Err(Error::Cancelled));
     })
     .await;
 }

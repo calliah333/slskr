@@ -83,13 +83,10 @@ impl MessageConnection {
         tokio::spawn(async move {
             let _guard = write_guard;
             loop {
-                let (frame, done) = tokio::select! {
-                    biased;
-                    () = write_closed.cancelled() => break,
-                    item = writes.recv() => match item {
-                        Some(item) => item,
-                        None => break,
-                    },
+                let Some(Some((frame, done))) =
+                    write_closed.run_until_cancelled(writes.recv()).await
+                else {
+                    break;
                 };
                 let result = tokio::select! {
                     biased;
@@ -172,6 +169,7 @@ fn closed_error(remote: SocketAddr) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::time::Duration;
 
     use futures::poll;
@@ -203,10 +201,7 @@ mod tests {
 
         conn.closed().await;
         assert_eq!(incoming.recv().await, None);
-        assert!(matches!(
-            conn.send(builder.build()).await,
-            Err(Error::Connection(_))
-        ));
+        assert_matches!(conn.send(builder.build()).await, Err(Error::Connection(_)));
     }
 
     #[tokio::test]

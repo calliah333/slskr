@@ -398,19 +398,6 @@ impl SearchState {
     pub const ERRORED: Self = Self(128);
     pub const QUEUED: Self = Self(256);
 
-    /// Named flags in ascending value order.
-    const NAMES: [(Self, &'static str); 9] = [
-        (Self::REQUESTED, "Requested"),
-        (Self::IN_PROGRESS, "InProgress"),
-        (Self::COMPLETED, "Completed"),
-        (Self::CANCELLED, "Cancelled"),
-        (Self::TIMED_OUT, "TimedOut"),
-        (Self::RESPONSE_LIMIT_REACHED, "ResponseLimitReached"),
-        (Self::FILE_LIMIT_REACHED, "FileLimitReached"),
-        (Self::ERRORED, "Errored"),
-        (Self::QUEUED, "Queued"),
-    ];
-
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -435,52 +422,6 @@ impl SearchState {
 
     pub fn remove(&mut self, other: Self) {
         self.0 &= !other.0;
-    }
-
-    /// .NET `[Flags]` `ToString()`: `"None"`, or set flag names in ascending
-    /// order joined by `", "` (e.g. `"Completed, TimedOut"`); the number when
-    /// undefined bits are set.
-    pub fn to_slskd_string(&self) -> String {
-        if self.0 == 0 {
-            return "None".to_owned();
-        }
-        let known = Self::NAMES.iter().fold(0, |acc, (f, _)| acc | f.0);
-        if self.0 & !known != 0 {
-            return self.0.to_string();
-        }
-        Self::NAMES
-            .iter()
-            .filter(|(f, _)| self.contains(*f))
-            .map(|(_, n)| *n)
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    /// Parses the output of [`SearchState::to_slskd_string`] (names are
-    /// case-insensitive; a plain number is accepted too).
-    pub fn from_slskd_str(s: &str) -> Option<Self> {
-        let s = s.trim();
-        if let Ok(n) = s.parse::<u32>() {
-            return Some(Self(n));
-        }
-        let mut state = Self::NONE;
-        for part in s.split(',') {
-            let part = part.trim();
-            if part.eq_ignore_ascii_case("None") {
-                continue;
-            }
-            let (flag, _) = Self::NAMES
-                .iter()
-                .find(|(_, n)| n.eq_ignore_ascii_case(part))?;
-            state |= *flag;
-        }
-        Some(state)
-    }
-}
-
-impl fmt::Display for SearchState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_slskd_string())
     }
 }
 
@@ -739,32 +680,6 @@ mod tests {
         m |= SearchState::IN_PROGRESS;
         m.remove(SearchState::REQUESTED);
         assert_eq!(m, SearchState::IN_PROGRESS);
-    }
-
-    #[test]
-    fn state_strings() {
-        assert_eq!(SearchState::NONE.to_slskd_string(), "None");
-        assert_eq!(
-            (SearchState::TIMED_OUT | SearchState::COMPLETED).to_slskd_string(),
-            "Completed, TimedOut"
-        );
-        assert_eq!(
-            (SearchState::COMPLETED | SearchState::RESPONSE_LIMIT_REACHED).to_string(),
-            "Completed, ResponseLimitReached"
-        );
-        assert_eq!(SearchState::IN_PROGRESS.to_slskd_string(), "InProgress");
-        assert_eq!(SearchState::QUEUED.to_slskd_string(), "Queued");
-        assert_eq!(SearchState(512 | 4).to_slskd_string(), "516");
-
-        for bits in [0, 1, 2, 20, 36, 68, 132, 140, 256] {
-            let s = SearchState(bits);
-            assert_eq!(SearchState::from_slskd_str(&s.to_slskd_string()), Some(s));
-        }
-        assert_eq!(
-            SearchState::from_slskd_str("completed,timedout"),
-            Some(SearchState::COMPLETED | SearchState::TIMED_OUT)
-        );
-        assert_eq!(SearchState::from_slskd_str("Bogus"), None);
     }
 
     #[test]

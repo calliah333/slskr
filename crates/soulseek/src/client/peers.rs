@@ -1,5 +1,6 @@
 //! Peer connection establishment, cache ownership and peer requests.
 
+use crate::sync::{Locked as _, Shared as _};
 use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -31,9 +32,9 @@ const INDIRECT_HEAD_START: Duration = Duration::from_secs(1);
 
 /// How long a failed direct dial makes later dials to that user solicit the
 /// reverse connection at once.
-const UNREACHABLE_TTL: Duration = Duration::from_secs(30 * 60);
+const UNREACHABLE_TTL: Duration = Duration::from_mins(30);
 const UNREACHABLE_CAPACITY: usize = 4096;
-const ABANDONED_TTL: Duration = Duration::from_secs(5 * 60);
+const ABANDONED_TTL: Duration = Duration::from_mins(5);
 const ABANDONED_CAPACITY: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,7 +190,7 @@ impl PeerManager {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.locked()
     }
 
     pub(crate) async fn get_message_connection(
@@ -334,15 +335,7 @@ impl PeerManager {
         init_token: u32,
         session: &CancellationToken,
     ) -> Result<Connection> {
-        let options = kind
-            .options(
-                &client
-                    .inner()
-                    .options
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-            .clone();
+        let options = kind.options(&client.inner().options.reading()).clone();
         let init = PeerInit {
             username: client.username().ok_or_else(disconnected)?,
             connection_type: kind.code().into(),
@@ -546,12 +539,7 @@ impl PeerManager {
         }
     }
 
-    pub(crate) fn handle_cannot_connect(
-        &self,
-        client: &SoulseekClient,
-        token: u32,
-        username: Option<String>,
-    ) {
+    pub(crate) fn handle_cannot_connect(&self, token: u32, username: Option<String>) {
         let username = username.filter(|username| !username.is_empty());
         let pending = {
             let mut state = self.lock();
@@ -571,11 +559,6 @@ impl PeerManager {
                 pending.username,
             ))));
         }
-        if let Some(username) = username {
-            client
-                .inner()
-                .emit(Event::UserCannotConnect { username, token });
-        }
     }
 
     pub(crate) fn handle_connect_to_peer(
@@ -590,15 +573,9 @@ impl PeerManager {
             _ => return,
         };
         if kind == Kind::File
-            && !client
-                .inner()
-                .downloads
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .any(|download| {
-                    download.username == response.username && !download.state.is_completed()
-                })
+            && !client.inner().downloads.reading().values().any(|download| {
+                download.username == response.username && !download.state.is_completed()
+            })
         {
             return;
         }
@@ -649,15 +626,7 @@ impl PeerManager {
         child_scope: Option<CancellationToken>,
     ) {
         let cancel = reverse.as_deref().unwrap_or(&session);
-        let options = kind
-            .options(
-                &client
-                    .inner()
-                    .options
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-            .clone();
+        let options = kind.options(&client.inner().options.reading()).clone();
         let conn = cancellable(cancel, async {
             let mut conn = Connection::connect(response.endpoint().into(), &options).await?;
             conn.write_all(
@@ -777,9 +746,7 @@ impl PeerManager {
     pub(super) fn forget_message(&self, username: &str, id: u64) {
         let mut state = self.lock();
         if let Some(sockets) = state.sockets.get_mut(username) {
-            if sockets.cached.as_ref().is_some_and(|conn| conn.id() == id) {
-                sockets.cached = None;
-            } else {
+            if sockets.cached.take_if(|conn| conn.id() == id).is_none() {
                 sockets.uncached.retain(|conn| conn.id() != id);
             }
             if sockets.cached.is_none() && sockets.uncached.is_empty() {
@@ -935,12 +902,7 @@ impl SoulseekClient {
         require_non_blank(directory, "directory name")?;
         self.inner().ensure_logged_in("get directory contents")?;
         let token = token.unwrap_or_else(|| self.get_next_token());
-        let timeout = self
-            .inner()
-            .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .message_timeout;
+        let timeout = self.inner().options.reading().message_timeout;
         request(
             self,
             username,
@@ -969,12 +931,7 @@ impl SoulseekClient {
     ) -> Result<UserInfo> {
         require_non_blank(username, "username")?;
         self.inner().ensure_logged_in("retrieve user info")?;
-        let timeout = self
-            .inner()
-            .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .message_timeout;
+        let timeout = self.inner().options.reading().message_timeout;
         request(
             self,
             username,
@@ -1020,6 +977,7 @@ impl SoulseekClient {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use futures::future::{BoxFuture, ready};
@@ -1088,10 +1046,10 @@ mod tests {
         let body = response.to_bytes().slice(4..);
         let exchange = async {
             let request = async {
-                assert!(matches!(
+                assert_matches!(
                     PeerIncoming::decode(read_frame(&mut peer).await).unwrap(),
                     PeerIncoming::BrowseRequest(_)
-                ));
+                );
                 write_frame(&mut peer, &body).await;
             };
             let browse = client.browse("peer", BrowseOptions::default(), CancellationToken::new());
@@ -1242,10 +1200,10 @@ mod tests {
             assert_eq!(directories.unwrap()[0].name, "right");
 
             let remote = async {
-                assert!(matches!(
+                assert_matches!(
                     PeerIncoming::decode(read_frame(&mut current).await).unwrap(),
                     PeerIncoming::InfoRequest(_)
-                ));
+                );
                 let info = UserInfo {
                     description: "other socket".into(),
                     ..UserInfo::default()
@@ -1272,10 +1230,10 @@ mod tests {
         let body = large_browse_body();
         let exchange = async {
             let remote = async {
-                assert!(matches!(
+                assert_matches!(
                     PeerIncoming::decode(read_frame(&mut current).await).unwrap(),
                     PeerIncoming::BrowseRequest(_)
-                ));
+                );
                 // Answer on the other socket, and keep streaming past the response timeout.
                 old.write_u32_le(body.len() as u32).await.unwrap();
                 old.write_all(&body[..16]).await.unwrap();
@@ -1318,10 +1276,10 @@ mod tests {
         let body = large_browse_body();
         let exchange = async {
             let remote = async {
-                assert!(matches!(
+                assert_matches!(
                     PeerIncoming::decode(read_frame(&mut peer).await).unwrap(),
                     PeerIncoming::BrowseRequest(_)
-                ));
+                );
                 peer.write_u32_le(body.len() as u32).await.unwrap();
                 peer.write_all(&body[..16]).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1355,7 +1313,7 @@ mod tests {
                 client.browse("peer", options, CancellationToken::new()),
                 remote
             );
-            assert!(matches!(response, Err(Error::Timeout(_))));
+            assert_matches!(response, Err(Error::Timeout(_)));
         };
         tokio::time::timeout(Duration::from_secs(2), exchange)
             .await
@@ -1365,6 +1323,7 @@ mod tests {
 
 #[cfg(test)]
 mod dial_tests {
+    use std::assert_matches;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
@@ -1448,10 +1407,10 @@ mod dial_tests {
             let remote = async {
                 answer_address(&mut server, peer.addr().port()).await;
                 let mut socket = peer.accept().await;
-                assert!(matches!(
+                assert_matches!(
                     InitIncoming::decode(read_frame(&mut socket).await).unwrap(),
                     InitIncoming::PeerInit(init) if init.connection_type == "P"
-                ));
+                );
                 socket
             };
             let (result, _socket) = tokio::join!(dial, remote);

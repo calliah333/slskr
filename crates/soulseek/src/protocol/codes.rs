@@ -210,6 +210,7 @@ impl DistributedCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn round_trips() {
@@ -232,10 +233,10 @@ mod tests {
         assert_eq!(ServerCode::CannotJoinRoom.as_u32(), 1003);
         assert_eq!(PeerCode::UploadQueueNotification.as_u32(), 52);
         assert_eq!(DistributedCode::EmbeddedMessage.as_u8(), 93);
-        assert!(matches!(
+        assert_matches!(
             PeerCode::try_from(2u32),
             Err(ProtocolError::UnknownCode { code: 2 })
-        ));
+        );
         assert!(InitCode::try_from(5u8).is_err());
         assert_eq!(ServerCode::ALL.len(), 90);
     }

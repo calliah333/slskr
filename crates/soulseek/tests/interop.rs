@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -135,7 +136,7 @@ async fn serve_session(
                 // Refuse the optional reverse solicitation so the test requires direct P/F.
                 let token = request.get_u32_le();
                 assert_eq!(read_string(&mut request), peer.username);
-                assert!(matches!(read_string(&mut request).as_str(), "P" | "F"));
+                assert_matches!(read_string(&mut request).as_str(), "P" | "F");
                 assert!(request.is_empty());
                 let mut reply = frame(1001); // CannotConnect
                 reply.put_u32_le(token);

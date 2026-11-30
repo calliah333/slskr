@@ -57,9 +57,6 @@ pub enum Error {
     /// The server or peer did not respond (`NoResponseException`).
     #[error("{0}")]
     NoResponse(String),
-    /// A chat room operation failed (`RoomException`).
-    #[error("{0}")]
-    Room(String),
     /// The server refused to let the client join a room (`RoomJoinForbiddenException`).
     #[error("{0}")]
     RoomJoinForbidden(String),

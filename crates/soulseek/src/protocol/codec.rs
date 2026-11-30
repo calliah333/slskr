@@ -139,6 +139,15 @@ pub enum ProtocolError {
     Invalid(String),
 }
 
+impl From<bytes::TryGetError> for ProtocolError {
+    fn from(error: bytes::TryGetError) -> Self {
+        Self::Truncated {
+            needed: error.requested,
+            remaining: error.available,
+        }
+    }
+}
+
 /// Builds a length-prefixed message frame.
 #[derive(Debug, Clone, Default)]
 pub struct MessageBuilder {
@@ -227,9 +236,8 @@ impl MessageBuilder {
     }
 
     fn compress_with(&mut self, level: Compression) -> &mut Self {
-        let compressed = deflate(&self.payload, level);
-        self.payload.clear();
-        self.payload.extend_from_slice(&compressed);
+        // A freshly built `Bytes` owns its buffer, so this converts without copying.
+        self.payload = Bytes::from(deflate(&self.payload, level)).into();
         self
     }
 
@@ -275,8 +283,7 @@ impl MessageReader {
     }
 
     pub fn u8(&mut self) -> Result<u8, ProtocolError> {
-        self.need(1)?;
-        Ok(self.buf.get_u8())
+        Ok(self.buf.try_get_u8()?)
     }
 
     /// Reads a single byte; any non-zero value is `true`.
@@ -285,23 +292,19 @@ impl MessageReader {
     }
 
     pub fn u16(&mut self) -> Result<u16, ProtocolError> {
-        self.need(2)?;
-        Ok(self.buf.get_u16_le())
+        Ok(self.buf.try_get_u16_le()?)
     }
 
     pub fn u32(&mut self) -> Result<u32, ProtocolError> {
-        self.need(4)?;
-        Ok(self.buf.get_u32_le())
+        Ok(self.buf.try_get_u32_le()?)
     }
 
     pub fn i32(&mut self) -> Result<i32, ProtocolError> {
-        self.need(4)?;
-        Ok(self.buf.get_i32_le())
+        Ok(self.buf.try_get_i32_le()?)
     }
 
     pub fn u64(&mut self) -> Result<u64, ProtocolError> {
-        self.need(8)?;
-        Ok(self.buf.get_u64_le())
+        Ok(self.buf.try_get_u64_le()?)
     }
 
     /// Reads a length-prefixed string; UTF-8 with ISO-8859-1 fallback (each byte maps
@@ -349,6 +352,7 @@ impl MessageReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn body(frame: Bytes) -> Bytes {
         let mut f = frame;
@@ -458,17 +462,17 @@ mod tests {
         assert_eq!(&r.buf[..], payload);
 
         let mut r = MessageReader::new(compressed.clone());
-        assert!(matches!(
+        assert_matches!(
             r.decompress_with_limit(payload.len() - 1),
             Err(ProtocolError::Invalid(_))
-        ));
+        );
         assert_eq!(r.buf, compressed);
     }
 
     #[test]
     fn decompress_garbage_fails() {
         let mut r = MessageReader::new(Bytes::from_static(&[1, 2, 3, 4, 5]));
-        assert!(matches!(r.decompress(), Err(ProtocolError::Decompress(_))));
+        assert_matches!(r.decompress(), Err(ProtocolError::Decompress(_)));
     }
 
     /// Deterministic, poorly compressible bytes, so inflating grows the buffer repeatedly.
@@ -539,36 +543,36 @@ mod tests {
         let data = noise(2 * MAX_INFLATE_PREALLOCATION + 5);
         let compressed = reference_deflate(&data);
         assert_eq!(inflate(&compressed, data.len()).unwrap(), data);
-        assert!(matches!(
+        assert_matches!(
             inflate(&compressed, data.len() - 1),
             Err(ProtocolError::Invalid(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             inflate(&compressed, MAX_INFLATE_PREALLOCATION),
             Err(ProtocolError::Invalid(_))
-        ));
+        );
     }
 
     #[test]
     fn truncated_errors() {
         let mut r = MessageReader::new(Bytes::from_static(&[1, 2, 3]));
-        assert!(matches!(
+        assert_matches!(
             r.u32(),
             Err(ProtocolError::Truncated {
                 needed: 4,
                 remaining: 3
             })
-        ));
-        assert!(matches!(r.u64(), Err(ProtocolError::Truncated { .. })));
+        );
+        assert_matches!(r.u64(), Err(ProtocolError::Truncated { .. }));
         assert_eq!(r.u16().unwrap(), 0x0201);
-        assert!(matches!(r.u16(), Err(ProtocolError::Truncated { .. })));
+        assert_matches!(r.u16(), Err(ProtocolError::Truncated { .. }));
         assert_eq!(r.u8().unwrap(), 3);
-        assert!(matches!(r.u8(), Err(ProtocolError::Truncated { .. })));
-        assert!(matches!(r.bool(), Err(ProtocolError::Truncated { .. })));
-        assert!(matches!(r.i32(), Err(ProtocolError::Truncated { .. })));
-        assert!(matches!(r.bytes(1), Err(ProtocolError::Truncated { .. })));
-        assert!(matches!(r.ip(), Err(ProtocolError::Truncated { .. })));
+        assert_matches!(r.u8(), Err(ProtocolError::Truncated { .. }));
+        assert_matches!(r.bool(), Err(ProtocolError::Truncated { .. }));
+        assert_matches!(r.i32(), Err(ProtocolError::Truncated { .. }));
+        assert_matches!(r.bytes(1), Err(ProtocolError::Truncated { .. }));
+        assert_matches!(r.ip(), Err(ProtocolError::Truncated { .. }));
         let mut r = MessageReader::new(Bytes::from_static(&[10, 0, 0, 0, b'a']));
-        assert!(matches!(r.string(), Err(ProtocolError::Truncated { .. })));
+        assert_matches!(r.string(), Err(ProtocolError::Truncated { .. }));
     }
 }

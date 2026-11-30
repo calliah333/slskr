@@ -4,8 +4,6 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
-use super::transfer::{flags_from_str, flags_to_string};
-
 /// Client state flags (Soulseek.NET `SoulseekClientStates`).
 ///
 /// A fully operational client is `CONNECTED | LOGGED_IN`.
@@ -54,11 +52,26 @@ impl ClientState {
     pub fn to_slskd_string(self) -> String {
         flags_to_string(self.0, &Self::NAMES)
     }
+}
 
-    /// Parses the output of [`Self::to_slskd_string`].
-    pub fn from_slskd_str(s: &str) -> Option<Self> {
-        flags_from_str(s, &Self::NAMES).map(Self)
+/// .NET flags formatting: zero → `"None"`; set flags ascending, joined by `", "`;
+/// unknown bits → the decimal value.
+fn flags_to_string(bits: u32, names: &[(u32, &str)]) -> String {
+    if bits == 0 {
+        return "None".to_string();
     }
+    let mut remaining = bits;
+    let mut parts = Vec::new();
+    for &(value, name) in names {
+        if bits & value == value {
+            parts.push(name);
+            remaining &= !value;
+        }
+    }
+    if remaining != 0 {
+        return bits.to_string();
+    }
+    parts.join(", ")
 }
 
 impl fmt::Display for ClientState {
@@ -131,15 +144,6 @@ impl ConnectionType {
         }
     }
 
-    /// Wire character (`'P'`, `'F'`, `'D'`).
-    pub fn as_char(self) -> char {
-        match self {
-            Self::Peer => 'P',
-            Self::Transfer => 'F',
-            Self::Distributed => 'D',
-        }
-    }
-
     /// Parses a wire string.
     pub fn from_wire(s: &str) -> Option<Self> {
         match s {
@@ -170,10 +174,6 @@ mod tests {
         assert_eq!(ClientState::DISCONNECTED.to_slskd_string(), "Disconnected");
         assert!((ClientState::CONNECTED | ClientState::LOGGED_IN).is_logged_in());
         assert!(!ClientState::CONNECTED.is_logged_in());
-        assert_eq!(
-            ClientState::from_slskd_str("Connected, LoggingIn"),
-            Some(ClientState::CONNECTED | ClientState::LOGGING_IN)
-        );
     }
 
     #[test]

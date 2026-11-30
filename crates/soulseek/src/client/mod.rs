@@ -28,6 +28,7 @@ mod server;
 mod server_ops;
 mod transfers;
 
+use crate::sync::Shared as _;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, IntoFuture};
@@ -46,18 +47,14 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{Error, Result};
 use crate::events::Event;
 use crate::model::{
-    ClientState, DistributedNetworkInfo, Recommendation, Search, SearchQuery, SearchResponse,
-    SearchScope, ServerInfo, Transfer,
+    ClientState, DistributedNetworkInfo, Search, SearchQuery, SearchResponse, SearchScope,
+    ServerInfo, Transfer,
 };
 use crate::net::rate::RateLimiter;
 use crate::net::waiter::Waiter;
 use crate::options::{ClientOptions, SearchOptions, TransferOptions};
 use crate::resolvers::Resolvers;
 
-/// Default server address.
-pub const DEFAULT_ADDRESS: &str = "server.slsknet.org";
-/// Default server port.
-pub const DEFAULT_PORT: u16 = 2271;
 /// Major client version sent at login.
 pub const MAJOR_VERSION: u32 = 170;
 /// Capacity of the event broadcast channel; slower subscribers observe
@@ -163,35 +160,6 @@ impl IntoFuture for TransferHandle {
     }
 }
 
-/// Recommended and not recommended interests.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Recommendations {
-    pub recommended: Vec<Recommendation>,
-    pub not_recommended: Vec<Recommendation>,
-}
-
-/// Recommendations related to one interest.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct InterestRecommendations {
-    pub interest: String,
-    pub recommended: Vec<Recommendation>,
-    pub not_recommended: Vec<Recommendation>,
-}
-
-/// Users sharing an interest.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct InterestSimilarUsers {
-    pub interest: String,
-    pub usernames: Vec<String>,
-}
-
-/// A user with interests similar to ours and the similarity rating.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SimilarUser {
-    pub username: String,
-    pub rating: i32,
-}
-
 /// Server session state exposed through the client accessors.
 #[derive(Debug, Clone)]
 pub(crate) struct Session {
@@ -253,7 +221,7 @@ impl ClientInner {
 
     /// Current client state.
     pub(crate) fn state(&self) -> ClientState {
-        self.session.read().unwrap_or_else(|e| e.into_inner()).state
+        self.session.reading().state
     }
 
     /// Sets the client state and raises [`Event::StateChanged`] when it changed.
@@ -264,7 +232,7 @@ impl ClientInner {
         error: Option<Arc<Error>>,
     ) {
         let previous = {
-            let mut session = self.session.write().unwrap_or_else(|e| e.into_inner());
+            let mut session = self.session.writing();
             std::mem::replace(&mut session.state, state)
         };
         if previous != state {
@@ -310,7 +278,7 @@ pub struct SoulseekClient {
 
 impl fmt::Debug for SoulseekClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let session = self.inner.session.read().unwrap_or_else(|e| e.into_inner());
+        let session = self.inner.session.reading();
         f.debug_struct("SoulseekClient")
             .field("state", &session.state)
             .field("username", &session.username)
@@ -360,7 +328,7 @@ impl SoulseekClient {
     }
 
     fn read_session<T>(&self, f: impl FnOnce(&Session) -> T) -> T {
-        f(&self.inner.session.read().unwrap_or_else(|e| e.into_inner()))
+        f(&self.inner.session.reading())
     }
 
     /// Subscribes to client events. Events raised before subscribing are not delivered.
@@ -405,11 +373,7 @@ impl SoulseekClient {
 
     /// Current options.
     pub fn options(&self) -> ClientOptions {
-        self.inner
-            .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.options.reading().clone()
     }
 
     /// Resolvers answering incoming peer requests.
@@ -424,33 +388,17 @@ impl SoulseekClient {
 
     /// Minor client version ([`ClientOptions::minor_version`]).
     pub fn minor_version(&self) -> u32 {
-        self.inner
-            .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .minor_version
+        self.inner.options.reading().minor_version
     }
 
     /// Snapshot of active and queued downloads.
     pub fn downloads(&self) -> Vec<Transfer> {
-        self.inner
-            .downloads
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+        self.inner.downloads.reading().values().cloned().collect()
     }
 
     /// Snapshot of active and queued uploads.
     pub fn uploads(&self) -> Vec<Transfer> {
-        self.inner
-            .uploads
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect()
+        self.inner.uploads.reading().values().cloned().collect()
     }
 
     /// Next token for client operations: random in `0..=i32::MAX`, or counting up from
@@ -476,12 +424,6 @@ impl SoulseekClient {
         }
     }
 
-    /// [`Self::connect`] to [`DEFAULT_ADDRESS`]:[`DEFAULT_PORT`].
-    pub async fn connect_default(&self, username: &str, password: &str) -> Result<()> {
-        self.connect(DEFAULT_ADDRESS, DEFAULT_PORT, username, password)
-            .await
-    }
-
     /// [`Self::search`], collecting the accepted responses.
     pub async fn search_collect(
         &self,
@@ -503,7 +445,7 @@ impl SoulseekClient {
     }
 
     /// [`Self::enqueue_download`] and wait for completion.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn download(
         &self,
         username: &str,

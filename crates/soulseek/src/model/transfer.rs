@@ -66,31 +66,9 @@ impl TransferState {
     pub const LOCALLY: Self = Self(2048);
     pub const REMOTELY: Self = Self(4096);
 
-    /// Flag names in ascending value order, as declared in .NET.
-    const NAMES: [(u32, &'static str); 13] = [
-        (1, "Requested"),
-        (2, "Queued"),
-        (4, "Initializing"),
-        (8, "InProgress"),
-        (16, "Completed"),
-        (32, "Succeeded"),
-        (64, "Cancelled"),
-        (128, "TimedOut"),
-        (256, "Errored"),
-        (512, "Rejected"),
-        (1024, "Aborted"),
-        (2048, "Locally"),
-        (4096, "Remotely"),
-    ];
-
     /// Raw bits.
     pub const fn bits(self) -> u32 {
         self.0
-    }
-
-    /// From raw bits.
-    pub const fn from_bits(bits: u32) -> Self {
-        Self(bits)
     }
 
     /// Whether no flag is set.
@@ -122,22 +100,6 @@ impl TransferState {
     pub const fn is_completed(self) -> bool {
         self.contains(Self::COMPLETED)
     }
-
-    /// .NET `[Flags]` `ToString()`, e.g. `"Completed, Succeeded"`, `"Queued, Remotely"`, `"None"`.
-    pub fn to_slskd_string(self) -> String {
-        flags_to_string(self.0, &Self::NAMES)
-    }
-
-    /// Parses the output of [`Self::to_slskd_string`] (case-insensitive, also accepts a number).
-    pub fn from_slskd_str(s: &str) -> Option<Self> {
-        flags_from_str(s, &Self::NAMES).map(Self)
-    }
-}
-
-impl fmt::Display for TransferState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_slskd_string())
-    }
 }
 
 impl BitOr for TransferState {
@@ -164,44 +126,6 @@ impl BitAndAssign for TransferState {
     fn bitand_assign(&mut self, rhs: Self) {
         self.0 &= rhs.0;
     }
-}
-
-/// .NET flags formatting: zero → `"None"`; set flags ascending, joined by `", "`;
-/// unknown bits → the decimal value.
-pub(crate) fn flags_to_string(bits: u32, names: &[(u32, &str)]) -> String {
-    if bits == 0 {
-        return "None".to_string();
-    }
-    let mut remaining = bits;
-    let mut parts = Vec::new();
-    for &(value, name) in names {
-        if bits & value == value {
-            parts.push(name);
-            remaining &= !value;
-        }
-    }
-    if remaining != 0 {
-        return bits.to_string();
-    }
-    parts.join(", ")
-}
-
-/// Inverse of [`flags_to_string`].
-pub(crate) fn flags_from_str(s: &str, names: &[(u32, &str)]) -> Option<u32> {
-    let s = s.trim();
-    if let Ok(v) = s.parse::<u32>() {
-        return Some(v);
-    }
-    let mut bits = 0;
-    for part in s.split(',') {
-        let part = part.trim();
-        if part.eq_ignore_ascii_case("None") {
-            continue;
-        }
-        let (value, _) = names.iter().find(|(_, n)| n.eq_ignore_ascii_case(part))?;
-        bits |= value;
-    }
-    Some(bits)
 }
 
 /// Immutable snapshot of a transfer (Soulseek.NET `Transfer`).
@@ -296,25 +220,6 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn state_strings() {
-        assert_eq!(TransferState::NONE.to_slskd_string(), "None");
-        assert_eq!(
-            (TransferState::COMPLETED | TransferState::SUCCEEDED).to_slskd_string(),
-            "Completed, Succeeded"
-        );
-        assert_eq!(
-            (TransferState::REMOTELY | TransferState::QUEUED).to_slskd_string(),
-            "Queued, Remotely"
-        );
-        assert_eq!(TransferState(1 << 20).to_slskd_string(), "1048576");
-        assert_eq!(
-            TransferState::from_slskd_str("Completed, Errored"),
-            Some(TransferState::COMPLETED | TransferState::ERRORED)
-        );
-        assert_eq!(TransferState::from_slskd_str("bogus"), None);
-    }
 
     #[test]
     fn flags() {

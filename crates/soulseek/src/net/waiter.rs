@@ -1,3 +1,4 @@
+use crate::sync::Locked as _;
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
@@ -56,7 +57,7 @@ impl Waiter {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let (sender, receiver) = oneshot::channel();
         let (key, id) = {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending.locked();
             let id = pending.next_id;
             pending.next_id = id.wrapping_add(1);
             let key = match pending.entries.get_key_value(&key) {
@@ -103,7 +104,7 @@ impl Waiter {
 
     pub fn cancel_all(&self) {
         let entries = {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.pending.locked();
             std::mem::take(&mut pending.entries)
         };
         // Closing the channels wakes the waiters. Do it outside the registry lock.
@@ -111,7 +112,7 @@ impl Waiter {
     }
 
     fn take(&self, key: &WaitKey, matches: impl FnMut(&Entry) -> bool) -> Option<Entry> {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending.locked();
         pending.remove(key, matches)
     }
 }
@@ -145,7 +146,7 @@ impl Drop for Registration {
             && let Some(pending) = self.pending.upgrade()
         {
             let entry = {
-                let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pending = pending.locked();
                 pending.remove(&self.key, |entry| entry.id == id)
             };
             drop(entry);
@@ -155,6 +156,7 @@ impl Drop for Registration {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::pin::pin;
 
     use futures::poll;
@@ -212,7 +214,7 @@ mod tests {
         let waiting = waiter.wait::<u32>(key.clone(), Some(Duration::from_secs(1)));
         advance(Duration::from_secs(2)).await;
 
-        assert!(matches!(waiting.await, Err(Error::Timeout(_))));
+        assert_matches!(waiting.await, Err(Error::Timeout(_)));
         assert_eq!(start.elapsed(), Duration::from_secs(2));
         assert!(!waiter.complete(&key, 1_u32));
     }
@@ -225,7 +227,7 @@ mod tests {
         let second = waiter.wait_indefinitely::<u32>(key.clone());
 
         assert!(waiter.throw(&key, Error::UserOffline("offline".into())));
-        assert!(matches!(first.await, Err(Error::UserOffline(message)) if message == "offline"));
+        assert_matches!(first.await, Err(Error::UserOffline(message)) if message == "offline");
         assert!(waiter.complete(&key, 1_u32));
         assert_eq!(second.await.unwrap(), 1);
         assert!(!waiter.throw(&key, Error::Cancelled));
@@ -245,8 +247,8 @@ mod tests {
         assert!(!waiter.complete(&bob, true));
         let new_alice = waiter.wait_indefinitely::<u32>(alice.clone());
         drop(abandoned);
-        assert!(matches!(old_alice.await, Err(Error::Connection(_))));
-        assert!(matches!(old_bob.await, Err(Error::Connection(_))));
+        assert_matches!(old_alice.await, Err(Error::Connection(_)));
+        assert_matches!(old_bob.await, Err(Error::Connection(_)));
         assert!(waiter.complete(&alice, 2_u32));
         assert_eq!(new_alice.await.unwrap(), 2);
     }
@@ -256,6 +258,6 @@ mod tests {
         let waiter = Waiter::new();
         let waiting = waiter.wait_indefinitely::<u32>(key("alice"));
         drop(waiter);
-        assert!(matches!(waiting.await, Err(Error::Connection(_))));
+        assert_matches!(waiting.await, Err(Error::Connection(_)));
     }
 }

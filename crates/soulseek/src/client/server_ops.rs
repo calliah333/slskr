@@ -1,15 +1,11 @@
+use crate::sync::Shared as _;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::client::{
-    InterestRecommendations, InterestSimilarUsers, Recommendations, SimilarUser, SoulseekClient,
-    require_non_blank,
-};
+use crate::client::{SoulseekClient, require_non_blank};
 use crate::error::{Error, Result};
 use crate::events::Event;
-use crate::model::{
-    RoomData, RoomList, UserData, UserInterests, UserPresence, UserStatistics, UserStatus,
-};
+use crate::model::{RoomData, RoomList, UserData, UserStatistics, UserStatus};
 use crate::net::message_connection::MessageConnection;
 use crate::net::waiter::WaitKey;
 use crate::protocol::server::*;
@@ -19,12 +15,7 @@ fn key(kind: &'static str, discriminator: &str) -> WaitKey {
 }
 
 fn timeout(client: &SoulseekClient) -> Duration {
-    client
-        .inner()
-        .options
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .message_timeout
+    client.inner().options.reading().message_timeout
 }
 
 async fn request<T: Send + 'static>(
@@ -60,26 +51,6 @@ impl SoulseekClient {
         Ok(started.elapsed())
     }
 
-    /// Changes the logged-in user's password and waits for server confirmation.
-    pub async fn change_password(&self, password: &str) -> Result<()> {
-        require_non_blank(password, "password")?;
-        self.inner.ensure_logged_in("change the password")?;
-        request(
-            self,
-            NewPassword {
-                password: password.into(),
-            }
-            .to_bytes(),
-            key("new_password", ""),
-        )
-        .await
-    }
-
-    /// Sets our online presence.
-    pub async fn set_status(&self, status: UserPresence) -> Result<()> {
-        self.inner.ensure_logged_in("set status")?;
-        send(self, SetOnlineStatusCommand { status }.to_bytes()).await
-    }
     /// Reports the number of shared directories and files.
     pub async fn set_shared_counts(&self, directories: u32, files: u32) -> Result<()> {
         self.inner.ensure_logged_in("set shared counts")?;
@@ -102,16 +73,6 @@ impl SoulseekClient {
         }
         self.inner.ensure_logged_in("send upload speed")?;
         send(self, SendUploadSpeedCommand { speed }.to_bytes()).await
-    }
-    /// Starts receiving public chat messages.
-    pub async fn start_public_chat(&self) -> Result<()> {
-        self.inner.ensure_logged_in("start public chat")?;
-        send(self, StartPublicChatCommand {}.to_bytes()).await
-    }
-    /// Stops receiving public chat messages.
-    pub async fn stop_public_chat(&self) -> Result<()> {
-        self.inner.ensure_logged_in("stop public chat")?;
-        send(self, StopPublicChatCommand {}.to_bytes()).await
     }
 
     /// Resolves a user's listening endpoint; an unspecified address at port zero means offline.
@@ -171,20 +132,6 @@ impl SoulseekClient {
         )
         .await
     }
-    /// Checks whether a user is privileged.
-    pub async fn get_user_privileged(&self, username: &str) -> Result<bool> {
-        require_non_blank(username, "username")?;
-        self.inner.ensure_logged_in("get user privileges")?;
-        request(
-            self,
-            UserPrivilegesRequest {
-                username: username.into(),
-            }
-            .to_bytes(),
-            username_key("user_privileges", username),
-        )
-        .await
-    }
     /// Watches a user for status changes and returns their current data.
     pub async fn watch_user(&self, username: &str) -> Result<UserData> {
         require_non_blank(username, "username")?;
@@ -201,19 +148,6 @@ impl SoulseekClient {
         r.user_data
             .ok_or_else(|| Error::UserNotFound(format!("User {username} does not exist")))
     }
-    /// Removes a user from the watch list.
-    pub async fn unwatch_user(&self, username: &str) -> Result<()> {
-        require_non_blank(username, "username")?;
-        self.inner.ensure_logged_in("unwatch a user")?;
-        send(
-            self,
-            UnwatchUserCommand {
-                username: username.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
     /// Returns remaining privilege time in seconds.
     pub async fn get_privileges(&self) -> Result<u32> {
         self.inner.ensure_logged_in("get privileges")?;
@@ -221,30 +155,6 @@ impl SoulseekClient {
             self,
             CheckPrivilegesRequest {}.to_bytes(),
             key("privileges", ""),
-        )
-        .await
-    }
-    /// Gives a user `days` of privileges. Failures arrive as admin messages.
-    pub async fn grant_user_privileges(&self, username: &str, days: u32) -> Result<()> {
-        require_non_blank(username, "username")?;
-        self.inner.ensure_logged_in("grant privileges")?;
-        send(
-            self,
-            GivePrivilegesCommand {
-                username: username.into(),
-                days,
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Acknowledges a privilege notification.
-    pub async fn acknowledge_privilege_notification(&self, id: u32) -> Result<()> {
-        self.inner
-            .ensure_logged_in("acknowledge privilege notifications")?;
-        send(
-            self,
-            AcknowledgePrivilegeNotificationCommand { id }.to_bytes(),
         )
         .await
     }
@@ -308,7 +218,7 @@ impl SoulseekClient {
         .map_err(room_timeout)
     }
 
-    /// Fetches the room list, also raised as [`Event::RoomListReceived`].
+    /// Fetches the room list.
     pub async fn get_room_list(&self) -> Result<RoomList> {
         self.inner.ensure_logged_in("get the room list")?;
         request(self, RoomListRequest {}.to_bytes(), key("room_list", "")).await
@@ -368,226 +278,6 @@ impl SoulseekClient {
         )
         .await
     }
-
-    /// Removes a private room member.
-    pub async fn remove_private_room_member(&self, room: &str, username: &str) -> Result<()> {
-        require_non_blank(room, "room name")?;
-        require_non_blank(username, "username")?;
-        self.inner
-            .ensure_logged_in("remove a private room member")?;
-        send(
-            self,
-            PrivateRoomRemoveUser {
-                room_name: room.into(),
-                username: username.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Adds a private room moderator.
-    pub async fn add_private_room_moderator(&self, room: &str, username: &str) -> Result<()> {
-        require_non_blank(room, "room name")?;
-        require_non_blank(username, "username")?;
-        self.inner
-            .ensure_logged_in("add a private room moderator")?;
-        send(
-            self,
-            PrivateRoomAddOperator {
-                room_name: room.into(),
-                username: username.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Removes a private room moderator.
-    pub async fn remove_private_room_moderator(&self, room: &str, username: &str) -> Result<()> {
-        require_non_blank(room, "room name")?;
-        require_non_blank(username, "username")?;
-        self.inner
-            .ensure_logged_in("remove a private room moderator")?;
-        send(
-            self,
-            PrivateRoomRemoveOperator {
-                room_name: room.into(),
-                username: username.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Gives up private room membership.
-    pub async fn drop_private_room_membership(&self, room: &str) -> Result<()> {
-        require_non_blank(room, "room name")?;
-        self.inner
-            .ensure_logged_in("drop private room membership")?;
-        send(
-            self,
-            PrivateRoomDropMembershipCommand {
-                room_name: room.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Gives up private room ownership.
-    pub async fn drop_private_room_ownership(&self, room: &str) -> Result<()> {
-        require_non_blank(room, "room name")?;
-        self.inner.ensure_logged_in("drop private room ownership")?;
-        send(
-            self,
-            PrivateRoomDropOwnershipCommand {
-                room_name: room.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Adds a liked interest.
-    pub async fn add_liked_interest(&self, interest: &str) -> Result<()> {
-        require_non_blank(interest, "interest")?;
-        self.inner.ensure_logged_in("add a liked interest")?;
-        send(
-            self,
-            LikedInterestAddCommand {
-                interest: interest.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Adds a hated interest.
-    pub async fn add_hated_interest(&self, interest: &str) -> Result<()> {
-        require_non_blank(interest, "interest")?;
-        self.inner.ensure_logged_in("add a hated interest")?;
-        send(
-            self,
-            HatedInterestAddCommand {
-                interest: interest.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Removes a liked interest.
-    pub async fn remove_liked_interest(&self, interest: &str) -> Result<()> {
-        require_non_blank(interest, "interest")?;
-        self.inner.ensure_logged_in("remove a liked interest")?;
-        send(
-            self,
-            LikedInterestRemoveCommand {
-                interest: interest.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Removes a hated interest.
-    pub async fn remove_hated_interest(&self, interest: &str) -> Result<()> {
-        require_non_blank(interest, "interest")?;
-        self.inner.ensure_logged_in("remove a hated interest")?;
-        send(
-            self,
-            HatedInterestRemoveCommand {
-                interest: interest.into(),
-            }
-            .to_bytes(),
-        )
-        .await
-    }
-    /// Fetches the logged-in user's interests.
-    pub async fn get_interests(&self) -> Result<UserInterests> {
-        self.inner.ensure_logged_in("get interests")?;
-        let u = self
-            .username()
-            .ok_or_else(|| Error::InvalidState("The username is not known".into()))?;
-        self.get_user_interests(&u).await
-    }
-    /// Fetches another user's interests.
-    pub async fn get_user_interests(&self, username: &str) -> Result<UserInterests> {
-        require_non_blank(username, "username")?;
-        self.inner.ensure_logged_in("get user interests")?;
-        request(
-            self,
-            UserInterestsRequest {
-                username: username.into(),
-            }
-            .to_bytes(),
-            username_key("user_interests", username),
-        )
-        .await
-    }
-    /// Fetches server-wide recommendations.
-    pub async fn get_global_recommendations(&self) -> Result<Recommendations> {
-        self.inner.ensure_logged_in("get global recommendations")?;
-        let r: RecommendationsResponse = request(
-            self,
-            GlobalRecommendationsRequest {}.to_bytes(),
-            key("global_recommendations", ""),
-        )
-        .await?;
-        Ok(Recommendations {
-            recommended: r.recommendations,
-            not_recommended: r.unrecommendations,
-        })
-    }
-    /// Fetches recommendations based on our interests.
-    pub async fn get_personal_recommendations(&self) -> Result<Recommendations> {
-        self.inner.ensure_logged_in("get recommendations")?;
-        let r: RecommendationsResponse = request(
-            self,
-            PersonalRecommendationsRequest {}.to_bytes(),
-            key("personal_recommendations", ""),
-        )
-        .await?;
-        Ok(Recommendations {
-            recommended: r.recommendations,
-            not_recommended: r.unrecommendations,
-        })
-    }
-    /// Fetches recommendations related to an interest.
-    pub async fn get_interest_recommendations(
-        &self,
-        interest: &str,
-    ) -> Result<InterestRecommendations> {
-        require_non_blank(interest, "interest")?;
-        self.inner
-            .ensure_logged_in("get interest recommendations")?;
-        request(
-            self,
-            InterestRecommendationsRequest {
-                interest: interest.into(),
-            }
-            .to_bytes(),
-            key("interest_recommendations", interest),
-        )
-        .await
-    }
-    /// Fetches users who like an interest.
-    pub async fn get_interest_similar_users(&self, interest: &str) -> Result<InterestSimilarUsers> {
-        require_non_blank(interest, "interest")?;
-        self.inner.ensure_logged_in("get similar users")?;
-        request(
-            self,
-            InterestSimilarUsersRequest {
-                interest: interest.into(),
-            }
-            .to_bytes(),
-            key("interest_similar_users", interest),
-        )
-        .await
-    }
-    /// Fetches users with interests similar to ours.
-    pub async fn get_similar_users(&self) -> Result<Vec<SimilarUser>> {
-        self.inner.ensure_logged_in("get similar users")?;
-        request(
-            self,
-            PersonalSimilarUsersRequest {}.to_bytes(),
-            key("similar_users", ""),
-        )
-        .await
-    }
 }
 
 fn room_timeout(error: Error) -> Error {
@@ -644,15 +334,8 @@ pub(super) fn dispatch(
                 client.inner().emit(Event::UserStatisticsChanged(r));
             }
         }
-        ServerIncoming::UserPrivileges(r) => {
-            let k = username_key("user_privileges", &r.username);
-            let _ = w.complete(&k, r.is_privileged);
-        }
         ServerIncoming::Ping => {
             let _ = w.complete(&key("ping", ""), ());
-        }
-        ServerIncoming::NewPassword(_) => {
-            let _ = w.complete(&key("new_password", ""), ());
         }
         ServerIncoming::CheckPrivileges(v) => {
             let _ = w.complete(&key("privileges", ""), v);
@@ -680,8 +363,7 @@ pub(super) fn dispatch(
             });
         }
         ServerIncoming::RoomList(r) => {
-            let _ = w.complete(&key("room_list", ""), r.clone());
-            client.inner().emit(Event::RoomListReceived(r));
+            let _ = w.complete(&key("room_list", ""), r);
         }
         ServerIncoming::CannotJoinRoom(r) => {
             let _ = w.throw(
@@ -692,53 +374,13 @@ pub(super) fn dispatch(
         ServerIncoming::PrivateRoomAddUser(r) => {
             w.complete(&private_room_member_key(&r.room_name, &r.username), ());
         }
-        ServerIncoming::PersonalRecommendations(r) => {
-            let _ = w.complete(&key("personal_recommendations", ""), r);
-        }
-        ServerIncoming::GlobalRecommendations(r) => {
-            let _ = w.complete(&key("global_recommendations", ""), r);
-        }
-        ServerIncoming::UserInterests(r) => {
-            let k = username_key("user_interests", &r.username);
-            let _ = w.complete(&k, r);
-        }
-        ServerIncoming::PersonalSimilarUsers(r) => {
-            let _ = w.complete(
-                &key("similar_users", ""),
-                r.users
-                    .into_iter()
-                    .map(|u| SimilarUser {
-                        username: u.username,
-                        rating: u.rating,
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
-        ServerIncoming::InterestRecommendations(r) => {
-            let k = key("interest_recommendations", &r.interest);
-            let value = InterestRecommendations {
-                interest: r.interest,
-                recommended: r.recommendations,
-                not_recommended: Vec::new(),
-            };
-            let _ = w.complete(&k, value);
-        }
-        ServerIncoming::InterestSimilarUsers(r) => {
-            let k = key("interest_similar_users", &r.interest);
-            let value = InterestSimilarUsers {
-                interest: r.interest,
-                usernames: r.usernames,
-            };
-            let _ = w.complete(&k, value);
-        }
         ServerIncoming::PrivateMessage(r) => {
             let id = r.id;
             client.inner().emit(Event::PrivateMessageReceived(r));
             if client
                 .inner()
                 .options
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .reading()
                 .auto_acknowledge_private_messages
             {
                 acknowledge(
@@ -748,14 +390,11 @@ pub(super) fn dispatch(
             }
         }
         ServerIncoming::NotifyPrivileges(r) => {
-            let id = r.id;
-            client.inner().emit(Event::PrivilegeNotificationReceived(r));
-            if let Some(id) = id
+            if let Some(id) = r.id
                 && client
                     .inner()
                     .options
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .reading()
                     .auto_acknowledge_privilege_notifications
             {
                 acknowledge(
@@ -765,11 +404,6 @@ pub(super) fn dispatch(
             }
         }
         ServerIncoming::RoomMessage(r) => client.inner().emit(Event::RoomMessageReceived(r)),
-        ServerIncoming::PublicChat(r) => client.inner().emit(Event::PublicChatMessageReceived {
-            room: r.room,
-            username: r.username,
-            message: r.message,
-        }),
         ServerIncoming::UserJoinedRoom(r) => client.inner().emit(Event::RoomJoined {
             room: r.room_name,
             username: r.user_data.username.clone(),
@@ -791,18 +425,6 @@ pub(super) fn dispatch(
             room: r.room_name,
             username: r.username,
         }),
-        ServerIncoming::PrivateRoomUsers(r) => {
-            client.inner().emit(Event::PrivateRoomUserListReceived(r))
-        }
-        ServerIncoming::PrivateRoomOwned(r) => client
-            .inner()
-            .emit(Event::PrivateRoomModeratedUserListReceived(r)),
-        ServerIncoming::PrivateRoomAdded(r) => {
-            client.inner().emit(Event::PrivateRoomMembershipAdded(r))
-        }
-        ServerIncoming::PrivateRoomRemoved(r) => {
-            client.inner().emit(Event::PrivateRoomMembershipRemoved(r))
-        }
         ServerIncoming::PrivateRoomOperatorAdded(r) => {
             client.inner().emit(Event::PrivateRoomModerationAdded(r))
         }
@@ -811,9 +433,6 @@ pub(super) fn dispatch(
         }
         ServerIncoming::PrivilegedUsers(r) => {
             client.inner().emit(Event::PrivilegedUserListReceived(r))
-        }
-        ServerIncoming::GlobalAdminMessage(r) => {
-            client.inner().emit(Event::GlobalMessageReceived(r))
         }
         ServerIncoming::ExcludedSearchPhrases(r) => {
             client.inner().emit(Event::ExcludedSearchPhrasesReceived(r))

@@ -7,8 +7,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use md5::{Digest, Md5};
 
 use crate::model::{
-    PrivateMessage, PrivilegeNotification, Recommendation, RoomData, RoomInfo, RoomList,
-    RoomMessage, RoomTicker, UserData, UserInterests, UserPresence, UserStatistics, UserStatus,
+    PrivateMessage, PrivilegeNotification, RoomData, RoomInfo, RoomList, RoomMessage, RoomTicker,
+    UserData, UserPresence, UserStatistics, UserStatus,
 };
 use crate::protocol::codec::{MessageBuilder, MessageReader, ProtocolError};
 use crate::protocol::codes::ServerCode;
@@ -92,24 +92,6 @@ fn write_strings(b: &mut MessageBuilder, v: &[String]) {
     }
 }
 
-fn read_recommendations(r: &mut MessageReader) -> Result<Vec<Recommendation>, ProtocolError> {
-    let n = r.u32()? as usize;
-    let mut v = Vec::with_capacity(n.min(4096));
-    for _ in 0..n {
-        let item = r.string()?;
-        let score = r.i32()?;
-        v.push(Recommendation { item, score });
-    }
-    Ok(v)
-}
-
-fn write_recommendations(b: &mut MessageBuilder, v: &[Recommendation]) {
-    b.u32(v.len() as u32);
-    for rec in v {
-        b.string(&rec.item).i32(rec.score);
-    }
-}
-
 fn read_port(r: &mut MessageReader) -> Result<u16, ProtocolError> {
     let p = r.u32()?;
     u16::try_from(p).map_err(|_| ProtocolError::Invalid(format!("port out of range: {p}")))
@@ -175,7 +157,7 @@ impl LoginRequest {
         let mut h = Md5::new();
         h.update(self.username.as_bytes());
         h.update(self.password.as_bytes());
-        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        format!("{:x}", h.finalize())
     }
 
     pub fn to_bytes(&self) -> Bytes {
@@ -248,10 +230,6 @@ message! {
 message! {
     /// Reports our upload speed (code 121).
     SendUploadSpeedCommand = SendUploadSpeed { speed: u32 }
-}
-message! {
-    /// Change password request/confirmation (code 142).
-    NewPassword = NewPassword { password: String }
 }
 
 // ---------------------------------------------------------------------------
@@ -337,10 +315,6 @@ impl WatchUserResponse {
 }
 
 message! {
-    /// Stops watching a user (code 6).
-    UnwatchUserCommand = UnwatchUser { username: String }
-}
-message! {
     /// Requests a user's status (code 7).
     UserStatusRequest = GetStatus { username: String }
 }
@@ -379,15 +353,6 @@ impl UserStatistics {
             directory_count: r.u32()?,
         })
     }
-}
-
-message! {
-    /// Asks whether a user is privileged (code 122).
-    UserPrivilegesRequest = UserPrivileges { username: String }
-}
-message! {
-    /// Whether a user is privileged (code 122).
-    UserPrivilegeResponse = UserPrivileges { username: String, is_privileged: bool }
 }
 
 // ---------------------------------------------------------------------------
@@ -520,11 +485,6 @@ impl PrivateMessage {
             .u8(u8::from(!self.replayed));
         b.build()
     }
-}
-
-/// Text of a global admin message (code 66).
-pub fn decode_global_admin_message(r: &mut MessageReader) -> Result<String, ProtocolError> {
-    r.string()
 }
 
 // ---------------------------------------------------------------------------
@@ -835,36 +795,8 @@ message! {
     PrivateRoomAddUser = PrivateRoomAddUser { room_name: String, username: String }
 }
 message! {
-    /// Removes a member from a private room (code 135), both directions.
-    PrivateRoomRemoveUser = PrivateRoomRemoveUser { room_name: String, username: String }
-}
-message! {
-    /// Drops our membership of a private room (code 136).
-    PrivateRoomDropMembershipCommand = PrivateRoomDropMembership { room_name: String }
-}
-message! {
-    /// Drops our ownership of a private room (code 137).
-    PrivateRoomDropOwnershipCommand = PrivateRoomDropOwnership { room_name: String }
-}
-message! {
-    /// Toggles acceptance of private room invitations (code 141), both directions.
+    /// Toggles acceptance of private room invitations (code 141).
     PrivateRoomToggle = PrivateRoomToggle { accept_invitations: bool }
-}
-message! {
-    /// Adds an operator to a private room (code 143), both directions.
-    PrivateRoomAddOperator = PrivateRoomAddOperator { room_name: String, username: String }
-}
-message! {
-    /// Removes an operator from a private room (code 144), both directions.
-    PrivateRoomRemoveOperator = PrivateRoomRemoveOperator { room_name: String, username: String }
-}
-message! {
-    /// Starts receiving public chat (code 150).
-    StartPublicChatCommand = AskPublicChat {}
-}
-message! {
-    /// Stops receiving public chat (code 151).
-    StopPublicChatCommand = StopPublicChat {}
 }
 message! {
     /// We could not join a room (code 1003).
@@ -914,159 +846,6 @@ pub fn decode_excluded_search_phrases(r: &mut MessageReader) -> Result<Vec<Strin
 // Interests & recommendations
 // ---------------------------------------------------------------------------
 
-message! {
-    /// Adds a liked interest (code 51).
-    LikedInterestAddCommand = LikedInterestAdd { interest: String }
-}
-message! {
-    /// Removes a liked interest (code 52).
-    LikedInterestRemoveCommand = LikedInterestRemove { interest: String }
-}
-message! {
-    /// Requests personal recommendations (code 54).
-    PersonalRecommendationsRequest = GetPersonalRecommendations {}
-}
-message! {
-    /// Requests global recommendations (code 56).
-    GlobalRecommendationsRequest = GetGlobalRecommendations {}
-}
-message! {
-    /// Requests a user's interests (code 57).
-    UserInterestsRequest = GetUserInterests { username: String }
-}
-message! {
-    /// Requests similar users (code 110).
-    PersonalSimilarUsersRequest = GetPersonalSimilarUsers {}
-}
-message! {
-    /// Requests recommendations for an interest (code 111).
-    InterestRecommendationsRequest = GetInterestRecommendations { interest: String }
-}
-message! {
-    /// Requests users sharing an interest (code 112).
-    InterestSimilarUsersRequest = GetInterestSimilarUsers { interest: String }
-}
-message! {
-    /// Adds a hated interest (code 117).
-    HatedInterestAddCommand = HatedInterestAdd { interest: String }
-}
-message! {
-    /// Removes a hated interest (code 118).
-    HatedInterestRemoveCommand = HatedInterestRemove { interest: String }
-}
-
-/// Personal (54) or global (56) recommendations.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct RecommendationsResponse {
-    pub recommendations: Vec<Recommendation>,
-    pub unrecommendations: Vec<Recommendation>,
-}
-
-impl RecommendationsResponse {
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let recommendations = read_recommendations(r)?;
-        let unrecommendations = read_recommendations(r)?;
-        Ok(Self {
-            recommendations,
-            unrecommendations,
-        })
-    }
-
-    /// Encodes with the given code (`GetPersonalRecommendations` or `GetGlobalRecommendations`).
-    pub fn to_bytes(&self, code: ServerCode) -> Bytes {
-        let mut b = builder(code);
-        write_recommendations(&mut b, &self.recommendations);
-        write_recommendations(&mut b, &self.unrecommendations);
-        b.build()
-    }
-}
-
-impl UserInterests {
-    /// Decodes a GetUserInterests (57) response.
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let username = r.string()?;
-        let liked = read_strings(r)?;
-        let hated = read_strings(r)?;
-        Ok(Self {
-            username,
-            liked,
-            hated,
-        })
-    }
-
-    /// Encodes as the server would send it (for tests/tools).
-    pub fn to_bytes(&self) -> Bytes {
-        let mut b = builder(ServerCode::GetUserInterests);
-        b.string(&self.username);
-        write_strings(&mut b, &self.liked);
-        write_strings(&mut b, &self.hated);
-        b.build()
-    }
-}
-
-/// A user and similarity rating.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SimilarUser {
-    pub username: String,
-    pub rating: i32,
-}
-
-/// Similar users (code 110).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PersonalSimilarUsersResponse {
-    pub users: Vec<SimilarUser>,
-}
-
-impl PersonalSimilarUsersResponse {
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let n = r.u32()? as usize;
-        let mut users = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            users.push(SimilarUser {
-                username: r.string()?,
-                rating: r.i32()?,
-            });
-        }
-        Ok(Self { users })
-    }
-}
-
-/// Recommendations for an interest (code 111).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InterestRecommendationsResponse {
-    pub interest: String,
-    pub recommendations: Vec<Recommendation>,
-}
-
-impl InterestRecommendationsResponse {
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let interest = r.string()?;
-        let recommendations = read_recommendations(r)?;
-        Ok(Self {
-            interest,
-            recommendations,
-        })
-    }
-}
-
-/// Users sharing an interest (code 112).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InterestSimilarUsersResponse {
-    pub interest: String,
-    pub usernames: Vec<String>,
-}
-
-impl InterestSimilarUsersResponse {
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let interest = r.string()?;
-        let usernames = read_strings(r)?;
-        Ok(Self {
-            interest,
-            usernames,
-        })
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Privileges
 // ---------------------------------------------------------------------------
@@ -1074,10 +853,6 @@ impl InterestSimilarUsersResponse {
 message! {
     /// Asks for our remaining privilege time (code 92); response is seconds (u32).
     CheckPrivilegesRequest = CheckPrivileges {}
-}
-message! {
-    /// Gives privilege days to a user (code 123).
-    GivePrivilegesCommand = GivePrivileges { username: String, days: u32 }
 }
 message! {
     /// Acknowledges a privilege notification (code 125).
@@ -1250,11 +1025,7 @@ pub enum ServerIncoming {
     Ping,
     UserStatistics(UserStatistics),
     KickedFromServer,
-    PersonalRecommendations(RecommendationsResponse),
-    GlobalRecommendations(RecommendationsResponse),
-    UserInterests(UserInterests),
     RoomList(RoomList),
-    GlobalAdminMessage(String),
     PrivilegedUsers(Vec<String>),
     ParentMinSpeed(u32),
     ParentSpeedRatio(u32),
@@ -1262,39 +1033,22 @@ pub enum ServerIncoming {
     SearchInactivityTimeout(u32),
     MinimumParentsInCache(u32),
     DistributedAliveInterval(u32),
-    AddPrivilegedUser(String),
     /// Remaining privilege time in seconds.
     CheckPrivileges(u32),
     EmbeddedMessage(EmbeddedMessage),
     NetInfo(NetInfoNotification),
     /// Wishlist search interval in seconds.
     WishlistInterval(u32),
-    PersonalSimilarUsers(PersonalSimilarUsersResponse),
-    InterestRecommendations(InterestRecommendationsResponse),
-    InterestSimilarUsers(InterestSimilarUsersResponse),
     RoomTickers(RoomTickerListNotification),
     RoomTickerAdd(RoomTickerAddedNotification),
     RoomTickerRemove(RoomTickerRemovedNotification),
-    UserPrivileges(UserPrivilegeResponse),
     NotifyPrivileges(PrivilegeNotification),
     DistributedReset,
-    PrivateRoomUsers(RoomInfo),
     PrivateRoomAddUser(PrivateRoomAddUser),
-    PrivateRoomRemoveUser(PrivateRoomRemoveUser),
-    /// We were added as a member of the named private room.
-    PrivateRoomAdded(String),
-    /// We were removed from the named private room.
-    PrivateRoomRemoved(String),
-    PrivateRoomToggle(PrivateRoomToggle),
-    NewPassword(NewPassword),
-    PrivateRoomAddOperator(PrivateRoomAddOperator),
-    PrivateRoomRemoveOperator(PrivateRoomRemoveOperator),
     /// We were made operator of the named private room.
     PrivateRoomOperatorAdded(String),
     /// We are no longer operator of the named private room.
     PrivateRoomOperatorRemoved(String),
-    PrivateRoomOwned(RoomInfo),
-    PublicChat(RoomMessage),
     ExcludedSearchPhrases(Vec<String>),
     CannotConnect(CannotConnect),
     CannotJoinRoom(CannotJoinRoomNotification),
@@ -1304,152 +1058,57 @@ pub enum ServerIncoming {
     },
 }
 
-mod c {
-    use super::ServerCode as S;
-    pub const LOGIN: u32 = S::Login as u32;
-    pub const GET_PEER_ADDRESS: u32 = S::GetPeerAddress as u32;
-    pub const WATCH_USER: u32 = S::WatchUser as u32;
-    pub const GET_STATUS: u32 = S::GetStatus as u32;
-    pub const SAY_IN_CHAT_ROOM: u32 = S::SayInChatRoom as u32;
-    pub const JOIN_ROOM: u32 = S::JoinRoom as u32;
-    pub const LEAVE_ROOM: u32 = S::LeaveRoom as u32;
-    pub const USER_JOINED_ROOM: u32 = S::UserJoinedRoom as u32;
-    pub const USER_LEFT_ROOM: u32 = S::UserLeftRoom as u32;
-    pub const CONNECT_TO_PEER: u32 = S::ConnectToPeer as u32;
-    pub const PRIVATE_MESSAGE: u32 = S::PrivateMessage as u32;
-    pub const FILE_SEARCH: u32 = S::FileSearch as u32;
-    pub const PING: u32 = S::Ping as u32;
-    pub const GET_USER_STATS: u32 = S::GetUserStats as u32;
-    pub const KICKED_FROM_SERVER: u32 = S::KickedFromServer as u32;
-    pub const GET_PERSONAL_RECOMMENDATIONS: u32 = S::GetPersonalRecommendations as u32;
-    pub const GET_GLOBAL_RECOMMENDATIONS: u32 = S::GetGlobalRecommendations as u32;
-    pub const GET_USER_INTERESTS: u32 = S::GetUserInterests as u32;
-    pub const ROOM_LIST: u32 = S::RoomList as u32;
-    pub const GLOBAL_ADMIN_MESSAGE: u32 = S::GlobalAdminMessage as u32;
-    pub const PRIVILEGED_USERS: u32 = S::PrivilegedUsers as u32;
-    pub const PARENT_MIN_SPEED: u32 = S::ParentMinSpeed as u32;
-    pub const PARENT_SPEED_RATIO: u32 = S::ParentSpeedRatio as u32;
-    pub const PARENT_INACTIVITY_TIMEOUT: u32 = S::ParentInactivityTimeout as u32;
-    pub const SEARCH_INACTIVITY_TIMEOUT: u32 = S::SearchInactivityTimeout as u32;
-    pub const MINIMUM_PARENTS_IN_CACHE: u32 = S::MinimumParentsInCache as u32;
-    pub const DISTRIBUTED_ALIVE_INTERVAL: u32 = S::DistributedAliveInterval as u32;
-    pub const ADD_PRIVILEGED_USER: u32 = S::AddPrivilegedUser as u32;
-    pub const CHECK_PRIVILEGES: u32 = S::CheckPrivileges as u32;
-    pub const EMBEDDED_MESSAGE: u32 = S::EmbeddedMessage as u32;
-    pub const NET_INFO: u32 = S::NetInfo as u32;
-    pub const WISHLIST_INTERVAL: u32 = S::WishlistInterval as u32;
-    pub const GET_PERSONAL_SIMILAR_USERS: u32 = S::GetPersonalSimilarUsers as u32;
-    pub const GET_INTEREST_RECOMMENDATIONS: u32 = S::GetInterestRecommendations as u32;
-    pub const GET_INTEREST_SIMILAR_USERS: u32 = S::GetInterestSimilarUsers as u32;
-    pub const ROOM_TICKERS: u32 = S::RoomTickers as u32;
-    pub const ROOM_TICKER_ADD: u32 = S::RoomTickerAdd as u32;
-    pub const ROOM_TICKER_REMOVE: u32 = S::RoomTickerRemove as u32;
-    pub const USER_PRIVILEGES: u32 = S::UserPrivileges as u32;
-    pub const NOTIFY_PRIVILEGES: u32 = S::NotifyPrivileges as u32;
-    pub const DISTRIBUTED_RESET: u32 = S::DistributedReset as u32;
-    pub const PRIVATE_ROOM_USERS: u32 = S::PrivateRoomUsers as u32;
-    pub const PRIVATE_ROOM_ADD_USER: u32 = S::PrivateRoomAddUser as u32;
-    pub const PRIVATE_ROOM_REMOVE_USER: u32 = S::PrivateRoomRemoveUser as u32;
-    pub const PRIVATE_ROOM_ADDED: u32 = S::PrivateRoomAdded as u32;
-    pub const PRIVATE_ROOM_REMOVED: u32 = S::PrivateRoomRemoved as u32;
-    pub const PRIVATE_ROOM_TOGGLE: u32 = S::PrivateRoomToggle as u32;
-    pub const NEW_PASSWORD: u32 = S::NewPassword as u32;
-    pub const PRIVATE_ROOM_ADD_OPERATOR: u32 = S::PrivateRoomAddOperator as u32;
-    pub const PRIVATE_ROOM_REMOVE_OPERATOR: u32 = S::PrivateRoomRemoveOperator as u32;
-    pub const PRIVATE_ROOM_OPERATOR_ADDED: u32 = S::PrivateRoomOperatorAdded as u32;
-    pub const PRIVATE_ROOM_OPERATOR_REMOVED: u32 = S::PrivateRoomOperatorRemoved as u32;
-    pub const PRIVATE_ROOM_OWNED: u32 = S::PrivateRoomOwned as u32;
-    pub const PUBLIC_CHAT: u32 = S::PublicChat as u32;
-    pub const EXCLUDED_SEARCH_PHRASES: u32 = S::ExcludedSearchPhrases as u32;
-    pub const CANNOT_CONNECT: u32 = S::CannotConnect as u32;
-    pub const CANNOT_JOIN_ROOM: u32 = S::CannotJoinRoom as u32;
-}
-
 impl ServerIncoming {
     /// Decodes a frame body (no length prefix) starting with the u32 code.
     pub fn decode(body: Bytes) -> Result<Self, ProtocolError> {
         let mut r = MessageReader::new(body);
         let code = r.code_u32()?;
         let r = &mut r;
-        Ok(match code {
-            c::LOGIN => Self::Login(LoginResponse::decode(r)?),
-            c::GET_PEER_ADDRESS => Self::PeerAddress(UserAddressResponse::decode(r)?),
-            c::WATCH_USER => Self::WatchUser(WatchUserResponse::decode(r)?),
-            c::GET_STATUS => Self::UserStatus(UserStatus::decode(r)?),
-            c::SAY_IN_CHAT_ROOM => Self::RoomMessage(RoomMessage::decode(r)?),
-            c::JOIN_ROOM => Self::JoinRoom(RoomData::decode(r)?),
-            c::LEAVE_ROOM => Self::LeaveRoom(LeaveRoomResponse::decode(r)?),
-            c::USER_JOINED_ROOM => Self::UserJoinedRoom(UserJoinedRoomNotification::decode(r)?),
-            c::USER_LEFT_ROOM => Self::UserLeftRoom(UserLeftRoomNotification::decode(r)?),
-            c::CONNECT_TO_PEER => Self::ConnectToPeer(ConnectToPeerResponse::decode(r)?),
-            c::PRIVATE_MESSAGE => Self::PrivateMessage(PrivateMessage::decode(r)?),
-            c::FILE_SEARCH => Self::FileSearch(ServerSearchRequest::decode(r)?),
-            c::PING => Self::Ping,
-            c::GET_USER_STATS => Self::UserStatistics(UserStatistics::decode(r)?),
-            c::KICKED_FROM_SERVER => Self::KickedFromServer,
-            c::GET_PERSONAL_RECOMMENDATIONS => {
-                Self::PersonalRecommendations(RecommendationsResponse::decode(r)?)
-            }
-            c::GET_GLOBAL_RECOMMENDATIONS => {
-                Self::GlobalRecommendations(RecommendationsResponse::decode(r)?)
-            }
-            c::GET_USER_INTERESTS => Self::UserInterests(UserInterests::decode(r)?),
-            c::ROOM_LIST => Self::RoomList(RoomList::decode(r)?),
-            c::GLOBAL_ADMIN_MESSAGE => Self::GlobalAdminMessage(decode_global_admin_message(r)?),
-            c::PRIVILEGED_USERS => Self::PrivilegedUsers(read_strings(r)?),
-            c::PARENT_MIN_SPEED => Self::ParentMinSpeed(r.u32()?),
-            c::PARENT_SPEED_RATIO => Self::ParentSpeedRatio(r.u32()?),
-            c::PARENT_INACTIVITY_TIMEOUT => Self::ParentInactivityTimeout(r.u32()?),
-            c::SEARCH_INACTIVITY_TIMEOUT => Self::SearchInactivityTimeout(r.u32()?),
-            c::MINIMUM_PARENTS_IN_CACHE => Self::MinimumParentsInCache(r.u32()?),
-            c::DISTRIBUTED_ALIVE_INTERVAL => Self::DistributedAliveInterval(r.u32()?),
-            c::ADD_PRIVILEGED_USER => Self::AddPrivilegedUser(r.string()?),
-            c::CHECK_PRIVILEGES => Self::CheckPrivileges(r.u32()?),
-            c::EMBEDDED_MESSAGE => Self::EmbeddedMessage(EmbeddedMessage::decode(r)?),
-            c::NET_INFO => Self::NetInfo(NetInfoNotification::decode(r)?),
-            c::WISHLIST_INTERVAL => Self::WishlistInterval(r.u32()?),
-            c::GET_PERSONAL_SIMILAR_USERS => {
-                Self::PersonalSimilarUsers(PersonalSimilarUsersResponse::decode(r)?)
-            }
-            c::GET_INTEREST_RECOMMENDATIONS => {
-                Self::InterestRecommendations(InterestRecommendationsResponse::decode(r)?)
-            }
-            c::GET_INTEREST_SIMILAR_USERS => {
-                Self::InterestSimilarUsers(InterestSimilarUsersResponse::decode(r)?)
-            }
-            c::ROOM_TICKERS => Self::RoomTickers(RoomTickerListNotification::decode(r)?),
-            c::ROOM_TICKER_ADD => Self::RoomTickerAdd(RoomTickerAddedNotification::decode(r)?),
-            c::ROOM_TICKER_REMOVE => {
+        use ServerCode as S;
+        Ok(match ServerCode::try_from(code) {
+            Ok(S::Login) => Self::Login(LoginResponse::decode(r)?),
+            Ok(S::GetPeerAddress) => Self::PeerAddress(UserAddressResponse::decode(r)?),
+            Ok(S::WatchUser) => Self::WatchUser(WatchUserResponse::decode(r)?),
+            Ok(S::GetStatus) => Self::UserStatus(UserStatus::decode(r)?),
+            Ok(S::SayInChatRoom) => Self::RoomMessage(RoomMessage::decode(r)?),
+            Ok(S::JoinRoom) => Self::JoinRoom(RoomData::decode(r)?),
+            Ok(S::LeaveRoom) => Self::LeaveRoom(LeaveRoomResponse::decode(r)?),
+            Ok(S::UserJoinedRoom) => Self::UserJoinedRoom(UserJoinedRoomNotification::decode(r)?),
+            Ok(S::UserLeftRoom) => Self::UserLeftRoom(UserLeftRoomNotification::decode(r)?),
+            Ok(S::ConnectToPeer) => Self::ConnectToPeer(ConnectToPeerResponse::decode(r)?),
+            Ok(S::PrivateMessage) => Self::PrivateMessage(PrivateMessage::decode(r)?),
+            Ok(S::FileSearch) => Self::FileSearch(ServerSearchRequest::decode(r)?),
+            Ok(S::Ping) => Self::Ping,
+            Ok(S::GetUserStats) => Self::UserStatistics(UserStatistics::decode(r)?),
+            Ok(S::KickedFromServer) => Self::KickedFromServer,
+            Ok(S::RoomList) => Self::RoomList(RoomList::decode(r)?),
+            Ok(S::PrivilegedUsers) => Self::PrivilegedUsers(read_strings(r)?),
+            Ok(S::ParentMinSpeed) => Self::ParentMinSpeed(r.u32()?),
+            Ok(S::ParentSpeedRatio) => Self::ParentSpeedRatio(r.u32()?),
+            Ok(S::ParentInactivityTimeout) => Self::ParentInactivityTimeout(r.u32()?),
+            Ok(S::SearchInactivityTimeout) => Self::SearchInactivityTimeout(r.u32()?),
+            Ok(S::MinimumParentsInCache) => Self::MinimumParentsInCache(r.u32()?),
+            Ok(S::DistributedAliveInterval) => Self::DistributedAliveInterval(r.u32()?),
+            Ok(S::CheckPrivileges) => Self::CheckPrivileges(r.u32()?),
+            Ok(S::EmbeddedMessage) => Self::EmbeddedMessage(EmbeddedMessage::decode(r)?),
+            Ok(S::NetInfo) => Self::NetInfo(NetInfoNotification::decode(r)?),
+            Ok(S::WishlistInterval) => Self::WishlistInterval(r.u32()?),
+            Ok(S::RoomTickers) => Self::RoomTickers(RoomTickerListNotification::decode(r)?),
+            Ok(S::RoomTickerAdd) => Self::RoomTickerAdd(RoomTickerAddedNotification::decode(r)?),
+            Ok(S::RoomTickerRemove) => {
                 Self::RoomTickerRemove(RoomTickerRemovedNotification::decode(r)?)
             }
-            c::USER_PRIVILEGES => Self::UserPrivileges(UserPrivilegeResponse::decode(r)?),
-            c::NOTIFY_PRIVILEGES => Self::NotifyPrivileges(PrivilegeNotification::decode(r)?),
-            c::DISTRIBUTED_RESET => Self::DistributedReset,
-            c::PRIVATE_ROOM_USERS => Self::PrivateRoomUsers(RoomInfo::decode(r)?),
-            c::PRIVATE_ROOM_ADD_USER => Self::PrivateRoomAddUser(PrivateRoomAddUser::decode(r)?),
-            c::PRIVATE_ROOM_REMOVE_USER => {
-                Self::PrivateRoomRemoveUser(PrivateRoomRemoveUser::decode(r)?)
-            }
-            c::PRIVATE_ROOM_ADDED => Self::PrivateRoomAdded(r.string()?),
-            c::PRIVATE_ROOM_REMOVED => Self::PrivateRoomRemoved(r.string()?),
-            c::PRIVATE_ROOM_TOGGLE => Self::PrivateRoomToggle(PrivateRoomToggle::decode(r)?),
-            c::NEW_PASSWORD => Self::NewPassword(NewPassword::decode(r)?),
-            c::PRIVATE_ROOM_ADD_OPERATOR => {
-                Self::PrivateRoomAddOperator(PrivateRoomAddOperator::decode(r)?)
-            }
-            c::PRIVATE_ROOM_REMOVE_OPERATOR => {
-                Self::PrivateRoomRemoveOperator(PrivateRoomRemoveOperator::decode(r)?)
-            }
-            c::PRIVATE_ROOM_OPERATOR_ADDED => Self::PrivateRoomOperatorAdded(r.string()?),
-            c::PRIVATE_ROOM_OPERATOR_REMOVED => Self::PrivateRoomOperatorRemoved(r.string()?),
-            c::PRIVATE_ROOM_OWNED => Self::PrivateRoomOwned(RoomInfo::decode(r)?),
-            c::PUBLIC_CHAT => Self::PublicChat(RoomMessage::decode(r)?),
-            c::EXCLUDED_SEARCH_PHRASES => {
+            Ok(S::NotifyPrivileges) => Self::NotifyPrivileges(PrivilegeNotification::decode(r)?),
+            Ok(S::DistributedReset) => Self::DistributedReset,
+            Ok(S::PrivateRoomAddUser) => Self::PrivateRoomAddUser(PrivateRoomAddUser::decode(r)?),
+            Ok(S::PrivateRoomOperatorAdded) => Self::PrivateRoomOperatorAdded(r.string()?),
+            Ok(S::PrivateRoomOperatorRemoved) => Self::PrivateRoomOperatorRemoved(r.string()?),
+            Ok(S::ExcludedSearchPhrases) => {
                 Self::ExcludedSearchPhrases(decode_excluded_search_phrases(r)?)
             }
-            c::CANNOT_CONNECT => Self::CannotConnect(CannotConnect::decode(r)?),
-            c::CANNOT_JOIN_ROOM => Self::CannotJoinRoom(CannotJoinRoomNotification::decode(r)?),
-            code => {
+            Ok(S::CannotConnect) => Self::CannotConnect(CannotConnect::decode(r)?),
+            Ok(S::CannotJoinRoom) => Self::CannotJoinRoom(CannotJoinRoomNotification::decode(r)?),
+            _ => {
                 let len = r.remaining();
                 Self::Unknown {
                     code,
@@ -1495,10 +1154,6 @@ mod tests {
             self.0.extend_from_slice(&v.to_le_bytes());
             self
         }
-        fn i32(&mut self, v: i32) -> &mut Self {
-            self.0.extend_from_slice(&v.to_le_bytes());
-            self
-        }
         fn u64(&mut self, v: u64) -> &mut Self {
             self.0.extend_from_slice(&v.to_le_bytes());
             self
@@ -1526,13 +1181,6 @@ mod tests {
 
     fn incoming(w: &W) -> ServerIncoming {
         ServerIncoming::decode(w.body()).expect("decode")
-    }
-
-    /// Decodes an outgoing frame back via the macro-generated decoder.
-    fn reader_after_code(frame: &Bytes) -> MessageReader {
-        let mut r = MessageReader::new(frame.slice(4..));
-        r.code_u32().unwrap();
-        r
     }
 
     #[test]
@@ -1610,13 +1258,6 @@ mod tests {
                 }
                 .to_bytes(),
                 W::code(ServerCode::WatchUser).s("u").frame(),
-            ),
-            (
-                UnwatchUserCommand {
-                    username: "u".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::UnwatchUser).s("u").frame(),
             ),
             (
                 UserStatusRequest {
@@ -1719,35 +1360,6 @@ mod tests {
                 W::code(ServerCode::UserSearch).s("u").u32(2).s("q").frame(),
             ),
             (
-                LikedInterestAddCommand {
-                    interest: "i".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::LikedInterestAdd).s("i").frame(),
-            ),
-            (
-                LikedInterestRemoveCommand {
-                    interest: "i".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::LikedInterestRemove).s("i").frame(),
-            ),
-            (
-                PersonalRecommendationsRequest {}.to_bytes(),
-                W::code(ServerCode::GetPersonalRecommendations).frame(),
-            ),
-            (
-                GlobalRecommendationsRequest {}.to_bytes(),
-                W::code(ServerCode::GetGlobalRecommendations).frame(),
-            ),
-            (
-                UserInterestsRequest {
-                    username: "u".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::GetUserInterests).s("u").frame(),
-            ),
-            (
                 RoomListRequest {}.to_bytes(),
                 W::code(ServerCode::RoomList).frame(),
             ),
@@ -1788,46 +1400,12 @@ mod tests {
                 W::code(ServerCode::WishlistSearch).u32(1).s("w").frame(),
             ),
             (
-                PersonalSimilarUsersRequest {}.to_bytes(),
-                W::code(ServerCode::GetPersonalSimilarUsers).frame(),
-            ),
-            (
-                InterestRecommendationsRequest {
-                    interest: "i".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::GetInterestRecommendations)
-                    .s("i")
-                    .frame(),
-            ),
-            (
-                InterestSimilarUsersRequest {
-                    interest: "i".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::GetInterestSimilarUsers).s("i").frame(),
-            ),
-            (
                 SetRoomTickerCommand {
                     room_name: "r".into(),
                     message: "t".into(),
                 }
                 .to_bytes(),
                 W::code(ServerCode::SetRoomTicker).s("r").s("t").frame(),
-            ),
-            (
-                HatedInterestAddCommand {
-                    interest: "i".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::HatedInterestAdd).s("i").frame(),
-            ),
-            (
-                HatedInterestRemoveCommand {
-                    interest: "i".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::HatedInterestRemove).s("i").frame(),
             ),
             (
                 RoomSearchRequest {
@@ -1841,21 +1419,6 @@ mod tests {
             (
                 SendUploadSpeedCommand { speed: 1000 }.to_bytes(),
                 W::code(ServerCode::SendUploadSpeed).u32(1000).frame(),
-            ),
-            (
-                UserPrivilegesRequest {
-                    username: "u".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::UserPrivileges).s("u").frame(),
-            ),
-            (
-                GivePrivilegesCommand {
-                    username: "u".into(),
-                    days: 30,
-                }
-                .to_bytes(),
-                W::code(ServerCode::GivePrivileges).s("u").u32(30).frame(),
             ),
             (
                 AcknowledgePrivilegeNotificationCommand { id: 4 }.to_bytes(),
@@ -1877,30 +1440,6 @@ mod tests {
             (
                 ChildDepthCommand { depth: 6 }.to_bytes(),
                 W::code(ServerCode::ChildDepth).u32(6).frame(),
-            ),
-            (
-                PrivateRoomDropMembershipCommand {
-                    room_name: "r".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::PrivateRoomDropMembership)
-                    .s("r")
-                    .frame(),
-            ),
-            (
-                PrivateRoomDropOwnershipCommand {
-                    room_name: "r".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::PrivateRoomDropOwnership).s("r").frame(),
-            ),
-            (
-                StartPublicChatCommand {}.to_bytes(),
-                W::code(ServerCode::AskPublicChat).frame(),
-            ),
-            (
-                StopPublicChatCommand {}.to_bytes(),
-                W::code(ServerCode::StopPublicChat).frame(),
             ),
             (
                 CannotConnect {
@@ -1934,47 +1473,12 @@ mod tests {
             ServerIncoming::decode(m.to_bytes().slice(4..)).unwrap(),
             ServerIncoming::PrivateRoomAddUser(m)
         );
-        let m = PrivateRoomRemoveUser {
-            room_name: "r".into(),
-            username: "u".into(),
-        };
-        assert_eq!(
-            ServerIncoming::decode(m.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::PrivateRoomRemoveUser(m)
-        );
-        let m = PrivateRoomAddOperator {
-            room_name: "r".into(),
-            username: "u".into(),
-        };
-        assert_eq!(
-            ServerIncoming::decode(m.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::PrivateRoomAddOperator(m)
-        );
-        let m = PrivateRoomRemoveOperator {
-            room_name: "r".into(),
-            username: "u".into(),
-        };
-        assert_eq!(
-            ServerIncoming::decode(m.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::PrivateRoomRemoveOperator(m)
-        );
         let m = PrivateRoomToggle {
             accept_invitations: true,
         };
         assert_eq!(
             m.to_bytes(),
             W::code(ServerCode::PrivateRoomToggle).u8(1).frame()
-        );
-        assert_eq!(
-            ServerIncoming::decode(m.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::PrivateRoomToggle(m)
-        );
-        let m = NewPassword {
-            password: "pw".into(),
-        };
-        assert_eq!(
-            ServerIncoming::decode(m.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::NewPassword(m)
         );
         assert_eq!(
             ServerIncoming::decode(ServerPing {}.to_bytes().slice(4..)).unwrap(),
@@ -1996,14 +1500,6 @@ mod tests {
             ServerIncoming::decode(m.to_bytes().slice(4..)).unwrap(),
             ServerIncoming::CannotConnect(m)
         );
-
-        let frame = GivePrivilegesCommand {
-            username: "u".into(),
-            days: 3,
-        }
-        .to_bytes();
-        let mut r = reader_after_code(&frame);
-        assert_eq!(GivePrivilegesCommand::decode(&mut r).unwrap().days, 3);
     }
 
     #[test]
@@ -2095,16 +1591,6 @@ mod tests {
                 upload_count: 11,
                 file_count: 12,
                 directory_count: 13
-            })
-        );
-
-        let mut w = W::code(ServerCode::UserPrivileges);
-        w.s("bob").u8(1);
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::UserPrivileges(UserPrivilegeResponse {
-                username: "bob".into(),
-                is_privileged: true
             })
         );
     }
@@ -2218,10 +1704,7 @@ mod tests {
             username: "a".into(),
             message: "msg".into(),
         };
-        assert_eq!(incoming(&w), ServerIncoming::RoomMessage(msg.clone()));
-        let mut w = W::code(ServerCode::PublicChat);
-        w.s("room").s("a").s("msg");
-        assert_eq!(incoming(&w), ServerIncoming::PublicChat(msg));
+        assert_eq!(incoming(&w), ServerIncoming::RoomMessage(msg));
 
         let mut w = W::code(ServerCode::CannotJoinRoom);
         w.s("room");
@@ -2255,47 +1738,15 @@ mod tests {
     }
 
     #[test]
-    fn private_room_lists_and_strings() {
-        let mut w = W::code(ServerCode::PrivateRoomUsers);
-        w.s("p").u32(2).s("a").s("b");
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::PrivateRoomUsers(RoomInfo::with_users(
-                "p",
-                vec!["a".into(), "b".into()]
-            ))
-        );
-        let mut w = W::code(ServerCode::PrivateRoomOwned);
-        w.s("p").u32(1).s("op");
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::PrivateRoomOwned(RoomInfo::with_users("p", vec!["op".into()]))
-        );
-
+    fn private_room_operator_strings() {
         for (code, make) in [
             (
-                ServerCode::PrivateRoomAdded,
-                ServerIncoming::PrivateRoomAdded as fn(String) -> ServerIncoming,
-            ),
-            (
-                ServerCode::PrivateRoomRemoved,
-                ServerIncoming::PrivateRoomRemoved,
-            ),
-            (
                 ServerCode::PrivateRoomOperatorAdded,
-                ServerIncoming::PrivateRoomOperatorAdded,
+                ServerIncoming::PrivateRoomOperatorAdded as fn(String) -> ServerIncoming,
             ),
             (
                 ServerCode::PrivateRoomOperatorRemoved,
                 ServerIncoming::PrivateRoomOperatorRemoved,
-            ),
-            (
-                ServerCode::GlobalAdminMessage,
-                ServerIncoming::GlobalAdminMessage,
-            ),
-            (
-                ServerCode::AddPrivilegedUser,
-                ServerIncoming::AddPrivilegedUser,
             ),
         ] {
             let mut w = W::code(code);
@@ -2340,80 +1791,6 @@ mod tests {
             ServerIncoming::RoomTickerRemove(RoomTickerRemovedNotification {
                 room_name: "r".into(),
                 username: "a".into()
-            })
-        );
-    }
-
-    #[test]
-    fn interests_and_recommendations() {
-        let mut w = W::code(ServerCode::GetPersonalRecommendations);
-        w.u32(1).s("rock").i32(5).u32(1).s("pop").i32(-2);
-        let expected = RecommendationsResponse {
-            recommendations: vec![Recommendation {
-                item: "rock".into(),
-                score: 5,
-            }],
-            unrecommendations: vec![Recommendation {
-                item: "pop".into(),
-                score: -2,
-            }],
-        };
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::PersonalRecommendations(expected.clone())
-        );
-        assert_eq!(
-            expected.to_bytes(ServerCode::GetPersonalRecommendations),
-            w.frame()
-        );
-        let global = expected.to_bytes(ServerCode::GetGlobalRecommendations);
-        assert_eq!(
-            ServerIncoming::decode(global.slice(4..)).unwrap(),
-            ServerIncoming::GlobalRecommendations(expected)
-        );
-
-        let interests = UserInterests {
-            username: "u".into(),
-            liked: vec!["a".into()],
-            hated: vec!["b".into(), "c".into()],
-        };
-        assert_eq!(
-            ServerIncoming::decode(interests.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::UserInterests(interests)
-        );
-
-        let mut w = W::code(ServerCode::GetPersonalSimilarUsers);
-        w.u32(1).s("u").i32(3);
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::PersonalSimilarUsers(PersonalSimilarUsersResponse {
-                users: vec![SimilarUser {
-                    username: "u".into(),
-                    rating: 3
-                }]
-            })
-        );
-
-        let mut w = W::code(ServerCode::GetInterestRecommendations);
-        w.s("rock").u32(1).s("metal").i32(7);
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::InterestRecommendations(InterestRecommendationsResponse {
-                interest: "rock".into(),
-                recommendations: vec![Recommendation {
-                    item: "metal".into(),
-                    score: 7
-                }]
-            })
-        );
-
-        let mut w = W::code(ServerCode::GetInterestSimilarUsers);
-        w.s("rock").u32(2).s("a").s("b");
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::InterestSimilarUsers(InterestSimilarUsersResponse {
-                interest: "rock".into(),
-                usernames: vec!["a".into(), "b".into()]
             })
         );
     }

@@ -10,6 +10,7 @@ pub(crate) mod net;
 pub mod options;
 pub mod protocol;
 pub mod resolvers;
+pub(crate) mod sync;
 
 pub use client::SoulseekClient;
 pub use error::{Error, Result};

@@ -254,6 +254,7 @@ impl DistributedIncoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn body(frame: Bytes) -> Bytes {
         frame.slice(4..)
@@ -400,10 +401,10 @@ mod tests {
             .u8(0)
             .u8(3)
             .build();
-        assert!(matches!(
+        assert_matches!(
             DistributedIncoming::decode(body(frame)),
             Err(ProtocolError::UnexpectedCode { expected: 93, .. })
-        ));
+        );
     }
 
     #[test]

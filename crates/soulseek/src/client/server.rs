@@ -1,5 +1,6 @@
 //! Server transport, login and session transitions.
 
+use crate::sync::{Locked as _, Shared as _};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -27,7 +28,7 @@ use crate::protocol::server::{
 /// How long a user's address from the server is reused. Addresses rarely change, and a
 /// dial that cannot reach a cached one drops it ([`ServerConnection::forget_endpoint`]);
 /// reusing it saves a server round trip on each transfer of an album.
-const ENDPOINT_TTL: Duration = Duration::from_secs(10 * 60);
+const ENDPOINT_TTL: Duration = Duration::from_mins(10);
 
 #[derive(Default)]
 pub(crate) struct ServerConnection {
@@ -76,7 +77,7 @@ impl Lifecycle {
 
 impl ServerConnection {
     fn lock(&self) -> MutexGuard<'_, Lifecycle> {
-        self.lifecycle.lock().unwrap_or_else(|e| e.into_inner())
+        self.lifecycle.locked()
     }
 
     pub(super) fn logged_in_transport(&self, inner: &ClientInner) -> Result<MessageConnection> {
@@ -242,11 +243,7 @@ impl SoulseekClient {
                 return Err(Error::Cancelled);
             }
             {
-                let mut session = self
-                    .inner
-                    .session
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut session = self.inner.session.writing();
                 session.address = Some(address.into());
                 session.ip_endpoint = Some(endpoint);
                 session.server_info = ServerInfo::default();
@@ -299,17 +296,11 @@ impl SoulseekClient {
             if !lifecycle.current(generation) {
                 return Err(Error::Cancelled);
             }
-            let info = {
-                let mut session = self
-                    .inner
-                    .session
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
+            {
+                let mut session = self.inner.session.writing();
                 session.server_info.is_supporter = Some(response.is_supporter);
                 session.username = Some(username.into());
-                session.server_info.clone()
-            };
-            self.inner.emit(Event::ServerInfoReceived(info));
+            }
             self.inner.set_state(
                 ClientState::CONNECTED | ClientState::LOGGED_IN,
                 Some("Logged in".into()),
@@ -441,11 +432,7 @@ impl SoulseekClient {
                     .download_limiter
                     .set_rate(u64::from(options.maximum_download_speed) * 1024);
             }
-            *self
-                .inner
-                .options
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = options.clone();
+            *self.inner.options.writing() = options.clone();
             if live.is_some() {
                 self.inner.distributed.on_reconfigured(self, &old, &options);
             }
@@ -705,7 +692,7 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
         ServerIncoming::CannotConnect(message) => {
             inner
                 .peers
-                .handle_cannot_connect(client, message.token, message.username);
+                .handle_cannot_connect(message.token, message.username);
         }
         ServerIncoming::ParentMinSpeed(_)
         | ServerIncoming::ParentSpeedRatio(_)
@@ -727,15 +714,11 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
                 _ => None,
             };
             if let Some((min_speed, speed_ratio, interval)) = update {
-                let info = {
-                    let mut session = inner.session.write().unwrap_or_else(|e| e.into_inner());
-                    let info = &mut session.server_info;
-                    info.parent_min_speed = min_speed.or(info.parent_min_speed);
-                    info.parent_speed_ratio = speed_ratio.or(info.parent_speed_ratio);
-                    info.wishlist_interval = interval.or(info.wishlist_interval);
-                    info.clone()
-                };
-                inner.emit(Event::ServerInfoReceived(info));
+                let mut session = inner.session.writing();
+                let info = &mut session.server_info;
+                info.parent_min_speed = min_speed.or(info.parent_min_speed);
+                info.parent_speed_ratio = speed_ratio.or(info.parent_speed_ratio);
+                info.wishlist_interval = interval.or(info.wishlist_interval);
             }
             inner.distributed.handle_server_message(client, &message);
         }
@@ -749,6 +732,7 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv4Addr;
 
     use bytes::Buf;
@@ -806,10 +790,7 @@ mod tests {
                 .unwrap();
             assert_eq!(client.server_info().is_supporter, Some(true));
             client.ping_server().await.unwrap();
-            assert!(matches!(
-                client.ping_server().await,
-                Err(Error::Connection(_))
-            ));
+            assert_matches!(client.ping_server().await, Err(Error::Connection(_)));
             while !matches!(events.recv().await.unwrap(), Event::Disconnected { .. }) {}
             assert_eq!(client.state(), ClientState::DISCONNECTED);
         };

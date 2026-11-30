@@ -367,6 +367,7 @@ async fn connect_socks5(addr: SocketAddr, proxy: &ProxyOptions) -> io::Result<Tc
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::task::Poll;
 
     use futures::poll;
@@ -446,10 +447,7 @@ mod tests {
         advance(Duration::from_secs(4)).await;
         assert!(poll!(read.as_mut()).is_pending());
         advance(Duration::from_secs(2)).await;
-        assert!(matches!(
-            poll!(read.as_mut()),
-            Poll::Ready(Err(Error::Timeout(_)))
-        ));
+        assert_matches!(poll!(read.as_mut()), Poll::Ready(Err(Error::Timeout(_))));
     }
 
     #[tokio::test]

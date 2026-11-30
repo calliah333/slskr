@@ -1,5 +1,6 @@
 //! Transfer negotiation on P connections and handoff to raw F connections.
 
+use crate::sync::{Locked as _, Shared as _};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
@@ -129,7 +130,7 @@ impl TransferManager {
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
-        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+        self.registry.locked()
     }
 
     pub(crate) fn on_disconnected(&self) {
@@ -157,8 +158,7 @@ impl TransferManager {
         let read_timeout = client
             .inner
             .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .reading()
             .transfer_connection_options
             .inactivity_timeout;
         let client = client.clone();
@@ -170,11 +170,10 @@ impl TransferManager {
                     None => conn.read_exact(&mut bytes).await,
                 }
             };
-            tokio::select! {
-                biased;
-                _ = session.cancelled() => return,
-                result = read => if result.is_err() { return },
-            }
+            // A read finishing after cancellation is dropped by the check below.
+            let Some(Ok(_)) = session.run_until_cancelled(read).await else {
+                return;
+            };
             let token = u32::from_le_bytes(bytes);
             let mut registry = client.inner.transfers.registry();
             if session.is_cancelled() {
@@ -280,11 +279,6 @@ impl TransferManager {
             }
             PeerIncoming::UploadDenied(denial) => {
                 self.fail_download(username, &denial.filename, rejected(&denial.message));
-                client.inner.emit(Event::DownloadDenied {
-                    username: username.into(),
-                    filename: denial.filename,
-                    message: denial.message,
-                });
             }
             PeerIncoming::UploadFailed(failure) => {
                 self.fail_download(
@@ -294,10 +288,6 @@ impl TransferManager {
                         "Download reported as failed by remote client".into(),
                     ),
                 );
-                client.inner.emit(Event::DownloadFailed {
-                    username: username.into(),
-                    filename: failure.filename,
-                });
             }
             _ => {}
         }
@@ -342,11 +332,7 @@ impl TransferManager {
         direction: Direction,
     ) -> Option<SemaphorePermit<'_>> {
         let limit = {
-            let options = client
-                .inner
-                .options
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let options = client.inner.options.reading();
             match direction {
                 Direction::Download => options.maximum_concurrent_downloads,
                 Direction::Upload => options.maximum_concurrent_uploads,
@@ -517,8 +503,7 @@ impl ActiveTransfer {
         };
         active
             .snapshots()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .writing()
             .insert(active.snapshot.token, active.snapshot.clone());
         Ok(active)
     }
@@ -540,8 +525,7 @@ impl ActiveTransfer {
             self.snapshot.end_time = Some(SystemTime::now());
         }
         self.snapshots()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .writing()
             .insert(self.snapshot.token, self.snapshot.clone());
         if let Some(callback) = &self.options.state_changed {
             callback(previous, &self.snapshot);
@@ -560,23 +544,12 @@ impl ActiveTransfer {
         if elapsed > 0.0 {
             self.snapshot.average_speed = (bytes - self.snapshot.start_offset) as f64 / elapsed;
         }
-        if let Some(snapshot) = self
-            .snapshots()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&self.snapshot.token)
-        {
+        if let Some(snapshot) = self.snapshots().writing().get_mut(&self.snapshot.token) {
             snapshot.bytes_transferred = bytes;
             snapshot.average_speed = self.snapshot.average_speed;
         }
         if let Some(callback) = &self.options.progress_updated {
             callback(previous_bytes, &self.snapshot);
-        }
-        if self.client.inner.events.receiver_count() != 0 {
-            self.client.inner.emit(Event::TransferProgressUpdated {
-                previous_bytes,
-                transfer: self.snapshot.clone(),
-            });
         }
     }
 
@@ -638,12 +611,7 @@ impl ActiveTransfer {
     }
 
     fn message_timeout(&self) -> Duration {
-        self.client
-            .inner
-            .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .message_timeout
+        self.client.inner.options.reading().message_timeout
     }
 
     fn resolve_size(&mut self, expected: Option<u64>, reported: Option<u64>) -> Result<()> {
@@ -654,11 +622,10 @@ impl ActiveTransfer {
         };
         let local_size = expected.unwrap_or(self.snapshot.start_offset);
         let resolved = match expected {
-            Some(size) if size != remote_size => match &self.options.size_mismatch_resolver {
-                Some(resolve) => resolve(&self.snapshot, remote_size),
-                None if remote_size == 0 && size >= i32::MAX as u64 => Some(size),
-                None => None,
-            },
+            // A remote size of 0 for a file of 2 GiB or more is a 32-bit overflow.
+            Some(size) if size != remote_size => {
+                (remote_size == 0 && size >= i32::MAX as u64).then_some(size)
+            }
             _ => Some(remote_size),
         };
         match resolved.filter(|&size| size >= self.snapshot.start_offset) {
@@ -751,8 +718,7 @@ impl ActiveTransfer {
             let limit = client
                 .inner
                 .options
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
+                .reading()
                 .transfer_connection_options
                 .connect_timeout;
             let response =
@@ -782,12 +748,7 @@ impl ActiveTransfer {
     ) -> Result<TransferResponse> {
         // Upstream bounds the acknowledgement by the peer connection inactivity timeout.
         let limit = {
-            let options = self
-                .client
-                .inner
-                .options
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let options = self.client.inner.options.reading();
             options
                 .peer_connection_options
                 .inactivity_timeout
@@ -814,13 +775,11 @@ impl ActiveTransfer {
         &mut self,
         source: UploadInput,
         cancel: &CancellationToken,
-        external_slot: &mut bool,
         peer: &mut Option<MessageConnection>,
     ) -> Result<()> {
         if let Some(wait) = &self.options.slot_awaiter {
             wait(&self.snapshot).await?;
         }
-        *external_slot = true;
         let client = self.client.clone();
         let _slot = client
             .inner
@@ -888,10 +847,7 @@ impl ActiveTransfer {
 impl Drop for ActiveTransfer {
     fn drop(&mut self) {
         let mut registry = self.client.inner.transfers.registry();
-        self.snapshots()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.snapshot.token);
+        self.snapshots().writing().remove(&self.snapshot.token);
         registry.remove(self.snapshot.token);
     }
 }
@@ -947,12 +903,7 @@ impl SoulseekClient {
                 "A download of {filename} from user {username} is not active"
             ))
         })?;
-        let limit = self
-            .inner
-            .options
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .message_timeout;
+        let limit = self.inner.options.reading().message_timeout;
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -971,8 +922,8 @@ impl SoulseekClient {
     /// returned handle resolves when the transfer ends.
     ///
     /// * `size`: expected size; `None` accepts the size reported by the peer.
-    ///   A differing remote size is handled per [`TransferOptions::size_mismatch_resolver`]
-    ///   ([`Error::TransferSizeMismatch`]).
+    ///   A differing remote size aborts with [`Error::TransferSizeMismatch`], unless the
+    ///   peer reports 0 for a file of 2 GiB or more (a 32-bit overflow).
     /// * `start_offset`: resume offset (must be ≤ size). A file download preserves
     ///   the existing prefix and overwrites data starting at the offset. A custom
     ///   output stream is seeked when [`TransferOptions::seek_output_stream_automatically`].
@@ -987,11 +938,10 @@ impl SoulseekClient {
     /// `options.state_changed`): `QUEUED | LOCALLY` → `REQUESTED` →
     /// `QUEUED | REMOTELY` → `INITIALIZING` → `IN_PROGRESS` → `COMPLETED |` one of
     /// `SUCCEEDED`, `CANCELLED`, `TIMED_OUT`, `ERRORED`, `REJECTED`, `ABORTED`.
-    /// Progress raises [`Event::TransferProgressUpdated`].
     /// Errors: [`Error::UserOffline`], [`Error::TransferRejected`]
     /// (`"Transfer rejected: {reason}"`), [`Error::TransferReportedFailed`]
     /// (UploadFailed), [`Error::Timeout`], [`Error::Cancelled`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn enqueue_download(
         &self,
         username: &str,
@@ -1073,10 +1023,8 @@ impl SoulseekClient {
     /// (`REQUESTED`); the peer's rejection → [`Error::TransferRejected`]. Data is
     /// sent from the offset requested by the peer, rate-limited by
     /// [`crate::ClientOptions::maximum_upload_speed`] and the governor. After the last
-    /// byte the client waits up to [`TransferOptions::maximum_linger_time`] for
-    /// the peer to close the connection. [`TransferOptions::slot_released`] is
-    /// invoked once the slot is freed, whatever the outcome. States and events as
-    /// for downloads.
+    /// byte the client waits up to 3 s for the peer to close the connection. States
+    /// and events as for downloads.
     pub async fn enqueue_upload(
         &self,
         username: &str,
@@ -1126,18 +1074,14 @@ impl SoulseekClient {
         tokio::spawn(async move {
             transfer.state(State::QUEUED | State::LOCALLY);
             let session = transfer.session.clone();
-            let mut external_slot = false;
             let mut peer = None;
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
                 _ = session.cancelled() => Err(disconnected()),
-                result = transfer.upload(input, &cancel, &mut external_slot, &mut peer) => result,
+                result = transfer.upload(input, &cancel, &mut peer) => result,
             };
             transfer.finish(&result);
-            if external_slot && let Some(released) = &transfer.options.slot_released {
-                released(&transfer.snapshot);
-            }
             if let Err(error) = &result
                 && !session.is_cancelled()
             {

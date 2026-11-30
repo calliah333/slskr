@@ -1,5 +1,6 @@
 //! Owns the distributed tree and the tasks belonging to its current incarnation.
 
+use crate::sync::Locked as _;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -261,7 +262,7 @@ impl DistributedManager {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.locked()
     }
 
     pub(crate) fn info(&self) -> DistributedNetworkInfo {
@@ -336,12 +337,6 @@ impl DistributedManager {
     }
 
     fn emit_departures(old: &Scope, client: &ClientInner) {
-        if let Some(parent) = &old.parent {
-            client.emit(parent_disconnected(parent));
-        }
-        if old.root {
-            client.emit(Event::DemotedFromDistributedBranchRoot);
-        }
         for (username, child) in &old.children {
             client.emit(Event::DistributedChildDisconnected {
                 username: username.clone(),
@@ -422,7 +417,6 @@ impl DistributedManager {
                 Self::select_parent(&mut state, client);
             }
             ServerIncoming::DistributedReset => {
-                client.inner().emit(Event::DistributedNetworkReset);
                 state.candidates.clear();
                 if state.scope.is_some() {
                     Self::start_scope(&mut state, client, &client.options(), true);
@@ -543,11 +537,6 @@ impl DistributedManager {
             },
         ) {
             old.conn.close();
-        } else {
-            client.inner().emit(Event::DistributedChildAdded {
-                username: username.clone(),
-                ip_endpoint: conn.remote(),
-            });
         }
         scope.publish(client.inner());
         tokio::spawn(run_child(
@@ -742,9 +731,7 @@ async fn select_parent(
         root: root.clone(),
         control,
     });
-    if std::mem::take(&mut scope.root) {
-        client.inner().emit(Event::DemotedFromDistributedBranchRoot);
-    }
+    scope.root = false;
     client.inner().emit(Event::DistributedParentAdopted {
         username: peer.username.clone(),
         ip_endpoint: peer.ip_endpoint,
@@ -945,22 +932,12 @@ async fn run_parent(
         return;
     };
     let parent = scope.parent.take().expect("parent identity checked");
-    client.inner().emit(parent_disconnected(&parent));
     scope.publish(client.inner());
     // Prefer alternative cached candidates when a parent is lost.
     state
         .candidates
         .retain(|candidate| candidate.username != parent.peer.username);
     DistributedManager::select_parent(&mut state, &client);
-}
-
-fn parent_disconnected(parent: &Parent) -> Event {
-    Event::DistributedParentDisconnected {
-        username: parent.peer.username.clone(),
-        ip_endpoint: parent.peer.ip_endpoint,
-        branch_level: parent.level as u32,
-        branch_root: parent.root.clone(),
-    }
 }
 
 fn parent_message(
@@ -1096,6 +1073,7 @@ fn child_owner<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv4Addr;
 
     use bytes::Buf;
@@ -1194,10 +1172,10 @@ mod tests {
                 .write_all(&DistributedPingRequest.to_bytes())
                 .await
                 .unwrap();
-            assert!(matches!(
+            assert_matches!(
                 DistributedIncoming::decode(read_frame(&mut child).await).unwrap(),
                 DistributedIncoming::Ping(_)
-            ));
+            );
             child
                 .write_all(&DistributedChildDepth { depth: 3 }.to_bytes())
                 .await

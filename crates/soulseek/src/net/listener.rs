@@ -1,5 +1,6 @@
 //! Listener for inbound peer, file-transfer and distributed connections.
 
+use crate::sync::Locked as _;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
@@ -53,7 +54,7 @@ impl Listener {
                     biased;
                     _ = cancel.cancelled() => break,
                     accepted = poll_fn(|cx| {
-                        let socket = accept_socket.lock().unwrap_or_else(|e| e.into_inner());
+                        let socket = accept_socket.locked();
                         match socket.as_ref() {
                             Some(socket) => socket.poll_accept(cx).map(Some),
                             None => Poll::Ready(None),
@@ -77,9 +78,9 @@ impl Listener {
                     Err(error) => {
                         tracing::warn!(%error, "Soulseek peer listener failed to accept a connection");
                         // Avoid spinning on persistent accept failures, e.g. descriptor exhaustion.
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+                        let pause = tokio::time::sleep(std::time::Duration::from_millis(100));
+                        if cancel.run_until_cancelled(pause).await.is_none() {
+                            break;
                         }
                     }
                 }
@@ -92,7 +93,7 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         // Release the port synchronously so an immediate reconnect can bind it.
-        self.socket.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.socket.locked().take();
         self.stop.cancel();
     }
 }

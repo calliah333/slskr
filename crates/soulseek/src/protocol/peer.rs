@@ -121,11 +121,6 @@ pub fn write_directory(b: &mut MessageBuilder, dir: &Directory) {
     }
 }
 
-/// Reads a directory entry.
-pub fn read_directory(r: &mut MessageReader) -> Result<Directory, ProtocolError> {
-    read_directory_budgeted(r, &mut EntryBudget::new())
-}
-
 fn read_directory_budgeted(
     r: &mut MessageReader,
     budget: &mut EntryBudget,
@@ -643,6 +638,7 @@ impl PeerIncoming {
 mod tests {
     use super::*;
     use crate::model::FileAttributeType;
+    use std::assert_matches;
 
     fn decode(frame: Bytes) -> PeerIncoming {
         PeerIncoming::decode(frame.slice(4..)).unwrap()
@@ -772,10 +768,10 @@ mod tests {
     }
 
     fn assert_invalid(frame: Bytes) {
-        assert!(matches!(
+        assert_matches!(
             PeerIncoming::decode(frame.slice(4..)),
             Err(ProtocolError::Invalid(_))
-        ));
+        );
     }
 
     #[test]
@@ -814,19 +810,16 @@ mod tests {
         budget
             .take_directories(MAX_PARSED_DIRECTORIES as u32)
             .unwrap();
-        assert!(matches!(
-            budget.take_directories(1),
-            Err(ProtocolError::Invalid(_))
-        ));
+        assert_matches!(budget.take_directories(1), Err(ProtocolError::Invalid(_)));
         let mut b = MessageBuilder::new();
         b.code_u32(0);
         write_file(&mut b, &file("a"));
         write_file(&mut b, &file("b"));
         let mut r = MessageReader::new(b.build().slice(8..));
-        assert!(matches!(
+        assert_matches!(
             read_files(&mut r, 2, &mut budget),
             Err(ProtocolError::Invalid(_))
-        ));
+        );
         assert_eq!(read_files(&mut r, 1, &mut budget).unwrap().len(), 1);
     }
 
@@ -978,7 +971,7 @@ mod tests {
     #[test]
     fn unknown_and_truncated() {
         let f = MessageBuilder::new().code_u32(1).u32(5).build();
-        assert!(matches!(decode(f), PeerIncoming::Unknown { code: 1, .. }));
+        assert_matches!(decode(f), PeerIncoming::Unknown { code: 1, .. });
         let f = MessageBuilder::new().code_u32(44).string("f").build();
         assert!(PeerIncoming::decode(f.slice(4..)).is_err());
     }
@@ -991,19 +984,19 @@ mod tests {
             .compress()
             .build();
         assert!(search.len() < 64 * 1024, "zeros compress well");
-        assert!(matches!(
+        assert_matches!(
             PeerIncoming::decode(search.slice(4..)),
             Err(ProtocolError::Invalid(message)) if message.contains("exceeds")
-        ));
+        );
 
         let padding = vec![0u8; MAX_FOLDER_CONTENTS_LEN + 1];
         let folder = builder(PeerCode::FolderContentsResponse)
             .bytes(&padding)
             .compress()
             .build();
-        assert!(matches!(
+        assert_matches!(
             PeerIncoming::decode(folder.slice(4..)),
             Err(ProtocolError::Invalid(message)) if message.contains("exceeds")
-        ));
+        );
     }
 }
