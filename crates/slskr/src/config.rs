@@ -1223,6 +1223,7 @@ pub(crate) fn restart_required(startup: &Config, current: &Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn sources(vars: &[(&str, &str)]) -> Result<Sources> {
         Sources::new(
@@ -1620,14 +1621,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // A whole pinned section can not be patched or reset either.
-        assert!(matches!(
+        assert_matches!(
             store.patch(serde_json::json!({"downloads": null})).await,
             Err(SettingsError::Pinned(_))
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             store.reset("soulseek.connect").await,
             Err(SettingsError::Pinned(_))
-        ));
+        );
     }
 
     #[tokio::test]
@@ -1723,10 +1724,10 @@ mod tests {
         assert_eq!(store.get().uploads.slots, 20);
         store.reset("groups.friends").await.unwrap();
         assert!(store.get().groups.custom.is_empty());
-        assert!(matches!(
+        assert_matches!(
             store.reset("uploads.nope").await,
             Err(SettingsError::NotFound(_))
-        ));
+        );
         assert!(
             store
                 .reset("groups.leechers.min_shared_files")
@@ -1820,24 +1821,24 @@ mod tests {
             .unwrap();
         assert_eq!(store.get().web.password_hash, hash);
         assert_eq!(store.get().soulseek.password, "slsk-secret");
-        assert!(matches!(
+        assert_matches!(
             store
                 .patch(serde_json::json!({"metrics": {"password": "x"}}))
                 .await,
             Err(SettingsError::Pinned(_))
-        ));
+        );
 
         // A password from the file wins over the UI's hash, and pins the key.
         fixture.file("[web]\npassword = \"file-password\"\n");
         let store = fixture.load().await.unwrap();
         assert_eq!(store.get().web.password, "file-password");
         assert_eq!(store.get().web.password_hash, "");
-        assert!(matches!(
+        assert_matches!(
             store
                 .patch(serde_json::json!({"web": {"password": "again"}}))
                 .await,
             Err(SettingsError::Pinned(_))
-        ));
+        );
     }
 
     #[tokio::test]
@@ -1947,7 +1948,7 @@ mod tests {
         );
 
         for name in ["automation", "file"] {
-            assert!(matches!(
+            assert_matches!(
                 store
                     .create_api_key(CreateApiKey {
                         name: name.into(),
@@ -1956,9 +1957,9 @@ mod tests {
                     })
                     .await,
                 Err(SettingsError::Conflict(_))
-            ));
+            );
         }
-        assert!(matches!(
+        assert_matches!(
             store
                 .create_api_key(CreateApiKey {
                     name: "bad".into(),
@@ -1967,22 +1968,22 @@ mod tests {
                 })
                 .await,
             Err(SettingsError::Invalid(_))
-        ));
+        );
         // Survives a restart.
         assert_eq!(
             fixture.load().await.unwrap().get().web.managed_api_keys,
             store.get().web.managed_api_keys
         );
 
-        assert!(matches!(
+        assert_matches!(
             store.delete_api_key("file").await,
             Err(SettingsError::Pinned(_))
-        ));
+        );
         store.delete_api_key("automation").await.unwrap();
-        assert!(matches!(
+        assert_matches!(
             store.delete_api_key("automation").await,
             Err(SettingsError::NotFound(_))
-        ));
+        );
         auth.update(&auth_config(&store.get()));
         assert!(auth.authenticate_api_key(&created.key, local).is_err());
     }

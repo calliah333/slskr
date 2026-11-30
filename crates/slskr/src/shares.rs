@@ -1,12 +1,13 @@
 //! Local share snapshots, safe path resolution, and `/shares` endpoints.
 
+use crate::sync::{Locked as _, Shared as _};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -364,7 +365,7 @@ impl ShareService {
     }
 
     fn refresh_state(&self) {
-        let active = self.0.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = self.0.active.locked();
         let snapshot = self.snapshot();
         let counts = snapshot.as_deref().map_or((0, 0), snapshot_counts);
         self.0.core.state.update(|s| {
@@ -396,7 +397,7 @@ impl ShareService {
     }
 
     pub(crate) fn launch_scan(&self, cancel: CancellationToken) -> Option<JoinHandle<Result<()>>> {
-        let mut active = self.0.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self.0.active.locked();
         if active.is_some() {
             return None;
         }
@@ -419,11 +420,7 @@ impl ShareService {
             match result {
                 Ok(result) => result,
                 Err(error) => {
-                    let mut active = service
-                        .0
-                        .active
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut active = service.0.active.locked();
                     service.finish_scan(
                         Err(error.into()),
                         active.take().is_some_and(|c| c.is_cancelled()),
@@ -468,7 +465,7 @@ impl ShareService {
             snapshot.browse_frame();
             Ok(snapshot)
         });
-        let mut active = self.0.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self.0.active.locked();
         let cancelled = cancel.is_cancelled();
         let result = snapshot.and_then(|snapshot| {
             ensure!(!cancelled, "share scan cancelled");
@@ -478,11 +475,7 @@ impl ShareService {
             );
             let path = &self.0.cache_path;
             fs::rename(partial_path(path), path)?;
-            *self
-                .0
-                .snapshot
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(snapshot));
+            *self.0.snapshot.writing() = Some(Arc::new(snapshot));
             Ok(())
         });
         if result.is_err() {
@@ -517,22 +510,16 @@ impl ShareService {
     }
 
     fn cancel_scan(&self) -> bool {
-        self.0
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|token| {
-                token.cancel();
-                true
-            })
+        self.0.active.locked().as_ref().is_some_and(|token| {
+            token.cancel();
+            true
+        })
     }
 
     fn snapshot_for(&self, options: &Config) -> Option<Arc<Snapshot>> {
         self.0
             .snapshot
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+            .reading()
             .as_ref()
             .filter(|snapshot| snapshot.options.matches(options))
             .cloned()
@@ -819,7 +806,7 @@ async fn start_scan(_: RequireReadWrite, State(s): State<AppState>) -> ApiResult
     s.services
         .shares
         .launch_scan(s.core.shutdown.child_token())
-        .ok_or_else(|| ApiError::Conflict("A share scan is already in progress".into()))?;
+        .ok_or_else(|| ApiError::conflict("A share scan is already in progress"))?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -887,7 +874,7 @@ mod tests {
                 web_dir: None,
             },
             options,
-            state: StateStore::new(),
+            state: StateStore::default(),
             client: soulseek::SoulseekClient::new(
                 Default::default(),
                 Arc::new(soulseek::resolvers::DefaultResolvers),

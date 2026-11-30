@@ -5,6 +5,7 @@ use axum::{
     extract::ConnectInfo,
 };
 use serde_json::json;
+use std::assert_matches;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt as _;
 
@@ -276,7 +277,7 @@ async fn code_is_required_unless_the_caller_is_local() {
 
 #[tokio::test]
 async fn wrong_codes_are_limited_per_address() {
-    let setup = Setup::new();
+    let setup = Setup::default();
     let code = setup.refresh(true).unwrap();
     assert_eq!(setup.refresh(true), None, "the code is kept while required");
     assert_eq!(setup.code().as_deref(), Some(code.as_str()));
@@ -303,10 +304,10 @@ async fn wrong_codes_are_limited_per_address() {
         setup.check(attacker, Some(&code), later),
         Err(CodeError::Limited(Duration::from_secs(40)))
     );
-    assert!(matches!(
+    assert_matches!(
         setup.check(neighbour, Some(&code), later),
         Err(CodeError::Limited(_))
-    ));
+    );
     assert_eq!(setup.check(other, Some(&code), later), Ok(()));
     // The window passes.
     let after = start + FAILURE_WINDOW;

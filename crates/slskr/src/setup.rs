@@ -17,12 +17,12 @@
 //! The Soulseek login test and the directory picker are open to setup callers while setup is
 //! required, and to administrators afterwards.
 
+use crate::sync::Locked as _;
 use std::{
     collections::BTreeSet,
-    convert::Infallible,
     net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -131,12 +131,8 @@ pub enum CodeError {
 }
 
 impl Setup {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     fn stored(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.0.code.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.code.locked()
     }
 
     /// Creates a code when `required` and none exists, returning it (formatted) to announce;
@@ -321,7 +317,7 @@ impl Caller {
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Caller {
-    type Rejection = Infallible;
+    type Rejection = !;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
         Ok(Self::from_parts(parts))
@@ -350,7 +346,7 @@ impl From<auth::AuthError> for Refused {
 }
 
 fn cross_site_refused() -> Refused {
-    ApiError::Forbidden("Cross-site request refused".into()).into()
+    ApiError::forbidden("Cross-site request refused").into()
 }
 
 /// Lets a setup caller through: same-origin, and local or with the right code.
@@ -368,14 +364,14 @@ async fn authorize_code(
     let ip = caller.remote.ip().to_canonical();
     match app.setup.check(ip, code, Instant::now()) {
         Ok(()) => Ok(()),
-        Err(CodeError::Missing) => Err(ApiError::Forbidden(
-            "Setup code required; it is printed in the daemon's log".into(),
+        Err(CodeError::Missing) => Err(ApiError::forbidden(
+            "Setup code required; it is printed in the daemon's log",
         )
         .into()),
         Err(CodeError::Wrong) => {
             tracing::warn!(%ip, "wrong first-run setup code");
             tokio::time::sleep(FAILURE_DELAY).await;
-            Err(ApiError::Forbidden("Invalid setup code".into()).into())
+            Err(ApiError::forbidden("Invalid setup code").into())
         }
         Err(CodeError::Limited(retry)) => {
             let seconds = auth::limit::retry_seconds(retry);
@@ -438,10 +434,10 @@ async fn complete(
         return Err(cross_site_refused());
     }
     let request = optional_json::<SetupRequest>(&caller.headers, &body)?
-        .ok_or_else(|| ApiError::BadRequest("No setup request provided".into()))?;
+        .ok_or_else(|| ApiError::bad_request("No setup request provided"))?;
     let _completing = app.setup.0.completing.lock().await;
     if !sync(&app) {
-        return Err(ApiError::Conflict("Setup is already complete".into()).into());
+        return Err(ApiError::conflict("Setup is already complete").into());
     }
     let code = request.code.as_deref().or(caller.header_code());
     authorize_code(&app, &caller, code).await?;
@@ -668,8 +664,8 @@ async fn test_login(
 ) -> ApiResult<Json<LoginTestResult>> {
     let config = app.options.get();
     if !config.soulseek.connect {
-        return Err(ApiError::Conflict(
-            "soulseek.connect is false: slskr does not contact the Soulseek server".into(),
+        return Err(ApiError::conflict(
+            "soulseek.connect is false: slskr does not contact the Soulseek server",
         ));
     }
     let errors = soulseek_errors(&request);
@@ -828,16 +824,16 @@ fn default_directory() -> PathBuf {
 /// most `limit`; entries that can not be read are skipped.
 fn list_directory(path: &Path, limit: usize) -> ApiResult<DirectoryListing> {
     if !path.is_absolute() {
-        return Err(ApiError::BadRequest("path must be absolute".into()));
+        return Err(ApiError::bad_request("path must be absolute"));
     }
     if path.components().any(|c| c == Component::ParentDir) {
-        return Err(ApiError::BadRequest("path may not contain ..".into()));
+        return Err(ApiError::bad_request("path may not contain .."));
     }
     // Drops `.` components and trailing separators.
     let path: PathBuf = path.components().collect();
     let display = path
         .to_str()
-        .ok_or_else(|| ApiError::BadRequest("path is not valid UTF-8".into()))?
+        .ok_or_else(|| ApiError::bad_request("path is not valid UTF-8"))?
         .to_owned();
     let entries = std::fs::read_dir(&path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => ApiError::NotFound(format!("{display} does not exist")),

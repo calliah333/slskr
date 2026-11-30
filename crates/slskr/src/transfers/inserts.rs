@@ -6,6 +6,7 @@
 //! each new upload joins a queue, and one writer task stores everything queued so far in
 //! a single transaction, then whatever arrived meanwhile, until the queue is empty.
 
+use crate::sync::Locked as _;
 use std::mem;
 
 use slskr_types::transfers::{Transfer, TransferDirection};
@@ -80,10 +81,7 @@ impl TransferService {
     }
 
     pub(super) fn upload_inserts(&self) -> std::sync::MutexGuard<'_, UploadInserts> {
-        self.0
-            .upload_inserts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.upload_inserts.locked()
     }
 }
 

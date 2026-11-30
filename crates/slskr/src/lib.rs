@@ -21,6 +21,7 @@ pub mod search;
 pub mod setup;
 pub mod shares;
 pub mod state;
+pub(crate) mod sync;
 pub mod telemetry;
 pub mod transfers;
 pub mod users;

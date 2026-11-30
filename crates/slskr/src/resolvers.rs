@@ -1,5 +1,6 @@
 //! Incoming Soulseek requests resolved by daemon services.
 
+use crate::sync::Shared as _;
 use std::{
     net::SocketAddr,
     path::Path,
@@ -158,8 +159,7 @@ impl Resolvers for AppResolvers {
                 || query.terms.is_empty()
                 || app
                     .search_filters
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reading()
                     .iter()
                     .any(|filter| filter.is_match(&query.search_text))
             {
@@ -174,10 +174,7 @@ impl Resolvers for AppResolvers {
             )
             .await?;
             {
-                let exclusions = app
-                    .excluded_search_phrases
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let exclusions = app.excluded_search_phrases.reading();
                 for phrase in exclusions.iter() {
                     if !query.exclusions.contains(phrase) {
                         query.exclusions.push(phrase.clone());
@@ -289,13 +286,9 @@ async fn search_permit(
                     Err(actual) => count = actual,
                 }
             }
-            struct Queued<'a>(&'a AtomicUsize);
-            impl Drop for Queued<'_> {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            let _queued = Queued(queued);
+            let _queued = std::mem::DropGuard::new(queued, |queued| {
+                queued.fetch_sub(1, Ordering::Relaxed);
+            });
             semaphore.acquire_owned().await.ok()
         }
     }

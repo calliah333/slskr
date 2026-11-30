@@ -16,6 +16,7 @@ pub(crate) fn parse_file_mode(value: &str) -> io::Result<Option<u32>> {
     destination::mode(Some(value))
 }
 
+use crate::sync::Locked as _;
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -60,7 +61,8 @@ use store::Snapshot;
 #[cfg(test)]
 pub(crate) use store::MIGRATIONS as TRANSFER_MIGRATIONS;
 pub(crate) use store::{
-    date as stored_date, id as stored_id, mask_addresses, state_from_bits, timestamp as stored_time,
+    date as stored_date, direction_name, id as stored_id, mask_addresses, parse_direction,
+    state_from_bits, timestamp as stored_time,
 };
 
 #[derive(Clone)]
@@ -326,10 +328,7 @@ impl TransferService {
     }
 
     fn runtime(&self) -> MutexGuard<'_, Runtime> {
-        self.0
-            .runtime
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.runtime.locked()
     }
 
     pub fn database(&self) -> &Database {
@@ -770,10 +769,7 @@ impl TransferService {
         let id = t.id.clone();
         let receiver = Mutex::new(Some(slot));
         options.slot_awaiter = Some(Arc::new(move |_| {
-            let slot = receiver
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let slot = receiver.locked().take();
             let cfg = service.0.core.options.get();
             {
                 let mut runtime = service.runtime();

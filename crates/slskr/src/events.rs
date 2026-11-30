@@ -202,9 +202,7 @@ async fn history(
     Query(page): Query<Page>,
 ) -> ApiResult<([(HeaderName, HeaderValue); 1], Json<Vec<Event>>)> {
     if page.limit == 0 {
-        return Err(ApiError::BadRequest(
-            "limit must be greater than zero".into(),
-        ));
+        return Err(ApiError::bad_request("limit must be greater than zero"));
     }
     let (events, count) = state.services.events.page(page.offset, page.limit).await?;
     Ok(([(TOTAL_COUNT, HeaderValue::from(count))], Json(events)))

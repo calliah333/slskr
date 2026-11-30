@@ -7,10 +7,11 @@
 //! keeps writes to roughly one per session per hour. Database writes go through a single
 //! task, in order, so a refresh can never resurrect a deleted session.
 
+use crate::sync::Shared as _;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -327,17 +328,11 @@ impl SessionStore {
     }
 
     fn sessions(&self) -> std::sync::RwLockReadGuard<'_, HashMap<TokenHash, SessionRecord>> {
-        self.inner
-            .sessions
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.inner.sessions.reading()
     }
 
     fn sessions_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<TokenHash, SessionRecord>> {
-        self.inner
-            .sessions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.inner.sessions.writing()
     }
 
     fn send(&self, write: Write) {

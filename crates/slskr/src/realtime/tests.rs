@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -93,7 +94,7 @@ impl Server {
             .await
             .unwrap();
         let bus = EventBus::new();
-        let state = StateStore::new();
+        let state = StateStore::default();
         let shutdown = CancellationToken::new();
         state.spawn_publisher(bus.clone(), shutdown.clone());
         let fixture = Fixture {
@@ -224,16 +225,13 @@ async fn subscribe_sends_the_snapshot_then_changes() {
 
     // Invalid commands are answered, not fatal.
     send(&mut client, "not json").await;
-    assert!(matches!(
-        recv(&mut client).await,
-        Event::Error { topic: None, .. }
-    ));
+    assert_matches!(recv(&mut client).await, Event::Error { topic: None, .. });
     send(&mut client, r#"{"type":"subscribe","topics":["nope"]}"#).await;
-    assert!(matches!(recv(&mut client).await, Event::Error { .. }));
+    assert_matches!(recv(&mut client).await, Event::Error { .. });
     within(client.send(ClientMessage::Binary(vec![1].into())))
         .await
         .unwrap();
-    assert!(matches!(recv(&mut client).await, Event::Error { .. }));
+    assert_matches!(recv(&mut client).await, Event::Error { .. });
 
     subscribe(&mut client, &["state", "searches"]).await;
     assert!(state(recv(&mut client).await).pending_restart);
@@ -307,17 +305,17 @@ async fn logs_require_an_administrator() {
     let mut reader = server.connect(&[("x-api-key", READER_KEY)]).await.unwrap();
     subscribe(&mut reader, &["logs", "state"]).await;
     state(recv(&mut reader).await);
-    assert!(matches!(
+    assert_matches!(
         recv(&mut reader).await,
         Event::Error {
             topic: Some(Topic::Logs),
             ..
         }
-    ));
+    );
     assert_eq!(server.bus.subscriber_count(Topic::Logs), 1);
 
     server.log("secret".into());
-    assert!(matches!(recv(&mut admin).await, Event::Log(_)));
+    assert_matches!(recv(&mut admin).await, Event::Log(_));
     server.state.update(|state| state.pending_restart = true);
     // The reader's next event is the state change, not the log record.
     assert!(state(recv(&mut reader).await).pending_restart);
@@ -405,7 +403,7 @@ async fn slow_consumers_are_closed_without_affecting_others() {
 
     // The other connection is still served.
     server.log("after".into());
-    assert!(matches!(recv(&mut fast).await, Event::Log(_)));
+    assert_matches!(recv(&mut fast).await, Event::Log(_));
 }
 
 #[tokio::test]

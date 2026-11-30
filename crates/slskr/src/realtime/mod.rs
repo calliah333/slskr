@@ -11,8 +11,9 @@ pub mod socket;
 #[cfg(test)]
 mod tests;
 
+use crate::sync::Locked as _;
 use std::sync::{
-    Arc, Mutex, PoisonError,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -95,7 +96,7 @@ impl EventBus {
                 return;
             }
         };
-        let mut seq = self.0.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seq = self.0.seq.locked();
         *seq += 1;
         // An error only means that no connection is listening right now.
         let _ = self.0.sender.send(Published {
@@ -108,7 +109,7 @@ impl EventBus {
     /// The sequence number of the last published event. Every event up to it is reflected
     /// in data its publisher changed before publishing.
     pub fn seq(&self) -> u64 {
-        *self.0.seq.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.0.seq.locked()
     }
 
     /// Number of open `/api/events` connections.

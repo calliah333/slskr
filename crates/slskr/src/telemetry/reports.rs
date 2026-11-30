@@ -4,7 +4,8 @@ mod cache;
 pub(crate) use cache::cache_response;
 
 use crate::http::{ApiError, ApiResult, Json, Path, Query, Routes};
-use crate::{app::AppState, auth::Authenticated, db::Database};
+use crate::transfers::{direction_name, parse_direction, state_from_bits};
+use crate::{auth::Authenticated, db::Database};
 // Transfer times are stored as nanoseconds since the epoch (see the transfer store).
 use crate::transfers::{stored_date as datetime, stored_id, stored_time as timestamp};
 use axum::extract::State;
@@ -59,26 +60,6 @@ const fn utc(seconds: i64, nanos: u32) -> DateTime<Utc> {
     match DateTime::from_timestamp(seconds, nanos) {
         Some(time) => time,
         None => panic!("invalid report timestamp"),
-    }
-}
-
-fn summary_state(bits: u32) -> TransferState {
-    crate::transfers::state_from_bits(bits)
-}
-
-/// The `transfers.direction` column value.
-fn db_direction(direction: TransferDirection) -> &'static str {
-    match direction {
-        TransferDirection::Download => "Download",
-        TransferDirection::Upload => "Upload",
-    }
-}
-
-fn api_direction(direction: &str) -> TransferDirection {
-    if direction == "Upload" {
-        TransferDirection::Upload
-    } else {
-        TransferDirection::Download
     }
 }
 
@@ -241,8 +222,8 @@ impl ReportsService {
             let mut rows = stmt.query(rusqlite::params![a, b, c, d, e, f, direction, username])?;
             let mut report = empty_summary();
             while let Some(row) = rows.next()? {
-                let direction = api_direction(&row.get::<_, String>(0)?);
-                let state = summary_state(row.get(1)?);
+                let direction = parse_direction(&row.get::<_, String>(0)?);
+                let state = state_from_bits(row.get(1)?);
                 let record = TransferSummary {
                     total_bytes: row.get(2)?, count: row.get(3)?, distinct_users: row.get(4)?,
                     average_speed: row.get::<_, Option<f64>>(5)?.unwrap_or_default(),
@@ -313,10 +294,10 @@ impl ReportsService {
                         continue;
                     };
                     summary
-                        .entry(api_direction(&row.get::<_, String>(1)?))
+                        .entry(parse_direction(&row.get::<_, String>(1)?))
                         .or_default()
                         .insert(
-                            summary_state(row.get(2)?),
+                            state_from_bits(row.get(2)?),
                             TransferSummary {
                                 total_bytes: row.get(3)?,
                                 count: row.get(4)?,
@@ -363,10 +344,10 @@ impl ReportsService {
                         continue;
                     };
                     summary
-                        .entry(api_direction(&row.get::<_, String>(1)?))
+                        .entry(parse_direction(&row.get::<_, String>(1)?))
                         .or_default()
                         .insert(
-                            summary_state(row.get(2)?),
+                            state_from_bits(row.get(2)?),
                             TransferSummary {
                                 total_bytes: row.get(3)?,
                                 count: row.get(4)?,
@@ -456,8 +437,8 @@ impl ReportsService {
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 out.push(TransferErrorDetail {
-                    id: stored_id(row, 0)?, username: row.get(1)?, direction: api_direction(&row.get::<_, String>(2)?), filename: row.get(3)?,
-                    size: row.get(4)?, state: summary_state(row.get(5)?),
+                    id: stored_id(row, 0)?, username: row.get(1)?, direction: parse_direction(&row.get::<_, String>(2)?), filename: row.get(3)?,
+                    size: row.get(4)?, state: state_from_bits(row.get(5)?),
                     requested_at: datetime(row, 6)?.ok_or(rusqlite::Error::InvalidQuery)?,
                     enqueued_at: datetime(row, 7)?, started_at: datetime(row, 8)?, ended_at: datetime(row, 9)?,
                     bytes_transferred: row.get(10)?, average_speed: row.get(11)?, error: row.get(12)?,
@@ -542,7 +523,7 @@ impl ReportsService {
             let cancelled = count(TransferState::Cancelled);
             let errors = self
                 .error_pareto(
-                    db_direction(direction),
+                    direction_name(direction),
                     start,
                     end,
                     Some(username),
@@ -627,7 +608,7 @@ impl Window {
         let start = self.start.unwrap_or(default_start);
         let end = self.end.unwrap_or(default_end);
         if start >= end {
-            return Err(bad_request("end must be later than start"));
+            return Err(ApiError::bad_request("end must be later than start"));
         }
         Ok((start, end))
     }
@@ -638,12 +619,12 @@ impl Window {
     }
 
     fn direction(&self) -> Option<&'static str> {
-        self.direction.map(db_direction)
+        self.direction.map(direction_name)
     }
 
     fn required_direction(&self) -> ApiResult<&'static str> {
         self.direction()
-            .ok_or_else(|| bad_request("direction is required (download or upload)"))
+            .ok_or_else(|| ApiError::bad_request("direction is required (download or upload)"))
     }
 
     fn username(&self) -> Option<&str> {
@@ -655,7 +636,7 @@ impl Window {
     fn paging(&self) -> ApiResult<Page> {
         let limit = self.limit.unwrap_or(25);
         if limit == 0 {
-            return Err(bad_request("limit must be greater than zero"));
+            return Err(ApiError::bad_request("limit must be greater than zero"));
         }
         Ok(Page {
             limit: limit.into(),
@@ -667,27 +648,20 @@ impl Window {
     fn histogram_seconds(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> ApiResult<i64> {
         let buckets = self.buckets.unwrap_or(100);
         if !(1..=1000).contains(&buckets) {
-            return Err(bad_request("buckets must be between 1 and 1000"));
+            return Err(ApiError::bad_request("buckets must be between 1 and 1000"));
         }
         Ok((end.signed_duration_since(start).num_seconds() / i64::from(buckets)).max(1))
     }
 }
 
-fn bad_request(message: &str) -> ApiError {
-    ApiError::BadRequest(message.to_owned())
-}
-
 async fn summary(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<TransferSummaryReport>> {
     let (start, end) = q.recent_bounds()?;
     Ok(Json(
-        state
-            .services
-            .telemetry
-            .reports
+        reports
             .summary(start, end, q.direction(), q.username())
             .await?,
     ))
@@ -695,20 +669,21 @@ async fn summary(
 
 async fn histogram(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<TransferHistogram>> {
     let (mut start, end) = q.recent_bounds()?;
     if end < GENESIS {
-        return Err(bad_request("end is earlier than 2020-12-30 06:22 UTC"));
+        return Err(ApiError::bad_request(
+            "end is earlier than 2020-12-30 06:22 UTC",
+        ));
     }
-    let reports = &state.services.telemetry.reports;
     if start < GENESIS {
         start = reports.oldest_requested().await?.unwrap_or(GENESIS);
     }
     let seconds = q.histogram_seconds(start, end)?;
     if histogram_bucket_count(start, end, seconds) > MAX_HISTOGRAM_BUCKETS {
-        return Err(bad_request(&format!(
+        return Err(ApiError::bad_request(format!(
             "Histogram would exceed {MAX_HISTOGRAM_BUCKETS} buckets; use fewer buckets or a shorter window"
         )));
     }
@@ -721,14 +696,15 @@ async fn histogram(
 
 async fn chart(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<TransferHistogram>> {
     let (mut start, end) = q.recent_bounds()?;
     if end < GENESIS {
-        return Err(bad_request("end is earlier than 2020-12-30 06:22 UTC"));
+        return Err(ApiError::bad_request(
+            "end is earlier than 2020-12-30 06:22 UTC",
+        ));
     }
-    let reports = &state.services.telemetry.reports;
     if start < GENESIS {
         start = reports
             .database
@@ -749,17 +725,14 @@ async fn chart(
 
 async fn leaderboard(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<TransferLeaderboard>> {
     let direction = q.required_direction()?;
     let (start, end) = q.bounds(GENESIS, Utc::now())?;
     let page = q.paging()?;
     Ok(Json(
-        state
-            .services
-            .telemetry
-            .reports
+        reports
             .leaderboard(
                 direction,
                 start,
@@ -774,17 +747,14 @@ async fn leaderboard(
 
 async fn errors(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<Vec<TransferErrorDetail>>> {
     let direction = q.required_direction()?;
     let (start, end) = q.bounds(MIN_TIME, MAX_TIME)?;
     let page = q.paging()?;
     Ok(Json(
-        state
-            .services
-            .telemetry
-            .reports
+        reports
             .errors(
                 direction,
                 start,
@@ -799,17 +769,14 @@ async fn errors(
 
 async fn pareto(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<Vec<TransferErrorSummary>>> {
     let direction = q.required_direction()?;
     let (start, end) = q.bounds(MIN_TIME, MAX_TIME)?;
     let page = q.paging()?;
     Ok(Json(
-        state
-            .services
-            .telemetry
-            .reports
+        reports
             .error_pareto(direction, start, end, q.username(), page)
             .await?,
     ))
@@ -817,38 +784,26 @@ async fn pareto(
 
 async fn user_report(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Path(username): Path<String>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<UserTransferReport>> {
     if username.trim().is_empty() {
-        return Err(bad_request("username is required"));
+        return Err(ApiError::bad_request("username is required"));
     }
     let (start, end) = q.bounds(GENESIS, Utc::now())?;
-    Ok(Json(
-        state
-            .services
-            .telemetry
-            .reports
-            .user_report(&username, start, end)
-            .await?,
-    ))
+    Ok(Json(reports.user_report(&username, start, end).await?))
 }
 
 async fn directories(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<Vec<TransferDirectorySummary>>> {
     let (start, end) = q.bounds(GENESIS, MAX_TIME)?;
     let page = q.paging()?;
     Ok(Json(
-        state
-            .services
-            .telemetry
-            .reports
-            .directories(start, end, q.username(), page)
-            .await?,
+        reports.directories(start, end, q.username(), page).await?,
     ))
 }
 

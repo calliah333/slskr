@@ -14,6 +14,7 @@
 //! [`REPORT_INTERVAL`] the busiest entries of that interval are logged at info under
 //! `slskr::profiling`.
 
+use crate::sync::Locked as _;
 use std::{
     collections::HashMap,
     fmt::Write as _,
@@ -137,15 +138,10 @@ static HTTP_ROUTES: LazyLock<Mutex<HashMap<RouteKey, Arc<Timing>>>> =
 /// Ended transfers per direction (download, upload) and state.
 static TRANSFER_ENDS: LazyLock<Mutex<HashMap<TransferKey, u64>>> = LazyLock::new(Default::default);
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// The timings of database calls on `database` from `site`.
 pub fn db_site(database: &Arc<str>, site: &'static Location<'static>) -> Arc<DbSite> {
-    lock(&DB_SITES)
+    DB_SITES
+        .locked()
         .entry((Arc::clone(database), site))
         .or_default()
         .clone()
@@ -166,7 +162,10 @@ pub fn db_call_ended(database: &str, site: &Location<'_>, wait: Duration, run: D
 
 /// Records how a transfer ended.
 pub fn transfer_ended(direction: TransferDirection, state: TransferState) {
-    *lock(&TRANSFER_ENDS).entry((direction, state)).or_default() += 1;
+    *TRANSFER_ENDS
+        .locked()
+        .entry((direction, state))
+        .or_default() += 1;
 }
 
 /// Middleware timing each request by method and matched route.
@@ -178,7 +177,8 @@ pub async fn http_timing(request: Request, next: Next) -> Response {
     let method = request.method().as_str().to_owned();
     let started = Instant::now();
     let response = next.run(request).await;
-    let timing = lock(&HTTP_ROUTES)
+    let timing = HTTP_ROUTES
+        .locked()
         .entry((method, route))
         .or_default()
         .clone();
@@ -287,7 +287,7 @@ pub fn render(text: &mut String) {
     family("slskr_profile_tasks", "gauge", "Live Tokio tasks");
 
     let seconds = |ns: u64| ns as f64 / 1e9;
-    for ((database, site), timing) in lock(&DB_SITES).iter() {
+    for ((database, site), timing) in DB_SITES.locked().iter() {
         let labels = format!(
             "database=\"{}\",site=\"{}\"",
             escape(database),
@@ -311,7 +311,7 @@ pub fn render(text: &mut String) {
             seconds(run.max_ns)
         );
     }
-    for ((method, route), timing) in lock(&HTTP_ROUTES).iter() {
+    for ((method, route), timing) in HTTP_ROUTES.locked().iter() {
         let labels = format!("method=\"{method}\",route=\"{}\"", escape(route));
         let sample = timing.read();
         let _ = writeln!(
@@ -330,7 +330,7 @@ pub fn render(text: &mut String) {
             seconds(sample.max_ns)
         );
     }
-    for ((direction, state), count) in lock(&TRANSFER_ENDS).iter() {
+    for ((direction, state), count) in TRANSFER_ENDS.locked().iter() {
         let _ = writeln!(
             text,
             "slskr_profile_transfers_ended{{direction=\"{}\",state=\"{}\"}} {count}",
@@ -366,15 +366,17 @@ struct Snapshot {
 impl Snapshot {
     fn take() -> Self {
         Self {
-            db: lock(&DB_SITES)
+            db: DB_SITES
+                .locked()
                 .iter()
                 .map(|(key, site)| (key.clone(), (site.wait.read(), site.run.read())))
                 .collect(),
-            http: lock(&HTTP_ROUTES)
+            http: HTTP_ROUTES
+                .locked()
                 .iter()
                 .map(|(key, timing)| (key.clone(), timing.read()))
                 .collect(),
-            transfers: lock(&TRANSFER_ENDS).clone(),
+            transfers: TRANSFER_ENDS.locked().clone(),
             held: UPLOADS_HELD.get(),
             cpu: process_usage().map_or(0.0, |(cpu, _)| cpu),
         }

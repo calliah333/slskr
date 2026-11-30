@@ -91,7 +91,7 @@ async fn login(
         return Ok(Json(auth::Principal::passthrough().session()).into_response());
     }
     let request = optional_json::<LoginRequest>(&headers, &body)?
-        .ok_or_else(|| ApiError::BadRequest("No credentials provided".into()))?;
+        .ok_or_else(|| ApiError::bad_request("No credentials provided"))?;
     let (token, principal) = match app
         .auth
         .login(&request.username, &request.password, remote.ip())
@@ -138,8 +138,8 @@ async fn server(_: Authenticated, State(app): State<AppState>) -> Json<ServerSta
 
 async fn connect(_: RequireReadWrite, State(app): State<AppState>) -> ApiResult<StatusCode> {
     if crate::app::credentials(&app.options.get()).is_none() {
-        return Err(ApiError::Conflict(
-            "Soulseek credentials are not configured; set them in System → Settings".into(),
+        return Err(ApiError::conflict(
+            "Soulseek credentials are not configured; set them in System → Settings",
         ));
     }
     app.connect().await?;
@@ -188,7 +188,7 @@ async fn patch_settings(
     body: Bytes,
 ) -> ApiResult<Json<Settings>> {
     let patch = optional_json::<Value>(&headers, &body)?
-        .ok_or_else(|| ApiError::BadRequest("No settings provided".into()))?;
+        .ok_or_else(|| ApiError::bad_request("No settings provided"))?;
     let result = app.options.patch(patch).await;
     applied(&app, result)
 }

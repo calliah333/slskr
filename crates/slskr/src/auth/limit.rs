@@ -1,8 +1,9 @@
 //! Per-address failure counting for guesses at secrets (web sign-in, the setup code).
 
+use crate::sync::Locked as _;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Counts failures per address: once an address has `max` failures within `window` of its
@@ -31,7 +32,7 @@ impl FailureLimiter {
     }
 
     fn failures(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Failures>> {
-        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+        self.failures.locked()
     }
 
     /// How long `ip` must wait before trying again, or `None` when it may try now.

@@ -46,6 +46,27 @@ impl ApiError {
         Self::NotFound(String::new())
     }
 
+    /// `204 No Content` when `found`, else 404.
+    pub fn no_content_if(found: bool) -> ApiResult<StatusCode> {
+        if found {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(Self::not_found())
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::BadRequest(message.into())
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::Forbidden(message.into())
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+
     pub fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -275,15 +296,10 @@ pub type RouteEntry = (Method, String);
 /// Builds the API router and records every route, so the documented route table
 /// (`docs/API.md`) can be checked against what is actually served.
 #[must_use]
+#[derive(Default)]
 pub struct Routes {
     router: Router<AppState>,
     table: Vec<RouteEntry>,
-}
-
-impl Default for Routes {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 macro_rules! route_method {
@@ -303,10 +319,7 @@ macro_rules! route_method {
 
 impl Routes {
     pub fn new() -> Self {
-        Self {
-            router: Router::new(),
-            table: Vec::new(),
-        }
+        Self::default()
     }
 
     route_method!(get => GET, post => POST, put => PUT, patch => PATCH, delete => DELETE);
@@ -337,6 +350,25 @@ impl FromRef<AppState> for Auth {
     fn from_ref(state: &AppState) -> Self {
         state.core.auth.clone()
     }
+}
+
+/// Lets handlers take the service they use as `State<Service>`.
+macro_rules! service_state {
+    ($($service:ty => $($field:ident).+;)*) => {$(
+        impl FromRef<AppState> for $service {
+            fn from_ref(state: &AppState) -> Self {
+                state.services.$($field).+.clone()
+            }
+        }
+    )*};
+}
+
+service_state! {
+    crate::telemetry::reports::ReportsService => telemetry.reports;
+    crate::messaging::conversations::ConversationService => messaging.conversations;
+    crate::messaging::rooms::RoomService => messaging.rooms;
+    crate::search::SearchService => search;
+    crate::transfers::TransferService => transfers;
 }
 
 #[cfg(test)]

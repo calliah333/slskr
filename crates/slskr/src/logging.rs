@@ -1,5 +1,6 @@
 //! Process logging, bounded live buffer, and log-file HTTP endpoints.
 
+use crate::sync::Locked as _;
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -47,10 +48,6 @@ struct Inner {
     bus: EventBus,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 impl Default for LogBuffer {
     fn default() -> Self {
         Self::new(EventBus::new())
@@ -66,13 +63,13 @@ impl LogBuffer {
     }
 
     pub fn snapshot(&self) -> Vec<LogRecord> {
-        lock(&self.0.records).iter().cloned().collect()
+        self.0.records.locked().iter().cloned().collect()
     }
 
     /// The buffered records and the last bus sequence number they include. Records are
     /// published while the buffer is locked, so the two are exact.
     pub fn snapshot_with_seq(&self) -> (u64, Vec<LogRecord>) {
-        let records = lock(&self.0.records);
+        let records = self.0.records.locked();
         (self.0.bus.seq(), records.iter().cloned().collect())
     }
 
@@ -82,7 +79,7 @@ impl LogBuffer {
                 return;
             }
             {
-                let mut records = lock(&self.0.records);
+                let mut records = self.0.records.locked();
                 if records.len() == LOG_BUFFER_CAPACITY {
                     records.pop_front();
                 }
@@ -193,7 +190,7 @@ impl<'a> MakeWriter<'a> for FileWriter {
     type Writer = LockedFile<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        let mut current = lock(&self.current);
+        let mut current = self.current.locked();
         let today = Utc::now().date_naive();
         if current.day != today {
             // Keep writing to the old file if the new one cannot be opened.
@@ -357,7 +354,7 @@ async fn get_file(
             ApiError::Internal(e.into())
         }
     })?;
-    let body = String::from_utf8_lossy(&data).into_owned();
+    let body = String::from_utf8_lossy_owned(data);
     // Return plain text using an explicit response to preserve the log file's media type.
     let response = axum::http::Response::builder()
         .header(
@@ -376,14 +373,10 @@ fn safe_log_path(root: &std::path::Path, filename: &str) -> ApiResult<PathBuf> {
         || filename == "."
         || filename == ".."
     {
-        return Err(ApiError::BadRequest(
-            "Filename must be a single filename".into(),
-        ));
+        return Err(ApiError::bad_request("Filename must be a single filename"));
     }
     if !filename.to_ascii_lowercase().ends_with(".log") {
-        return Err(ApiError::Forbidden(
-            "Only .log files may be retrieved".into(),
-        ));
+        return Err(ApiError::forbidden("Only .log files may be retrieved"));
     }
     let root = root.canonicalize().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -401,13 +394,13 @@ fn safe_log_path(root: &std::path::Path, filename: &str) -> ApiResult<PathBuf> {
         }
     })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(ApiError::Forbidden("Log path is not a regular file".into()));
+        return Err(ApiError::forbidden("Log path is not a regular file"));
     }
     let canonical = path
         .canonicalize()
         .map_err(|e| ApiError::Internal(e.into()))?;
     if canonical.parent() != Some(root.as_path()) {
-        return Err(ApiError::Forbidden("Log path escapes log directory".into()));
+        return Err(ApiError::forbidden("Log path escapes log directory"));
     }
     Ok(canonical)
 }
@@ -421,12 +414,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let writer = FileWriter::open(dir.path().to_path_buf()).unwrap();
         let yesterday = Utc::now().date_naive().pred_opt().unwrap();
-        lock(&writer.current).day = yesterday;
+        writer.current.locked().day = yesterday;
         writer.make_writer().write_all(b"today\n").unwrap();
         let today = dir
             .path()
             .join(format!("slskr-{}.log", Utc::now().format("%Y%m%d")));
         assert_eq!(std::fs::read_to_string(today).unwrap(), "today\n");
-        assert_eq!(lock(&writer.current).day, Utc::now().date_naive());
+        assert_eq!(writer.current.locked().day, Utc::now().date_naive());
     }
 }

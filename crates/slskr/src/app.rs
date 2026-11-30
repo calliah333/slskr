@@ -5,6 +5,7 @@
 //! application. Services receive the [`Core`] plus the services they depend on;
 //! HTTP handlers receive [`AppState`] (cheap clone of an `Arc`).
 
+use crate::sync::{Locked as _, Shared as _};
 use std::{
     ops::Deref,
     path::PathBuf,
@@ -116,7 +117,7 @@ impl AppInner {
         Self {
             core,
             services,
-            setup: crate::setup::Setup::new(),
+            setup: crate::setup::Setup::default(),
             connection: watch::channel(ConnectionDirective {
                 enabled,
                 revision: 0,
@@ -337,10 +338,7 @@ impl AppState {
                     self.update_distributed(info)
                 }
                 Ok(ClientEvent::ExcludedSearchPhrasesReceived(phrases)) => {
-                    *self
-                        .excluded_search_phrases
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = phrases;
+                    *self.excluded_search_phrases.writing() = phrases;
                 }
                 Ok(ClientEvent::TransferStateChanged { transfer, .. })
                     if transfer.direction == soulseek::TransferDirection::Upload
@@ -472,10 +470,7 @@ impl AppState {
         let speed = bytes_per_second.ceil().min(f64::from(u32::MAX)) as u32;
         let refresh = {
             let now = tokio::time::Instant::now();
-            let mut last = self
-                .statistics_refreshed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut last = self.statistics_refreshed.locked();
             let due = last.is_none_or(|at| now.duration_since(at) >= STATISTICS_REFRESH);
             if due {
                 *last = Some(now);
@@ -522,11 +517,7 @@ impl AppState {
             self.auth.update(&crate::config::auth_config(&current));
             crate::setup::sync(&self);
             if previous.search.ignore_queries != current.search.ignore_queries {
-                *self
-                    .search_filters
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    compile_search_filters(&current);
+                *self.search_filters.writing() = compile_search_filters(&current);
             }
 
             let reconnect = match crate::config::client_patch(&self.client.options(), &current) {

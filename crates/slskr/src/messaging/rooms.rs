@@ -1,8 +1,9 @@
 //! Joined chat rooms, session membership and the `/rooms` HTTP API.
 
+use crate::sync::Shared as _;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, OnceLock, PoisonError, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use axum::{
@@ -61,7 +62,7 @@ impl RoomService {
     /// Every joined room for the `rooms` topic snapshot, with the bus sequence number it
     /// includes.
     pub(crate) fn snapshot(&self) -> (u64, Vec<Room>) {
-        let rooms = self.0.rooms.read().unwrap_or_else(PoisonError::into_inner);
+        let rooms = self.0.rooms.reading();
         let seq = self.0.bus.seq();
         if !self.0.client.state().is_logged_in() {
             return (seq, Vec::new());
@@ -96,18 +97,12 @@ impl RoomService {
         if !self.0.client.state().is_logged_in() {
             return Vec::new();
         }
-        self.0
-            .rooms
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect()
+        self.0.rooms.reading().keys().cloned().collect()
     }
 
     fn with_room<T>(&self, name: &str, read: impl FnOnce(&JoinedRoom) -> T) -> ApiResult<T> {
         if self.0.client.state().is_logged_in() {
-            let rooms = self.0.rooms.read().unwrap_or_else(PoisonError::into_inner);
+            let rooms = self.0.rooms.reading();
             if let Some(room) = rooms.get(name) {
                 return Ok(read(room));
             }
@@ -390,8 +385,7 @@ impl Session {
                 if self.service.with_room(&name, |_| ()).is_ok() {
                     let _ = reply.send(Ok(None));
                 } else if !self.logged_in {
-                    Action::Join(Some(reply))
-                        .fail(ApiError::Conflict("Not logged in to Soulseek".into()));
+                    Action::Join(Some(reply)).fail(ApiError::conflict("Not logged in to Soulseek"));
                 } else {
                     self.begin(name, Action::Join(Some(reply)));
                 }
@@ -410,8 +404,8 @@ impl Session {
         if let Some(in_flight) = self.pending.get_mut(&name) {
             match (&mut in_flight.action, action) {
                 (Action::Join(waiter @ None), Action::Join(Some(reply))) => *waiter = Some(reply),
-                (_, action) => action.fail(ApiError::Conflict(
-                    "A room membership request is already pending".into(),
+                (_, action) => action.fail(ApiError::conflict(
+                    "A room membership request is already pending",
                 )),
             }
             return;
@@ -487,12 +481,7 @@ impl Session {
                 self.rejoin.insert(name.clone());
                 {
                     let bus = &self.service.0.bus;
-                    let mut rooms = self
-                        .service
-                        .0
-                        .rooms
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut rooms = self.service.0.rooms.writing();
                     bus.publish_with(Topic::Rooms, || {
                         LiveEvent::RoomJoined(room.response(self.last_username.as_deref()))
                     });
@@ -608,12 +597,7 @@ impl Session {
         }
         let message = {
             let bus = &self.service.0.bus;
-            let mut rooms = self
-                .service
-                .0
-                .rooms
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut rooms = self.service.0.rooms.writing();
             rooms.get_mut(name).and_then(|room| {
                 let live = bus
                     .wants(Topic::Rooms)
@@ -674,12 +658,7 @@ impl Session {
             pending.action.fail(unavailable());
         }
         {
-            let mut rooms = self
-                .service
-                .0
-                .rooms
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut rooms = self.service.0.rooms.writing();
             for room in std::mem::take(&mut *rooms).into_keys() {
                 self.service
                     .0
@@ -714,12 +693,7 @@ impl Session {
     fn remove_joined(&mut self, name: &str) {
         self.rejoin.remove(name);
         let removed = {
-            let mut rooms = self
-                .service
-                .0
-                .rooms
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut rooms = self.service.0.rooms.writing();
             let removed = rooms.remove(name).is_some();
             if removed {
                 self.service
@@ -757,13 +731,16 @@ pub fn routes() -> Routes {
 
 async fn available(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(rooms): State<RoomService>,
 ) -> ApiResult<Json<Vec<RoomInfo>>> {
-    Ok(Json(app.services.messaging.rooms.available().await?))
+    Ok(Json(rooms.available().await?))
 }
 
-async fn joined(_: Authenticated, State(app): State<AppState>) -> ApiResult<Json<Vec<String>>> {
-    Ok(Json(app.services.messaging.rooms.names()))
+async fn joined(
+    _: Authenticated,
+    State(rooms): State<RoomService>,
+) -> ApiResult<Json<Vec<String>>> {
+    Ok(Json(rooms.names()))
 }
 
 fn room_response(app: &AppState, name: &str) -> ApiResult<Room> {
@@ -796,13 +773,10 @@ async fn users(
 
 async fn messages(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(rooms): State<RoomService>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Vec<RoomMessage>>> {
-    app.services
-        .messaging
-        .rooms
-        .with_room(&name, |room| Json(room.messages.iter().cloned().collect()))
+    rooms.with_room(&name, |room| Json(room.messages.iter().cloned().collect()))
 }
 
 async fn ticker(
@@ -829,9 +803,7 @@ async fn join(
     Json(JoinRoom { name }): Json<JoinRoom>,
 ) -> ApiResult<Response> {
     if name.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "The room name must not be blank".into(),
-        ));
+        return Err(ApiError::bad_request("The room name must not be blank"));
     }
     let joined = app
         .services
@@ -847,20 +819,10 @@ async fn join(
 
 async fn leave(
     _: RequireReadWrite,
-    State(app): State<AppState>,
+    State(rooms): State<RoomService>,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let left = app
-        .services
-        .messaging
-        .rooms
-        .request(|reply| Command::Leave(name, reply))
-        .await?;
-    if left {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::not_found())
-    }
+    ApiError::no_content_if(rooms.request(|reply| Command::Leave(name, reply)).await?)
 }
 
 async fn send_message(
@@ -900,8 +862,8 @@ async fn add_member(
             .is_some_and(|username| room.can_add_member(username))
     })?;
     if !allowed {
-        return Err(ApiError::Forbidden(
-            "Only private room owners and operators can add members".into(),
+        return Err(ApiError::forbidden(
+            "Only private room owners and operators can add members",
         ));
     }
     app.client.add_private_room_member(&name, &username).await?;

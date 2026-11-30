@@ -289,10 +289,19 @@ fn named<'a>(params: &'a [(&'static str, Value)]) -> Vec<(&'static str, &'a dyn 
         .collect()
 }
 
-pub(super) fn direction_name(direction: TransferDirection) -> &'static str {
+pub(crate) fn direction_name(direction: TransferDirection) -> &'static str {
     match direction {
         TransferDirection::Download => "Download",
         TransferDirection::Upload => "Upload",
+    }
+}
+
+/// The direction a `transfers.direction` value names.
+pub(crate) fn parse_direction(name: &str) -> TransferDirection {
+    if name == "Upload" {
+        TransferDirection::Upload
+    } else {
+        TransferDirection::Download
     }
 }
 
@@ -338,11 +347,7 @@ fn transfer(row: &Row<'_>) -> rusqlite::Result<Transfer> {
         id: id(row, 0)?,
         batch_id: row.get(1)?,
         username: row.get(2)?,
-        direction: if row.get_ref(3)?.as_str()? == "Upload" {
-            TransferDirection::Upload
-        } else {
-            TransferDirection::Download
-        },
+        direction: parse_direction(row.get_ref(3)?.as_str()?),
         filename: row.get(4)?,
         size: row.get(5)?,
         state: state_from_bits(row.get(6)?),

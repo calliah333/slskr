@@ -488,13 +488,11 @@ struct MessageQuery {
 
 async fn list(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(conversations): State<ConversationService>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<Vec<Conversation>>> {
     Ok(Json(
-        app.services
-            .messaging
-            .conversations
+        conversations
             .list(q.include_inactive, q.unacknowledged_only)
             .await?,
     ))
@@ -502,13 +500,11 @@ async fn list(
 
 async fn get_one(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(conversations): State<ConversationService>,
     Path(username): Path<String>,
     Query(q): Query<GetQuery>,
 ) -> ApiResult<Json<Conversation>> {
-    app.services
-        .messaging
-        .conversations
+    conversations
         .conversation(username, q.include_messages)
         .await?
         .map(Json)
@@ -517,13 +513,11 @@ async fn get_one(
 
 async fn messages(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(conversations): State<ConversationService>,
     Path(username): Path<String>,
     Query(q): Query<MessageQuery>,
 ) -> ApiResult<Json<Vec<PrivateMessage>>> {
-    app.services
-        .messaging
-        .conversations
+    conversations
         .messages(username, q.unacknowledged_only)
         .await?
         .map(Json)
@@ -532,47 +526,26 @@ async fn messages(
 
 async fn ack_all(
     _: RequireReadWrite,
-    State(app): State<AppState>,
+    State(conversations): State<ConversationService>,
     Path(username): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if !app
-        .services
-        .messaging
-        .conversations
-        .acknowledge(username, None)
-        .await?
-    {
-        return Err(ApiError::not_found());
-    }
-    Ok(StatusCode::NO_CONTENT)
+    ApiError::no_content_if(conversations.acknowledge(username, None).await?)
 }
 
 async fn ack_one(
     _: RequireReadWrite,
-    State(app): State<AppState>,
+    State(conversations): State<ConversationService>,
     Path((username, id)): Path<(String, i32)>,
 ) -> ApiResult<StatusCode> {
-    if !app
-        .services
-        .messaging
-        .conversations
-        .acknowledge(username, Some(id))
-        .await?
-    {
-        return Err(ApiError::not_found());
-    }
-    Ok(StatusCode::NO_CONTENT)
+    ApiError::no_content_if(conversations.acknowledge(username, Some(id)).await?)
 }
 
 async fn close(
     _: RequireReadWrite,
-    State(app): State<AppState>,
+    State(conversations): State<ConversationService>,
     Path(username): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if !app.services.messaging.conversations.close(username).await? {
-        return Err(ApiError::not_found());
-    }
-    Ok(StatusCode::NO_CONTENT)
+    ApiError::no_content_if(conversations.close(username).await?)
 }
 
 /// Sends a message (201 with the stored message). Messages to blacklisted users are
@@ -585,7 +558,7 @@ async fn send(
 ) -> ApiResult<axum::response::Response> {
     use axum::response::IntoResponse;
     if request.message.is_empty() {
-        return Err(ApiError::BadRequest("message must not be empty".into()));
+        return Err(ApiError::bad_request("message must not be empty"));
     }
     if app.services.users.is_blacklisted(&username, None) {
         return Ok(StatusCode::NO_CONTENT.into_response());

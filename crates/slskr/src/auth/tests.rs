@@ -1,5 +1,6 @@
 use super::*;
 use axum::http::Request;
+use std::assert_matches;
 
 fn config() -> AuthConfig {
     AuthConfig {
@@ -78,10 +79,10 @@ fn api_key_cidr() {
         auth.authenticate_api_key("local-key-0123456789", "::1".parse().unwrap())
             .is_ok()
     );
-    assert!(matches!(
+    assert_matches!(
         auth.authenticate_api_key("local-key-0123456789", "10.0.0.1".parse().unwrap()),
         Err(ApiKeyError::OutOfRange { .. })
-    ));
+    );
     assert!(
         auth.authenticate_api_key("anywhere-key-0123456789", "8.8.8.8".parse().unwrap())
             .is_ok()
@@ -311,14 +312,14 @@ async fn login_semantics() {
     let (token, principal) = auth.login("admin", "hunter2", local()).await.unwrap();
     assert_eq!(principal.role, Role::Administrator);
     assert!(auth.sessions().lookup(&token).is_some());
-    assert!(matches!(
+    assert_matches!(
         auth.login("admin", "wrong", local()).await,
         Err(LoginError::Unauthorized)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         auth.login("", "x", local()).await,
         Err(LoginError::BadRequest(_))
-    ));
+    );
 
     let misconfigured = Auth::new(
         AuthConfig {
@@ -327,10 +328,10 @@ async fn login_semantics() {
         },
         SessionStore::memory(session::DEFAULT_TTL),
     );
-    assert!(matches!(
+    assert_matches!(
         misconfigured.login("admin", "x", local()).await,
         Err(LoginError::Misconfigured)
-    ));
+    );
 
     let cookie = format!("{COOKIE_NAME}={token}");
     let headers = parts("/", &[("cookie", cookie.as_str())]).headers;
@@ -417,10 +418,10 @@ fn cookie_attributes() {
 fn unknown_caller_only_matches_unrestricted_keys() {
     let auth = auth();
     let unknown = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    assert!(matches!(
+    assert_matches!(
         auth.authenticate_api_key("local-key-0123456789", unknown),
         Err(ApiKeyError::OutOfRange { .. })
-    ));
+    );
     assert!(
         auth.authenticate_api_key("anywhere-key-0123456789", unknown)
             .is_ok()
@@ -532,14 +533,14 @@ async fn hashed_password_login_and_invalidation() {
         SessionStore::memory(session::DEFAULT_TTL),
     );
     assert!(auth.login("admin", "from-the-ui", local()).await.is_ok());
-    assert!(matches!(
+    assert_matches!(
         auth.login("admin", "hunter2", local()).await,
         Err(LoginError::Unauthorized)
-    ));
-    assert!(matches!(
+    );
+    assert_matches!(
         auth.login("root", "from-the-ui", local()).await,
         Err(LoginError::Unauthorized)
-    ));
+    );
 
     // A new hash (a password change from the UI) signs out every session.
     let cookie = signed_in_as(&auth, "admin", "from-the-ui").await;
@@ -588,10 +589,10 @@ fn hashed_api_keys() {
         .unwrap();
     assert_eq!(principal.name, "managed");
     assert_eq!(principal.role, Role::Administrator);
-    assert!(matches!(
+    assert_matches!(
         auth.authenticate_api_key(&sha256_hex(key.as_bytes()), "10.0.0.1".parse().unwrap()),
         Err(ApiKeyError::Unknown)
-    ));
+    );
 }
 
 #[test]
@@ -673,16 +674,16 @@ async fn repeated_failed_logins_lock_out_the_address() {
     let auth = auth();
     let attacker: IpAddr = "192.0.2.9".parse().unwrap();
     for _ in 0..LOGIN_MAX_FAILURES {
-        assert!(matches!(
+        assert_matches!(
             auth.login("admin", "guess", attacker).await,
             Err(LoginError::Unauthorized)
-        ));
+        );
     }
     // Even the right password is refused while locked out, so guessing stops working.
-    assert!(matches!(
+    assert_matches!(
         auth.login("admin", "hunter2", attacker).await,
         Err(LoginError::Limited(wait)) if wait <= LOGIN_FAILURE_WINDOW
-    ));
+    );
     // Other addresses are unaffected, and a success clears the count.
     assert!(auth.login("admin", "hunter2", local()).await.is_ok());
 }

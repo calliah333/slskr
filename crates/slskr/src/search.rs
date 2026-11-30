@@ -2,6 +2,7 @@
 
 mod store;
 
+use crate::sync::Locked as _;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
@@ -76,9 +77,7 @@ impl ActiveSearch {
 
 impl Inner {
     fn searches(&self) -> MutexGuard<'_, HashMap<Arc<str>, Entry>> {
-        self.searches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.searches.locked()
     }
 
     fn list(&self) -> Vec<Search> {
@@ -516,14 +515,12 @@ fn validate(
     request: SearchRequest,
 ) -> ApiResult<(Uuid, soulseek::SearchQuery, soulseek::SearchOptions)> {
     let id = match request.id {
-        Some(id) => {
-            Uuid::parse_str(&id).map_err(|_| ApiError::BadRequest("id must be a UUID".into()))?
-        }
+        Some(id) => Uuid::parse_str(&id).map_err(|_| ApiError::bad_request("id must be a UUID"))?,
         None => Uuid::new_v4(),
     };
     if request.query.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "query must not be empty or consist only of whitespace".into(),
+        return Err(ApiError::bad_request(
+            "query must not be empty or consist only of whitespace",
         ));
     }
     let query = soulseek::SearchQuery::from(request.query.as_str());
@@ -532,9 +529,8 @@ fn validate(
         .iter()
         .any(|term| !term.trim().is_empty() && term.chars().nth(1).is_some())
     {
-        return Err(ApiError::BadRequest(
-            "Search query must contain at least one non-exclusion term with length greater than 1"
-                .into(),
+        return Err(ApiError::bad_request(
+            "Search query must contain at least one non-exclusion term with length greater than 1",
         ));
     }
     for (name, value, minimum) in [
@@ -565,28 +561,27 @@ fn validate(
         }
     }
 
-    let mut options = soulseek::SearchOptions::default();
-    if let Some(value) = request.timeout_ms {
-        options.search_timeout = Duration::from_millis(u64::from(value));
-    }
-    if let Some(value) = request.response_limit {
-        options.response_limit = value as usize;
-    }
-    if let Some(value) = request.file_limit {
-        options.file_limit = value as usize;
-    }
-    if let Some(value) = request.filter_responses {
-        options.filter_responses = value;
-    }
-    if let Some(value) = request.minimum_response_file_count {
-        options.minimum_response_file_count = value as usize;
-    }
-    if let Some(value) = request.minimum_peer_upload_speed {
-        options.minimum_peer_upload_speed = value;
-    }
-    if let Some(value) = request.maximum_peer_queue_length {
-        options.maximum_peer_queue_length = u64::from(value);
-    }
+    let d = soulseek::SearchOptions::default();
+    let options = soulseek::SearchOptions {
+        search_timeout: request
+            .timeout_ms
+            .map_or(d.search_timeout, |ms| Duration::from_millis(ms.into())),
+        response_limit: request
+            .response_limit
+            .map_or(d.response_limit, |n| n as usize),
+        file_limit: request.file_limit.map_or(d.file_limit, |n| n as usize),
+        filter_responses: request.filter_responses.unwrap_or(d.filter_responses),
+        minimum_response_file_count: request
+            .minimum_response_file_count
+            .map_or(d.minimum_response_file_count, |n| n as usize),
+        minimum_peer_upload_speed: request
+            .minimum_peer_upload_speed
+            .unwrap_or(d.minimum_peer_upload_speed),
+        maximum_peer_queue_length: request
+            .maximum_peer_queue_length
+            .map_or(d.maximum_peer_queue_length, u64::from),
+        ..d
+    };
     Ok((id, query, options))
 }
 
@@ -652,39 +647,35 @@ pub fn routes() -> Routes {
         .get("/api/searches/{id}/responses", responses)
 }
 
-async fn list(_: Authenticated, State(state): State<AppState>) -> Json<Vec<Search>> {
-    Json(state.services.search.0.list())
+async fn list(_: Authenticated, State(search): State<SearchService>) -> Json<Vec<Search>> {
+    Json(search.0.list())
 }
 
 async fn create(
     _: RequireReadWrite,
-    State(state): State<AppState>,
+    State(search): State<SearchService>,
     Json(request): Json<SearchRequest>,
 ) -> ApiResult<impl IntoResponse> {
-    let search = state.services.search.create(request).await?;
+    let search = search.create(request).await?;
     Ok((StatusCode::CREATED, Json(search)))
 }
 
 async fn get_one(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Search>> {
     let id = search_id(&id)?;
-    state.services.search.get(&id.to_string()).await.map(Json)
+    search.get(&id.to_string()).await.map(Json)
 }
 
 async fn responses(
     _: Authenticated,
-    State(state): State<AppState>,
+    State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let id = search_id(&id)?;
-    let json = state
-        .services
-        .search
-        .responses_json(&id.to_string())
-        .await?;
+    let json = search.responses_json(&id.to_string()).await?;
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -696,27 +687,28 @@ async fn responses(
 
 async fn cancel(
     _: RequireReadWrite,
-    State(state): State<AppState>,
+    State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let id = search_id(&id)?;
-    state.services.search.cancel(&id.to_string())?;
+    search.cancel(&id.to_string())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn remove(
     _: RequireReadWrite,
-    State(state): State<AppState>,
+    State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     let id = search_id(&id)?;
-    state.services.search.remove(id.to_string()).await?;
+    search.remove(id.to_string()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::path::Path;
 
     #[test]
@@ -760,13 +752,13 @@ mod tests {
     #[test]
     fn request_rejects_empty_queries_and_values_outside_signed_ranges() {
         for text in ["", " \t ", "-words", "i x -words"] {
-            assert!(matches!(
+            assert_matches!(
                 validate(SearchRequest {
                     query: text.into(),
                     ..Default::default()
                 }),
                 Err(ApiError::BadRequest(_))
-            ));
+            );
         }
         let valid = SearchRequest {
             query: "example".into(),
@@ -786,7 +778,7 @@ mod tests {
                 ..valid
             },
         ] {
-            assert!(matches!(validate(request), Err(ApiError::BadRequest(_))));
+            assert_matches!(validate(request), Err(ApiError::BadRequest(_)));
         }
     }
 
@@ -881,7 +873,7 @@ mod tests {
             .change_state(&first, SearchState::Cancelled)
             .await
             .unwrap();
-        assert!(matches!(service.get(&id).await, Err(ApiError::NotFound(_))));
+        assert_matches!(service.get(&id).await, Err(ApiError::NotFound(_)));
 
         let second = insert_active(&service, sample).await;
         assert!(
@@ -947,10 +939,10 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         let active = insert_active(&service, sample_search(&id, 9)).await;
         assert_eq!(service.responses_json(&id).await.unwrap(), "[]");
-        assert!(matches!(
+        assert_matches!(
             service.responses_json(&Uuid::new_v4().to_string()).await,
             Err(ApiError::NotFound(_))
-        ));
+        );
 
         let batch = |names: &[&str]| {
             names
@@ -1028,10 +1020,7 @@ mod tests {
         assert_eq!(service.0.list().len(), 2);
         assert!(service.get(&current.id).await.unwrap().state.is_complete());
         assert!(!service.get(&active.id).await.unwrap().state.is_complete());
-        assert!(matches!(
-            service.get(&expired.id).await,
-            Err(ApiError::NotFound(_))
-        ));
+        assert_matches!(service.get(&expired.id).await, Err(ApiError::NotFound(_)));
         let response_rows: i64 = service
             .0
             .db

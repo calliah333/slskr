@@ -90,10 +90,6 @@ impl ListQuery {
     }
 }
 
-fn bad_request(message: &str) -> ApiError {
-    ApiError::BadRequest(message.into())
-}
-
 fn throttled() -> ApiError {
     ApiError::Status(
         StatusCode::TOO_MANY_REQUESTS,
@@ -113,7 +109,7 @@ fn optional_id(id: Option<String>, name: &str) -> ApiResult<Option<String>> {
         .map(|id| {
             Uuid::parse_str(id.trim())
                 .map(|id| id.to_string())
-                .map_err(|_| bad_request(&format!("{name} must be a UUID")))
+                .map_err(|_| ApiError::bad_request(format!("{name} must be a UUID")))
         })
         .transpose()
 }
@@ -271,7 +267,7 @@ async fn position(
 
 fn validate_username(username: &str) -> ApiResult<()> {
     if username.trim().is_empty() || username.encode_utf16().count() > 500 {
-        return Err(bad_request("A valid username is required"));
+        return Err(ApiError::bad_request("A valid username is required"));
     }
     Ok(())
 }
@@ -291,15 +287,17 @@ pub(super) fn file_problem(filename: &str, size: u64) -> Option<&'static str> {
 
 fn validate_files(files: &[DownloadFile]) -> ApiResult<()> {
     if files.is_empty() {
-        return Err(bad_request("At least one file is required"));
+        return Err(ApiError::bad_request("At least one file is required"));
     }
     let mut distinct = HashSet::with_capacity(files.len());
     for file in files {
         if let Some(problem) = file_problem(&file.filename, file.size) {
-            return Err(bad_request(problem));
+            return Err(ApiError::bad_request(problem));
         }
         if !distinct.insert(file.filename.as_str()) {
-            return Err(bad_request("Two or more files in the request are repeated"));
+            return Err(ApiError::bad_request(
+                "Two or more files in the request are repeated",
+            ));
         }
     }
     Ok(())
@@ -313,7 +311,7 @@ fn validate_folder<'a>(folder: &'a str, field: &str) -> ApiResult<&'a str> {
         || destination::traverses(folder)
         || destination::folder_name(folder).trim().is_empty()
     {
-        return Err(bad_request(&format!(
+        return Err(ApiError::bad_request(format!(
             "{field} must name a remote folder without path traversal segments"
         )));
     }
@@ -330,7 +328,7 @@ fn validate_root(root: Option<String>, files: &[DownloadFile]) -> ApiResult<Opti
         .iter()
         .any(|file| destination::relative_to(root, &file.filename).is_none())
     {
-        return Err(bad_request("Every file must be below root"));
+        return Err(ApiError::bad_request("Every file must be below root"));
     }
     Ok(Some(root.to_owned()))
 }
@@ -452,7 +450,7 @@ async fn create_batch(
         .as_deref()
         .is_some_and(|dest| dest.trim().is_empty() || !destination::relative(dest))
     {
-        return Err(bad_request(
+        return Err(ApiError::bad_request(
             "destination must be a relative path without path traversal segments",
         ));
     }
@@ -497,11 +495,10 @@ async fn create_batch(
 
 async fn get_batch(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(transfers): State<crate::transfers::TransferService>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Batch>> {
-    app.services
-        .transfers
+    transfers
         .batch(canonical_id(&id)?)
         .await?
         .map(Json)
@@ -511,6 +508,7 @@ async fn get_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn enqueue_validation_and_status() {
@@ -535,7 +533,7 @@ mod tests {
         assert_eq!(enqueue_status(2, 0), StatusCode::CREATED);
         assert_eq!(enqueue_status(1, 1), StatusCode::MULTI_STATUS);
         assert_eq!(enqueue_status(0, 2), StatusCode::OK);
-        assert!(matches!(canonical_id("x"), Err(ApiError::NotFound(_))));
+        assert_matches!(canonical_id("x"), Err(ApiError::NotFound(_)));
     }
 
     #[test]

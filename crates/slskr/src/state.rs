@@ -14,24 +14,12 @@ use crate::realtime::EventBus;
 /// Minimum time between two `state` events (at most four a second).
 pub const STATE_EVENT_INTERVAL: Duration = Duration::from_millis(250);
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct StateStore {
     sender: watch::Sender<State>,
 }
 
-impl Default for StateStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl StateStore {
-    pub fn new() -> Self {
-        Self {
-            sender: watch::channel(State::default()).0,
-        }
-    }
-
     pub fn get(&self) -> State {
         self.sender.borrow().clone()
     }

@@ -1,5 +1,6 @@
 //! SQLite database wrapper with ordered, transactional migrations.
 
+use crate::sync::Locked as _;
 use std::{
     panic::Location,
     path::{Path, PathBuf},
@@ -156,10 +157,7 @@ impl Database {
         let called = Instant::now();
         async move {
             tokio::task::spawn_blocking(move || {
-                let mut slot = inner
-                    .connection
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = inner.connection.locked();
                 let started = Instant::now();
                 let result = f(&mut slot.connection).map_err(anyhow::Error::from);
                 let (wait, run) = (started - called, started.elapsed());

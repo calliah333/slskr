@@ -10,10 +10,11 @@ pub mod ip;
 pub mod limit;
 pub mod session;
 
+use crate::sync::Shared as _;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts, Request, State};
@@ -384,7 +385,7 @@ impl From<LoginError> for crate::http::ApiError {
                 ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             }
             LoginError::Unauthorized => ApiError::Unauthorized,
-            LoginError::CrossSite => ApiError::Forbidden("Cross-site request refused".into()),
+            LoginError::CrossSite => ApiError::forbidden("Cross-site request refused"),
             LoginError::Limited(_) => {
                 ApiError::Status(StatusCode::TOO_MANY_REQUESTS, error.to_string())
             }
@@ -492,7 +493,7 @@ pub fn remote_addr(parts: &Parts) -> SocketAddr {
 pub struct RemoteAddr(pub SocketAddr);
 
 impl<S: Send + Sync> FromRequestParts<S> for RemoteAddr {
-    type Rejection = std::convert::Infallible;
+    type Rejection = !;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
         Ok(Self(remote_addr(parts)))
@@ -657,11 +658,7 @@ impl Auth {
     /// restart.
     pub fn update(&self, config: &AuthConfig) {
         let changed = {
-            let mut credentials = self
-                .inner
-                .credentials
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut credentials = self.inner.credentials.writing();
             let changed = credentials.username != config.username
                 || credentials.password != config.password
                 || credentials.password_hash != config.password_hash;
@@ -687,11 +684,7 @@ impl Auth {
         key: &str,
         remote: IpAddr,
     ) -> Result<Principal, ApiKeyError> {
-        let credentials = self
-            .inner
-            .credentials
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let credentials = self.inner.credentials.reading();
         let candidate = sha256(key.as_bytes());
 
         let record = credentials
@@ -817,11 +810,7 @@ impl Auth {
     /// not match, so timing does not reveal the username.
     pub fn check_credentials(&self, username: &str, password: &str) -> bool {
         let (expected_username, plain, hash) = {
-            let credentials = self
-                .inner
-                .credentials
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
+            let credentials = self.inner.credentials.reading();
             (
                 credentials.username.clone(),
                 credentials.password.clone(),
@@ -857,12 +846,7 @@ impl Auth {
             ));
         }
 
-        let configured = self
-            .inner
-            .credentials
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .login_configured();
+        let configured = self.inner.credentials.reading().login_configured();
         if !configured {
             tracing::error!(
                 "Authentication is misconfigured; when enabled, username and password must be at least one character. Login is disabled."

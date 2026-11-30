@@ -163,7 +163,7 @@ async fn assemble(
     .context("opening sessions database")?;
     let auth =
         Auth::new(config::auth_config(&current), sessions).with_url_base(&startup.web.url_base);
-    let state = StateStore::new();
+    let state = StateStore::default();
     let concurrency = startup.search.incoming_concurrency.try_into()?;
     let resolvers = Arc::new(AppResolvers::new(concurrency));
     let client = soulseek::SoulseekClient::new(config::client_options(startup)?, resolvers.clone());
@@ -429,7 +429,7 @@ mod tests {
             .filter_map(|line| {
                 let cells: Vec<&str> = line.split('|').map(str::trim).collect();
                 let method = *cells.get(1)?;
-                let path = cells.get(2)?.strip_prefix('`')?.strip_suffix('`')?;
+                let path = cells.get(2)?.strip_circumfix('`', '`')?;
                 (!method.is_empty()
                     && method.bytes().all(|b| b.is_ascii_uppercase())
                     && path.starts_with("/api"))

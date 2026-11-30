@@ -77,8 +77,8 @@ async fn remove(
     let root = root_path(&state.options.get(), &root)?;
     let relative = relative_path(&query.path)?;
     if relative.as_os_str().is_empty() {
-        return Err(ApiError::Forbidden(
-            "Operation on the root directory is not permitted".into(),
+        return Err(ApiError::forbidden(
+            "Operation on the root directory is not permitted",
         ));
     }
     blocking(move || {
@@ -89,8 +89,8 @@ async fn remove(
         } else if metadata.is_dir() {
             fs::remove_dir_all(path).map_err(map_io)
         } else {
-            Err(ApiError::BadRequest(
-                "Path is neither a file nor a directory".into(),
+            Err(ApiError::bad_request(
+                "Path is neither a file nor a directory",
             ))
         }
     })
@@ -116,8 +116,8 @@ fn relative_path(path: &str) -> ApiResult<PathBuf> {
         .components()
         .any(|c| !matches!(c, Component::Normal(_)))
     {
-        return Err(ApiError::BadRequest(
-            "path must be relative, without . or .. components".into(),
+        return Err(ApiError::bad_request(
+            "path must be relative, without . or .. components",
         ));
     }
     Ok(path.to_path_buf())
@@ -127,15 +127,13 @@ fn confined(root: &FsPath, relative: &FsPath, allow_root: bool) -> ApiResult<Pat
     let canonical_root = root.canonicalize().map_err(map_io)?;
     let joined = canonical_root.join(relative);
     if !allow_root && joined == canonical_root {
-        return Err(ApiError::Forbidden(
-            "Operation on the root directory is not permitted".into(),
+        return Err(ApiError::forbidden(
+            "Operation on the root directory is not permitted",
         ));
     }
     let canonical = joined.canonicalize().map_err(map_io)?;
     if !canonical.starts_with(&canonical_root) || (!allow_root && canonical == canonical_root) {
-        return Err(ApiError::Forbidden(
-            "Path escapes the configured directory".into(),
-        ));
+        return Err(ApiError::forbidden("Path escapes the configured directory"));
     }
     Ok(canonical)
 }
@@ -143,7 +141,7 @@ fn confined(root: &FsPath, relative: &FsPath, allow_root: bool) -> ApiResult<Pat
 fn map_io(error: io::Error) -> ApiError {
     match error.kind() {
         io::ErrorKind::NotFound => ApiError::not_found(),
-        io::ErrorKind::PermissionDenied => ApiError::Forbidden("Access denied".into()),
+        io::ErrorKind::PermissionDenied => ApiError::forbidden("Access denied"),
         _ => ApiError::Internal(error.into()),
     }
 }
