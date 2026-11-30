@@ -7,7 +7,7 @@ default-members = ["crates/soulseek", "crates/slskr-types", "crates/slskr"]
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-rust-version = "1.89"
+rust-version = "1.100"
 
 [workspace.dependencies]
 soulseek = { path = "crates/soulseek" }
@@ -56,3 +56,9 @@ opt-level = 3
 
 [profile.release.package.miniz_oxide]
 opt-level = 3
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.cargo]
+unused_dependencies = "warn"

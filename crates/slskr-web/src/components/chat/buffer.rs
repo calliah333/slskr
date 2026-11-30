@@ -567,6 +567,7 @@ pub(crate) fn focus_later(id: &'static str) {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use std::assert_matches;
 
     fn message(key: &str, nick: &str, minute: u32) -> Entry {
         Entry::message(
@@ -609,9 +610,9 @@ mod tests {
         );
         assert_eq!(parse_command("/query bob"), Command::Query("bob".into()));
         assert_eq!(parse_command("/part"), Command::Part);
-        assert!(matches!(parse_command("/me waves"), Command::Invalid(_)));
-        assert!(matches!(parse_command("/nope"), Command::Invalid(_)));
-        assert!(matches!(parse_command("/msg bob"), Command::Invalid(_)));
+        assert_matches!(parse_command("/me waves"), Command::Invalid(_));
+        assert_matches!(parse_command("/nope"), Command::Invalid(_));
+        assert_matches!(parse_command("/msg bob"), Command::Invalid(_));
     }
 
     #[test]
