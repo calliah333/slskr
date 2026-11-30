@@ -99,7 +99,7 @@ searches and retention.
 slskr.toml          configuration file (optional, hand-edited)
 settings.json       settings changed from the web UI (written by the daemon, 0600)
 db/                 events.db, transfers.db, search.db, messaging.db, sessions.db, shares-cache.json
-logs/               slskr-YYYYMMDD.log (pruned by retention.logs)
+logs/               slskr-YYYYMMDD.log, one per UTC day (pruned by retention.logs)
 downloads/          default downloads.directory
 incomplete/         default downloads.incomplete_directory
 ```

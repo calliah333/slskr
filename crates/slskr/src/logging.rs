@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::{extract::State, response::IntoResponse};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use slskr_types::{
     config::Config,
     logs::{LogFile, LogRecord},
@@ -157,24 +157,61 @@ impl<S: Subscriber> Layer<S> for BufferLayer {
     }
 }
 
-struct FileWriter(Mutex<File>);
-struct LockedFile<'a>(MutexGuard<'a, File>);
+/// Appends to `slskr-YYYYMMDD.log`, moving to a new file when the UTC date changes, so
+/// each file holds one day and `retention.logs` can delete old days of a long run.
+struct FileWriter {
+    dir: PathBuf,
+    current: Mutex<DayFile>,
+}
+
+struct DayFile {
+    day: NaiveDate,
+    file: File,
+}
+
+struct LockedFile<'a>(MutexGuard<'a, DayFile>);
+
+impl FileWriter {
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        let day = Utc::now().date_naive();
+        let file = open_day(&dir, day)?;
+        Ok(Self {
+            dir,
+            current: Mutex::new(DayFile { day, file }),
+        })
+    }
+}
+
+fn open_day(dir: &std::path::Path, day: NaiveDate) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("slskr-{}.log", day.format("%Y%m%d"))))
+}
 
 impl<'a> MakeWriter<'a> for FileWriter {
     type Writer = LockedFile<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        LockedFile(lock(&self.0))
+        let mut current = lock(&self.current);
+        let today = Utc::now().date_naive();
+        if current.day != today {
+            // Keep writing to the old file if the new one cannot be opened.
+            if let Ok(file) = open_day(&self.dir, today) {
+                *current = DayFile { day: today, file };
+            }
+        }
+        LockedFile(current)
     }
 }
 
 impl Write for LockedFile<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(bytes)
+        self.0.file.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.0.file.flush()
     }
 }
 
@@ -183,14 +220,9 @@ pub fn init(options: &Config, paths: &Paths, bus: EventBus) -> anyhow::Result<Lo
     let buffer = LogBuffer::new(bus);
     let file = if options.logging.file {
         std::fs::create_dir_all(&paths.logs_dir)?;
-        let path = paths
-            .logs_dir
-            .join(format!("slskr-{}.log", Utc::now().format("%Y%m%d")));
         Some(
             tracing_subscriber::fmt::layer()
-                .with_writer(FileWriter(Mutex::new(
-                    OpenOptions::new().create(true).append(true).open(path)?,
-                )))
+                .with_writer(FileWriter::open(paths.logs_dir.clone())?)
                 .with_ansi(false),
         )
     } else {
@@ -378,4 +410,23 @@ fn safe_log_path(root: &std::path::Path, filename: &str) -> ApiResult<PathBuf> {
         return Err(ApiError::Forbidden("Log path escapes log directory".into()));
     }
     Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_writer_moves_to_a_new_file_when_the_day_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = FileWriter::open(dir.path().to_path_buf()).unwrap();
+        let yesterday = Utc::now().date_naive().pred_opt().unwrap();
+        lock(&writer.current).day = yesterday;
+        writer.make_writer().write_all(b"today\n").unwrap();
+        let today = dir
+            .path()
+            .join(format!("slskr-{}.log", Utc::now().format("%Y%m%d")));
+        assert_eq!(std::fs::read_to_string(today).unwrap(), "today\n");
+        assert_eq!(lock(&writer.current).day, Utc::now().date_naive());
+    }
 }
