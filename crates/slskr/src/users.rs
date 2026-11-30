@@ -205,17 +205,12 @@ impl UserService {
             Event::Connected | Event::Disconnected { .. } => self.cache.writing().reset_session(),
             Event::UserStatusChanged(status) => {
                 let value = convert_status(&status);
-                self.cache
-                    .write()
-                    .unwrap()
-                    .status
-                    .insert(status.username, value);
+                self.cache.writing().status.insert(status.username, value);
             }
             Event::UserStatisticsChanged(statistics) => {
                 let value = convert_statistics(&statistics);
                 self.cache
-                    .write()
-                    .unwrap()
+                    .writing()
                     .statistics
                     .insert(statistics.username, value);
             }
@@ -633,7 +628,7 @@ mod tests {
     #[test]
     fn dropped_browse_clears_only_the_matching_active_request() {
         let cache = RwLock::new(Cache::default());
-        cache.write().unwrap().browses.insert(
+        cache.writing().browses.insert(
             "peer".into(),
             Browse {
                 id: 2,
@@ -647,14 +642,14 @@ mod tests {
             id: 1,
             completed: false,
         });
-        assert!(cache.read().unwrap().browses.contains_key("peer"));
+        assert!(cache.reading().browses.contains_key("peer"));
         drop(ActiveBrowse {
             cache: &cache,
             username: "peer",
             id: 2,
             completed: false,
         });
-        assert!(cache.read().unwrap().browses.is_empty());
+        assert!(cache.reading().browses.is_empty());
     }
 
     #[test]

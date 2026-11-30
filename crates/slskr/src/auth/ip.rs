@@ -2,7 +2,7 @@
 //! accepting the formats of NetTools' `IPAddressRange.Parse` used by slskd.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 /// An inclusive range of addresses of one family.
@@ -36,8 +36,8 @@ impl IpRange {
                         Ok(_) => return Err(format!("invalid IPv4 prefix length '{suffix}'")),
                         Err(_) => mask_prefix(suffix)?,
                     };
-                    let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
-                    let start = u32::from(v4) & mask;
+                    let mask = u32::MAX.unbounded_shl(32 - prefix);
+                    let start = v4.to_bits() & mask;
                     Ok(Self::V4 {
                         start,
                         end: start | !mask,
@@ -48,8 +48,8 @@ impl IpRange {
                         Ok(prefix) if prefix <= 128 => prefix,
                         _ => return Err(format!("invalid IPv6 prefix length '{suffix}'")),
                     };
-                    let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
-                    let start = u128::from(v6) & mask;
+                    let mask = u128::MAX.unbounded_shl(128 - prefix);
+                    let start = v6.to_bits() & mask;
                     Ok(Self::V6 {
                         start,
                         end: start | !mask,
@@ -63,14 +63,14 @@ impl IpRange {
             let last = last.trim();
 
             return match (first, last.parse::<IpAddr>()) {
-                (IpAddr::V4(a), Ok(IpAddr::V4(b))) => ordered_v4(u32::from(a), u32::from(b)),
-                (IpAddr::V6(a), Ok(IpAddr::V6(b))) => ordered_v6(u128::from(a), u128::from(b)),
+                (IpAddr::V4(a), Ok(IpAddr::V4(b))) => ordered_v4(a.to_bits(), b.to_bits()),
+                (IpAddr::V6(a), Ok(IpAddr::V6(b))) => ordered_v6(a.to_bits(), b.to_bits()),
                 (IpAddr::V4(a), Err(_)) => {
                     let octet: u8 = last
                         .parse()
                         .map_err(|_| format!("invalid range end '{last}'"))?;
                     let [x, y, z, _] = a.octets();
-                    ordered_v4(u32::from(a), u32::from_be_bytes([x, y, z, octet]))
+                    ordered_v4(a.to_bits(), u32::from_be_bytes([x, y, z, octet]))
                 }
                 _ => Err(format!("address family mismatch in range '{input}'")),
             };
@@ -78,11 +78,11 @@ impl IpRange {
 
         Ok(match parse_addr(input)? {
             IpAddr::V4(v4) => {
-                let v = u32::from(v4);
+                let v = v4.to_bits();
                 Self::V4 { start: v, end: v }
             }
             IpAddr::V6(v6) => {
-                let v = u128::from(v6);
+                let v = v6.to_bits();
                 Self::V6 { start: v, end: v }
             }
         })
@@ -105,8 +105,8 @@ impl IpRange {
     /// True when `ip` lies in the range. IPv4-mapped IPv6 callers are matched as IPv4.
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self, ip.to_canonical()) {
-            (Self::V4 { start, end }, IpAddr::V4(v4)) => (*start..=*end).contains(&u32::from(v4)),
-            (Self::V6 { start, end }, IpAddr::V6(v6)) => (*start..=*end).contains(&u128::from(v6)),
+            (Self::V4 { start, end }, IpAddr::V4(v4)) => (*start..=*end).contains(&v4.to_bits()),
+            (Self::V6 { start, end }, IpAddr::V6(v6)) => (*start..=*end).contains(&v6.to_bits()),
             _ => false,
         }
     }
@@ -127,16 +127,16 @@ impl fmt::Display for IpRange {
                 write!(
                     f,
                     "{}-{}",
-                    std::net::Ipv4Addr::from(start),
-                    std::net::Ipv4Addr::from(end)
+                    Ipv4Addr::from_bits(start),
+                    Ipv4Addr::from_bits(end)
                 )
             }
             Self::V6 { start, end } => {
                 write!(
                     f,
                     "{}-{}",
-                    std::net::Ipv6Addr::from(start),
-                    std::net::Ipv6Addr::from(end)
+                    Ipv6Addr::from_bits(start),
+                    Ipv6Addr::from_bits(end)
                 )
             }
         }
@@ -158,10 +158,10 @@ fn parse_addr(s: &str) -> Result<IpAddr, String> {
 }
 
 fn mask_prefix(mask: &str) -> Result<u32, String> {
-    let m = u32::from(
-        mask.parse::<std::net::Ipv4Addr>()
-            .map_err(|_| format!("invalid netmask '{mask}'"))?,
-    );
+    let m = mask
+        .parse::<Ipv4Addr>()
+        .map_err(|_| format!("invalid netmask '{mask}'"))?
+        .to_bits();
 
     if m.leading_ones() + m.trailing_zeros() != 32 {
         return Err(format!("netmask '{mask}' is not contiguous"));

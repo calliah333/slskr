@@ -23,7 +23,7 @@ const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 /// tables (SQLite's recommendation for `analysis_limit`).
 const ANALYSIS_LIMIT: i64 = 400;
 /// How often a writer connection refreshes planner statistics and returns free pages.
-const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_hours(6);
 /// `auto_vacuum = INCREMENTAL`.
 const INCREMENTAL: i64 = 2;
 

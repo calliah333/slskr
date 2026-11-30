@@ -28,11 +28,11 @@ use crate::db::Database;
 /// Name of the session cookie.
 pub const COOKIE_NAME: &str = "slskr_session";
 /// Minimum time between two expiry refreshes of one session.
-pub const REFRESH_INTERVAL: Duration = Duration::from_secs(3_600);
+pub const REFRESH_INTERVAL: Duration = Duration::from_hours(1);
 /// How often expired sessions are removed.
-pub const PRUNE_INTERVAL: Duration = Duration::from_secs(3_600);
+pub const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
 /// Default session lifetime (`web.session_ttl`).
-pub const DEFAULT_TTL: Duration = Duration::from_secs(30 * 86_400);
+pub const DEFAULT_TTL: Duration = Duration::from_hours(30 * 24);
 
 const TOKEN_BYTES: usize = 32;
 
@@ -279,14 +279,7 @@ impl SessionStore {
                          FROM sessions",
                     )?;
                     let rows = statement.query_map([], |row| {
-                        Ok((
-                            row.get::<_, Vec<u8>>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, String>(5)?,
-                        ))
+                        <(Vec<u8>, String, String, String, String, String)>::try_from(row)
                     })?;
                     for row in rows {
                         let (hash, username, role, created, expires, seen) = row?;
@@ -522,7 +515,7 @@ impl SessionStore {
 mod tests {
     use super::*;
 
-    const TTL: Duration = Duration::from_secs(30 * 86_400);
+    const TTL: Duration = Duration::from_hours(30 * 24);
 
     fn hours(n: i64) -> SignedDuration {
         SignedDuration::from_hours(n)
@@ -563,7 +556,7 @@ mod tests {
 
     #[tokio::test]
     async fn expiry_and_sliding_refresh() {
-        let store = SessionStore::memory(Duration::from_secs(10 * 3_600));
+        let store = SessionStore::memory(Duration::from_hours(10));
         let start = Timestamp::now();
         let token = store
             .create_at("admin", Role::Administrator, start)
@@ -592,7 +585,7 @@ mod tests {
 
     #[tokio::test]
     async fn prune_removes_only_expired() {
-        let store = SessionStore::memory(Duration::from_secs(3_600));
+        let store = SessionStore::memory(Duration::from_hours(1));
         let start = Timestamp::now();
         let old = store
             .create_at("a", Role::Administrator, start)
@@ -656,7 +649,7 @@ mod tests {
     async fn expired_sessions_are_not_loaded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.db");
-        let store = SessionStore::open(&path, Duration::from_secs(300), "a", "b")
+        let store = SessionStore::open(&path, Duration::from_mins(5), "a", "b")
             .await
             .unwrap();
         let token = store
@@ -665,7 +658,7 @@ mod tests {
             .unwrap();
         store.flush().await.unwrap();
         drop(store);
-        let store = SessionStore::open(&path, Duration::from_secs(300), "a", "b")
+        let store = SessionStore::open(&path, Duration::from_mins(5), "a", "b")
             .await
             .unwrap();
         assert!(store.lookup(&token).is_none());

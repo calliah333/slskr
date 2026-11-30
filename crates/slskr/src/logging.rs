@@ -248,12 +248,8 @@ pub(crate) fn start_retention(core: &crate::app::Core) {
     let dir = core.paths.logs_dir.clone();
     let shutdown = core.shutdown.clone();
     tokio::spawn(async move {
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(3600));
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = timer.tick() => {}
-            }
+        let mut timer = tokio::time::interval(std::time::Duration::from_hours(1));
+        while shutdown.run_until_cancelled(timer.tick()).await.is_some() {
             let Some(age) = options.get().retention.logs else {
                 continue;
             };

@@ -196,7 +196,7 @@ impl Default for WebConfig {
             username: "admin".to_owned(),
             password: String::new(),
             auth: true,
-            session_ttl: Duration::from_secs(30 * 86_400),
+            session_ttl: Duration::from_hours(30 * 24),
             log_requests: false,
             api_keys: Vec::new(),
             password_hash: String::new(),
@@ -287,7 +287,7 @@ impl Default for DownloadsConfig {
             speed_limit: 0,
             retry_attempts: 3,
             retry_delay: Duration::from_secs(5),
-            retry_max_delay: Duration::from_secs(300),
+            retry_max_delay: Duration::from_mins(5),
             resume: true,
             on_conflict: OnConflict::Rename,
             subdirectory: "${SOURCE_DIRECTORY}".to_owned(),
@@ -512,7 +512,7 @@ pub struct RetentionConfig {
 impl Default for RetentionConfig {
     fn default() -> Self {
         Self {
-            searches: Some(Duration::from_secs(7 * 86_400)),
+            searches: Some(Duration::from_hours(7 * 24)),
             uploads_succeeded: None,
             uploads_errored: None,
             uploads_cancelled: None,
@@ -521,7 +521,7 @@ impl Default for RetentionConfig {
             downloads_errored: None,
             downloads_cancelled: None,
             downloads_failed: None,
-            logs: Some(Duration::from_secs(30 * 86_400)),
+            logs: Some(Duration::from_hours(30 * 24)),
         }
     }
 }
@@ -593,7 +593,7 @@ impl Default for MetricsConfig {
 /// Human readable durations: one or more `<integer><unit>` terms, units `ms`, `s`, `m`, `h`,
 /// `d` and `w` (e.g. `"90s"`, `"1h30m"`, `"7d"`).
 pub mod duration {
-    use std::time::Duration;
+    use std::{fmt, time::Duration};
 
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -646,23 +646,28 @@ pub mod duration {
     }
 
     pub fn format(duration: Duration) -> String {
-        let mut millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        if millis == 0 {
-            return "0s".to_owned();
-        }
-        let mut text = String::new();
-        for (unit, size) in UNITS {
-            if millis >= size {
-                text.push_str(&(millis / size).to_string());
-                text.push_str(unit);
-                millis %= size;
+        display(duration).to_string()
+    }
+
+    /// Writes `duration` as e.g. `1h30m`, or `0s` when it is zero.
+    pub fn display(duration: Duration) -> impl fmt::Display {
+        fmt::from_fn(move |f| {
+            let mut millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+            if millis == 0 {
+                return f.write_str("0s");
             }
-        }
-        text
+            for (unit, size) in UNITS {
+                if millis >= size {
+                    write!(f, "{}{unit}", millis / size)?;
+                    millis %= size;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub fn serialize<S: Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format(*value))
+        serializer.collect_str(&display(*value))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
@@ -679,7 +684,10 @@ pub mod duration {
             value: &Option<Duration>,
             serializer: S,
         ) -> Result<S::Ok, S::Error> {
-            serializer.serialize_str(&value.map(super::format).unwrap_or_default())
+            match value {
+                Some(value) => super::serialize(value, serializer),
+                None => serializer.serialize_str(""),
+            }
         }
 
         pub fn deserialize<'de, D: Deserializer<'de>>(

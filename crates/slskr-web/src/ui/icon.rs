@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn icons_are_sorted_and_aliases_resolve() {
-        assert!(ICONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(ICONS.is_sorted_by(|a, b| a.0 < b.0));
         for (alias, real) in ALIASES {
             assert!(icon_markup(real).is_some(), "{alias} -> {real}");
         }

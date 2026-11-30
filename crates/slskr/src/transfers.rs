@@ -269,7 +269,7 @@ impl TransferService {
             let mut options = service.0.core.options.subscribe();
             let mut blacklist = options.borrow().blacklist.clone();
             let mut progress = tokio::time::interval(Duration::from_millis(250));
-            let mut retention = tokio::time::interval(Duration::from_secs(60));
+            let mut retention = tokio::time::interval(Duration::from_mins(1));
             progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {

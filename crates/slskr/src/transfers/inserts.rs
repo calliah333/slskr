@@ -97,15 +97,18 @@ mod tests {
             .await
             .unwrap();
         let service = app.services.transfers.clone();
-        let stores = (0..300).map(|n| {
-            let service = service.clone();
-            tokio::spawn(async move {
-                let t = new_transfer(TransferDirection::Upload, "peer", format!("f{n}"), 1, None);
-                service.store_upload(t).await
+        let stores: tokio::task::JoinSet<_> = (0..300)
+            .map(|n| {
+                let service = service.clone();
+                async move {
+                    let t =
+                        new_transfer(TransferDirection::Upload, "peer", format!("f{n}"), 1, None);
+                    service.store_upload(t).await
+                }
             })
-        });
-        for store in futures::future::join_all(stores).await {
-            store.unwrap().unwrap();
+            .collect();
+        for store in stores.join_all().await {
+            store.unwrap();
         }
         let rows: i64 = service
             .database()

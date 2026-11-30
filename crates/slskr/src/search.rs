@@ -37,7 +37,7 @@ use crate::{
 
 /// Progress (counts and response batches) is published at most this often per search.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
-const RETENTION_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const RETENTION_INTERVAL: Duration = Duration::from_mins(5);
 /// Most responses already waiting on the channel that are stored in one transaction.
 const RESPONSE_BATCH: usize = 256;
 
@@ -1017,7 +1017,7 @@ mod tests {
             .await
             .unwrap();
 
-        service.prune(Duration::from_secs(5 * 60)).await.unwrap();
+        service.prune(Duration::from_mins(5)).await.unwrap();
         assert_eq!(service.0.list().len(), 2);
         assert!(service.get(&current.id).await.unwrap().state.is_complete());
         assert!(!service.get(&active.id).await.unwrap().state.is_complete());

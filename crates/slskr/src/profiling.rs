@@ -35,7 +35,7 @@ use slskr_types::transfers::{TransferDirection, TransferState};
 use tokio_util::sync::CancellationToken;
 
 /// How often the busiest entries are logged.
-pub const REPORT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+pub const REPORT_INTERVAL: Duration = Duration::from_mins(15);
 /// A database call that runs this long is logged when it ends.
 const SLOW_DB_CALL: Duration = Duration::from_secs(1);
 /// Entries listed per kind in a report.
@@ -482,21 +482,16 @@ pub fn start(shutdown: CancellationToken) {
             REPORT_INTERVAL,
         );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = ticker.tick() => {
-                    let now = Snapshot::take();
-                    let elapsed = since.elapsed();
-                    tracing::info!(
-                        minutes = elapsed.as_secs() / 60,
-                        "profile\n  {}",
-                        report(&before, &now, elapsed)
-                    );
-                    before = now;
-                    since = Instant::now();
-                }
-            }
+        while shutdown.run_until_cancelled(ticker.tick()).await.is_some() {
+            let now = Snapshot::take();
+            let elapsed = since.elapsed();
+            tracing::info!(
+                minutes = elapsed.as_secs() / 60,
+                "profile\n  {}",
+                report(&before, &now, elapsed)
+            );
+            before = now;
+            since = Instant::now();
         }
     });
 }

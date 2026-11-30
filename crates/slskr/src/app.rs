@@ -91,7 +91,7 @@ pub struct AppInner {
 }
 
 /// How often our own statistics are re-read after reporting an upload speed.
-const STATISTICS_REFRESH: Duration = Duration::from_secs(10 * 60);
+const STATISTICS_REFRESH: Duration = Duration::from_mins(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ConnectionDirective {
@@ -313,7 +313,7 @@ impl AppState {
                 delay = if delay.is_zero() {
                     Duration::from_secs(1)
                 } else {
-                    (delay * 2).min(Duration::from_secs(300))
+                    (delay * 2).min(Duration::from_mins(5))
                 };
             } else {
                 delay = Duration::ZERO;
@@ -508,11 +508,7 @@ impl AppState {
 
     async fn watch_options(self, mut receiver: watch::Receiver<Arc<Config>>) {
         let mut previous = receiver.borrow().clone();
-        loop {
-            tokio::select! {
-                _ = self.shutdown.cancelled() => break,
-                change = receiver.changed() => if change.is_err() { break },
-            }
+        while let Some(Ok(())) = self.shutdown.run_until_cancelled(receiver.changed()).await {
             let current = receiver.borrow_and_update().clone();
             self.auth.update(&crate::config::auth_config(&current));
             crate::setup::sync(&self);

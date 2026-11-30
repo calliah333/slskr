@@ -309,7 +309,6 @@ pub fn plural(count: impl ToString, one: &str, many: &str) -> String {
 /// A count in at most four characters for tight spots (tab counts): `9,999`, `22.8k`,
 /// `555k`, `1.2M`.
 pub fn short_count(value: usize) -> String {
-    #[allow(clippy::cast_precision_loss)]
     let n = value as f64;
     match value {
         0..10_000 => group_digits(value),

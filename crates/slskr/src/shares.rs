@@ -313,7 +313,7 @@ impl ShareService {
         let service = self.clone();
         tokio::spawn(async move {
             let mut configured = ScanOptions::new(&options.borrow_and_update());
-            let hour = Duration::from_secs(3600);
+            let hour = Duration::from_hours(1);
             let mut rescan = tokio::time::interval_at(tokio::time::Instant::now() + hour, hour);
             service.announce().await;
             loop {
@@ -696,7 +696,7 @@ fn directory(name: &str, files: &[ShareFile]) -> soulseek::Directory {
 }
 
 fn partial_path(path: &Path) -> PathBuf {
-    path.with_extension("json.tmp")
+    path.with_added_extension("tmp")
 }
 
 fn remove_partial(path: &Path) {
@@ -883,7 +883,7 @@ mod tests {
                     disabled: true,
                     ..AuthConfig::default()
                 },
-                SessionStore::memory(std::time::Duration::from_secs(3_600)),
+                SessionStore::memory(std::time::Duration::from_hours(1)),
             ),
             logs: Default::default(),
             shutdown: CancellationToken::new(),

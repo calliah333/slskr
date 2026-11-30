@@ -180,7 +180,7 @@ mod tests {
         let left: Vec<(String, u32)> = db
             .call(|db| {
                 db.prepare("SELECT username, state FROM transfers ORDER BY rowid")?
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .query_map([], |row| row.try_into())?
                     .collect()
             })
             .await

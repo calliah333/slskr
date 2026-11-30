@@ -1,6 +1,13 @@
 //! Command line, application construction and HTTP server lifetime.
 
-use std::{ffi::OsString, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    ffi::OsString,
+    fs::{File, TryLockError},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -31,6 +38,7 @@ use crate::{
 
 pub async fn run(cli: Cli) -> Result<()> {
     let data_dir = std::path::absolute(cli.data_dir.map_or_else(default_data_dir, Ok)?)?;
+    let lock = lock_data_dir(&data_dir)?;
     let config_file = std::path::absolute(
         cli.config
             .unwrap_or_else(|| data_dir.join(config::FILE_NAME)),
@@ -102,6 +110,8 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
     exit?;
     if app.restart_requested() {
+        // The new process takes the lock over.
+        drop(lock);
         restart()?;
     }
     Ok(())
@@ -311,6 +321,34 @@ pub(crate) fn router(app: &AppState) -> Router {
     router
 }
 
+/// Name of the lock file in the data directory.
+const LOCK_FILE: &str = "slskr.lock";
+
+/// Creates `data_dir` and takes an exclusive lock on its [`LOCK_FILE`], so a second
+/// daemon cannot share the databases and configuration. The lock lasts as long as the
+/// returned file stays open, and the operating system releases it when the process
+/// ends.
+fn lock_data_dir(data_dir: &Path) -> Result<File> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("creating {}", data_dir.display()))?;
+    let path = data_dir.join(LOCK_FILE);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            anyhow::bail!("another slskr is already using {}", data_dir.display())
+        }
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
 fn default_data_dir() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(if cfg!(windows) {
         "LOCALAPPDATA"
@@ -418,6 +456,19 @@ pub(crate) async fn test_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_lock_on_a_data_dir_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_data_dir(dir.path()).unwrap();
+        let error = lock_data_dir(dir.path()).unwrap_err().to_string();
+        assert!(
+            error.starts_with("another slskr is already using"),
+            "{error}"
+        );
+        drop(held);
+        lock_data_dir(dir.path()).unwrap();
+    }
 
     /// `docs/API.md` is the route reference for script authors: it must list exactly the
     /// routes the router serves.

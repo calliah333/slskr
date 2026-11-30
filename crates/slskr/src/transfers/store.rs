@@ -18,7 +18,7 @@ use crate::db::Database;
 
 /// Rows removed from the list are deleted this long after they ended. Their totals stay
 /// in the report rollups.
-pub(super) const PURGE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
+pub(super) const PURGE_AFTER: Duration = Duration::from_hours(30 * 24);
 /// Most rows one [`purge`] deletes (about 40 ms warm on the live database).
 const PURGE_BATCH: i64 = 2000;
 
@@ -550,7 +550,7 @@ pub(super) async fn summary(
             )?
             .query_map(
                 params![direction_name(direction), filter.include_removed],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| row.try_into(),
             )?
             .collect::<rusqlite::Result<_>>()?
         } else {
@@ -558,9 +558,7 @@ pub(super) async fn summary(
             db.prepare_cached(&format!(
                 "SELECT state, COUNT(*), SUM(size) FROM transfer_details {base} GROUP BY state"
             ))?
-            .query_map(named(&params).as_slice(), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
+            .query_map(named(&params).as_slice(), |row| row.try_into())?
             .collect::<rusqlite::Result<_>>()?
         };
         // Several stored bit patterns can mean one state.
@@ -802,7 +800,7 @@ mod tests {
         let rows: Vec<Row> = db
             .call(|db| {
                 db.prepare("SELECT rowid, id, requested_at, enqueued_at, started_at, ended_at, next_attempt_at FROM transfers ORDER BY rowid")?
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)))?
+                    .query_map([], |row| row.try_into())?
                     .collect()
             })
             .await
@@ -1341,13 +1339,7 @@ mod tests {
                         (SELECT SUM(files) FROM transfer_error_hours),
                         (SELECT group_concat(DISTINCT error) FROM transfer_error_hours)",
                     [],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
+                    |row| <(i64, i64, String)>::try_from(row),
                 )
             })
         };
@@ -1415,7 +1407,7 @@ mod tests {
                     "SELECT error, username, SUM(files) FROM transfer_error_hours
                      GROUP BY error, username ORDER BY error, username",
                 )?;
-                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                stmt.query_map([], |row| row.try_into())?
                     .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()
             })
         };
@@ -1516,8 +1508,8 @@ mod tests {
                 let mut stmt = db.prepare(
                     "SELECT error, SUM(files) FROM transfer_error_hours GROUP BY error ORDER BY error",
                 )?;
-                stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
+                stmt.query_map([], |row| row.try_into())?
+                    .collect::<rusqlite::Result<Vec<(String, i64)>>>()
             })
         };
         let old = Database::open(&path, &MIGRATIONS[..before]).unwrap();

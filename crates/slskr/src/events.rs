@@ -42,11 +42,11 @@ const MIGRATIONS: &[&str] = &[
 /// Header of `GET /api/events/history` carrying the number of recorded events.
 const TOTAL_COUNT: HeaderName = HeaderName::from_static("x-total-count");
 /// Events older than this are removed from the history.
-const MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
+const MAX_AGE: Duration = Duration::from_hours(30 * 24);
 /// The history keeps at most this many (the newest) events.
 const MAX_EVENTS: u32 = 10_000;
 /// How often the history is pruned; the first time at startup.
-const PRUNE_INTERVAL: Duration = Duration::from_secs(3_600);
+const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
 /// Most queued events written in one transaction.
 const WRITE_BATCH: usize = 256;
 
@@ -163,12 +163,7 @@ fn page(conn: &Connection, offset: u32, limit: u32) -> rusqlite::Result<(Vec<Eve
         "SELECT id, timestamp, type, data FROM events ORDER BY timestamp DESC LIMIT ?1 OFFSET ?2",
     )?;
     let rows = stmt.query_map(rusqlite::params![limit, offset], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
+        <(String, String, String, Option<String>)>::try_from(row)
     })?;
     let mut events = Vec::new();
     for row in rows {

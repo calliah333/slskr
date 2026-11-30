@@ -39,7 +39,7 @@ pub const LOGIN_FAILURE_DELAY: Duration = Duration::from_millis(500);
 /// Failed sign-ins allowed per address within [`LOGIN_FAILURE_WINDOW`]; after that the
 /// address is refused, even with the right password, until the window ends.
 pub const LOGIN_MAX_FAILURES: u32 = 10;
-pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_mins(15);
 /// Addresses whose failed sign-ins are tracked at once.
 const LOGIN_TRACKED_ADDRESSES: usize = 4096;
 /// Password checks running at once; argon2 is slow on purpose, so a flood of sign-ins
@@ -166,11 +166,8 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    sha256(bytes).iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
 /// Parses a lowercase or uppercase hex SHA-256 digest.

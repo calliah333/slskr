@@ -39,14 +39,14 @@ use tokio::time::Instant;
 const FREE_FAILURES: u32 = 2;
 /// Failures in a row across a user's files, with no success, before the user is held.
 const FREE_USER_FAILURES: u32 = 5;
-const BASE_DELAY: Duration = Duration::from_secs(60);
-const MAX_DELAY: Duration = Duration::from_secs(3600);
+const BASE_DELAY: Duration = Duration::from_mins(1);
+const MAX_DELAY: Duration = Duration::from_hours(1);
 /// A record with no failure for this long is forgotten.
-const FORGET_AFTER: Duration = Duration::from_secs(6 * 3600);
+const FORGET_AFTER: Duration = Duration::from_hours(6);
 /// Peer aborts, with no success for the user since, after which a file can count as looping.
 pub(super) const LOOP_FAILURES: u32 = 20;
 /// How long a file must have been aborted without a success for the user to count as looping.
-pub(super) const LOOP_DURATION: Duration = Duration::from_secs(24 * 3600);
+pub(super) const LOOP_DURATION: Duration = Duration::from_hours(24);
 
 struct Strikes {
     failures: u32,

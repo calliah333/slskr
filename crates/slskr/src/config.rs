@@ -582,12 +582,7 @@ async fn watch_file(inner: Weak<Inner>, shutdown: CancellationToken) {
     let mut observed = None;
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            _ = timer.tick() => {}
-        }
+    while shutdown.run_until_cancelled(timer.tick()).await.is_some() {
         let Some(inner) = inner.upgrade() else { return };
         let mut layers = inner.layers.lock().await;
         let next = read_optional(&inner.path)
@@ -883,7 +878,7 @@ fn validate(c: &Config) -> Result<()> {
         "web.username may not be blank while web.auth is enabled"
     );
     ensure!(
-        (Duration::from_secs(300)..=Duration::from_secs(365 * 86_400)).contains(&web.session_ttl),
+        (Duration::from_mins(5)..=Duration::from_hours(365 * 24)).contains(&web.session_ttl),
         "web.session_ttl must be between 5m and 365d"
     );
     let mut names = HashSet::new();
@@ -998,7 +993,7 @@ fn validate(c: &Config) -> Result<()> {
     ensure!(
         c.retention
             .searches
-            .is_none_or(|age| age >= Duration::from_secs(300)),
+            .is_none_or(|age| age >= Duration::from_mins(5)),
         "retention.searches must be empty or at least 5m"
     );
 
@@ -1853,7 +1848,7 @@ mod tests {
             .unwrap();
         let auth = Auth::new(
             auth_config(&store.get()),
-            SessionStore::memory(Duration::from_secs(3_600)),
+            SessionStore::memory(Duration::from_hours(1)),
         );
         let (token, _) = auth
             .login("admin", "first", std::net::Ipv4Addr::LOCALHOST.into())
@@ -1933,7 +1928,7 @@ mod tests {
 
         let auth = Auth::new(
             auth_config(&store.get()),
-            SessionStore::memory(Duration::from_secs(3_600)),
+            SessionStore::memory(Duration::from_hours(1)),
         );
         let local = "127.0.0.1".parse().unwrap();
         let principal = auth.authenticate_api_key(&created.key, local).unwrap();

@@ -98,6 +98,7 @@ searches and retention.
 ```
 slskr.toml          configuration file (optional, hand-edited)
 settings.json       settings changed from the web UI (written by the daemon, 0600)
+slskr.lock          held locked while a daemon runs; a second daemon on the same directory exits
 db/                 events.db, transfers.db, search.db, messaging.db, sessions.db, shares-cache.json
 logs/               slskr-YYYYMMDD.log, one per UTC day (pruned by retention.logs)
 downloads/          default downloads.directory

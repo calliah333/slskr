@@ -110,7 +110,7 @@ pub fn Events() -> impl IntoView {
                 Err(err) => {
                     error.set(Some(err.to_string()));
                     events.update(|e| {
-                        e.get_or_insert_with(Vec::new);
+                        e.get_or_insert_default();
                     });
                 }
             }

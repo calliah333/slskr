@@ -113,9 +113,8 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
 
 fn etag(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!("\"{hex}\"")
+    // The first 8 bytes as 16 lowercase hex digits.
+    format!("\"{:.16x}\"", Sha256::digest(bytes))
 }
 
 /// The brotli and gzip variants of a file, each kept only when it is enough smaller.

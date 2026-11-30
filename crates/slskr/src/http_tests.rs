@@ -44,7 +44,7 @@ async fn errors_are_json_objects() {
 
 #[derive(Deserialize)]
 struct Payload {
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     count: u32,
 }
 

@@ -43,12 +43,7 @@ impl StateStore {
     pub fn spawn_publisher(&self, bus: EventBus, shutdown: CancellationToken) {
         let mut changes = self.subscribe();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => break,
-                    changed = changes.changed() => if changed.is_err() { break },
-                }
+            while let Some(Ok(())) = shutdown.run_until_cancelled(changes.changed()).await {
                 // Without subscribers only mark the change seen: a new subscriber gets a
                 // snapshot.
                 let event = {
@@ -59,9 +54,9 @@ impl StateStore {
                 if let Some(event) = event {
                     bus.publish(&event);
                 }
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    () = tokio::time::sleep(STATE_EVENT_INTERVAL) => {}
+                let pause = tokio::time::sleep(STATE_EVENT_INTERVAL);
+                if shutdown.run_until_cancelled(pause).await.is_none() {
+                    break;
                 }
             }
         });

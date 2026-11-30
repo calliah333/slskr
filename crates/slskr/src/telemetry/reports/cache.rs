@@ -13,6 +13,7 @@ use axum::{
 };
 
 use super::Window;
+use crate::sync::Locked as _;
 use crate::{app::AppState, auth::Authenticated};
 
 const TTL: Duration = Duration::from_secs(60);
@@ -41,7 +42,7 @@ pub(super) struct ReportCache(Arc<Mutex<HashMap<String, Entry>>>);
 
 impl ReportCache {
     fn entry(&self, key: String) -> Option<Entry> {
-        let mut entries = self.0.lock().expect("report cache lock was poisoned");
+        let mut entries = self.0.locked();
         if let Some(entry) = entries.get(&key) {
             return Some(entry.clone());
         }
