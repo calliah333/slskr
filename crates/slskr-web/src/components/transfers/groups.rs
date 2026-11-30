@@ -411,12 +411,15 @@ fn folder_status(counts: Counts) -> impl IntoView + use<> {
         .into_iter()
         .filter(|&(count, .., label)| count > 0 && (present == 1 || label != "succeeded"))
         .map(|(count, variant, icon, title, label)| {
-            let text = if present == 1 {
-                title.to_owned()
+            // Several states share the narrow column on one line: icon and count, with
+            // the words in the tooltip.
+            if present == 1 {
+                view! { <Badge variant=variant icon=icon text=title.to_owned()/> }
             } else {
-                format!("{} {label}", util::group_digits(count))
-            };
-            view! { <Badge variant=variant icon=icon text=text/> }
+                let count = util::group_digits(count);
+                let title = format!("{count} {label}");
+                view! { <Badge variant=variant icon=icon text=count title=title/> }
+            }
         })
         .collect_view();
     view! { <div class="cluster transfer-dir__status">{badges}</div> }
