@@ -1719,7 +1719,9 @@ fn peer_aborted(prior: TransferState, result: &soulseek::Result<PathBuf>) -> boo
 
 /// Whether the peer refused an upload as "Cancelled": it no longer has that download.
 fn peer_dropped(result: &soulseek::Result<PathBuf>) -> bool {
-    matches!(result, Err(Error::TransferRejected(reason)) if reason.eq_ignore_ascii_case("Cancelled"))
+    // The client words it "Transfer rejected: <reason>" (`client::transfers::rejected`).
+    matches!(result, Err(Error::TransferRejected(message))
+        if message.strip_prefix("Transfer rejected: ").is_some_and(|reason| reason.eq_ignore_ascii_case("Cancelled")))
 }
 
 /// The error of a queued upload cancelled because the peer refused others as no longer
@@ -1840,10 +1842,16 @@ mod tests {
         };
 
         // Five refusals hold the user; the queued file shows when the hold ends.
-        let refused = Err(Error::TransferRejected("Cancelled".into()));
-        assert!(peer_dropped(&refused));
+        // As `soulseek::client::transfers::rejected` words a peer's refusal.
+        let refused = |reason: &str| {
+            Err(Error::TransferRejected(format!(
+                "Transfer rejected: {reason}"
+            )))
+        };
+        assert!(peer_dropped(&refused("Cancelled")));
+        assert!(!peer_dropped(&refused("Queued")));
         assert!(!peer_dropped(&Err(Error::TransferRejected(
-            "Queued".into()
+            "Cancelled".into()
         ))));
         for n in 0..5 {
             let mut t = upload(&format!("gone{n}"));
