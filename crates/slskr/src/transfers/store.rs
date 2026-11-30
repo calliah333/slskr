@@ -19,6 +19,8 @@ use crate::db::Database;
 /// Rows removed from the list are deleted this long after they ended. Their totals stay
 /// in the report rollups.
 pub(super) const PURGE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Most rows one [`purge`] deletes (about 40 ms warm on the live database).
+const PURGE_BATCH: i64 = 2000;
 
 pub(crate) const MIGRATIONS: &[&str] = &[
     r#"
@@ -412,9 +414,13 @@ pub(super) async fn initialize(db: &Database) -> anyhow::Result<Recovered> {
                 WHERE direction = 'Download' AND (state & 16) = 0",
             [timestamp(now)],
         )?;
+        // Only finished rows have a start left (the requeue above cleared the rest), and
+        // they ended after they started: bounding `ended_at` lets this read the last week
+        // from `ix_transfers_recent` instead of scanning the whole table at startup.
         let history = {
             let mut stmt = tx.prepare("SELECT username, started_at, size, state FROM transfers
-                WHERE direction = 'Upload' AND started_at >= ?1")?;
+                WHERE direction = 'Upload' AND (state & 16) != 0
+                    AND ended_at >= ?1 AND started_at >= ?1")?;
             stmt.query_map([timestamp(now - chrono::TimeDelta::days(7))], |row| Ok(Started {
                 username: row.get(0)?,
                 started_at: date(row, 1)?.ok_or(rusqlite::Error::InvalidQuery)?,
@@ -726,11 +732,17 @@ pub(super) async fn purge(db: &Database) -> anyhow::Result<usize> {
         let tx = db.transaction()?;
         tx.prepare_cached("UPDATE transfers SET removed = 2 WHERE removed AND ended_at < ?1")?
             .execute([timestamp(cutoff)])?;
-        // `removed AND` lets the planner use `ix_transfers_removed` (it does not infer
-        // `removed` from `removed = 2`); without it, every minute scans the whole table.
+        // `removed AND ended_at < ?1` keeps both statements to a range of
+        // `ix_transfers_removed` (the planner does not infer `removed` from `removed = 2`);
+        // without the bound, every minute reads every removed row. At most
+        // `PURGE_BATCH` rows go per call, so a large clear-out ages out over a few
+        // minutes instead of holding the writer for seconds; the rest stay marked.
         let deleted = tx
-            .prepare_cached("DELETE FROM transfers WHERE removed AND removed = 2")?
-            .execute([])?;
+            .prepare_cached(
+                "DELETE FROM transfers WHERE rowid IN (SELECT rowid FROM transfers
+                WHERE removed AND ended_at < ?1 AND removed = 2 LIMIT ?2)",
+            )?
+            .execute(params![timestamp(cutoff), PURGE_BATCH])?;
         tx.commit()?;
         Ok(deleted)
     })
@@ -947,7 +959,7 @@ mod tests {
                     [key(&removed)],
                 )?;
                 db.execute(
-                    "UPDATE transfers SET state = 48, started_at = ?2 WHERE id = ?1",
+                    "UPDATE transfers SET state = 48, started_at = ?2, ended_at = ?2 WHERE id = ?1",
                     params![key(&done), timestamp(Utc::now())],
                 )?;
                 Ok(())
