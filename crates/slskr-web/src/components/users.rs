@@ -97,7 +97,7 @@ pub fn Users() -> impl IntoView {
                     <Card><Loading label=format!("Looking up {name}…") show_label=true/></Card>
                 }.into_any(),
                 Lookup::Failed(name, message) => view! {
-                    <Alert variant="danger" title=format!("Could not look up {name}") class="users-error">
+                    <Alert variant="danger" title=format!("Could not look up {name}")>
                         <p>{message}</p>
                         <div class="users-error__actions">
                             <Button size="sm" icon="rotate-cw" text="Try again" on_click=Callback::new(move |_| load(name.clone()))/>

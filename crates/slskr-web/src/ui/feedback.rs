@@ -66,8 +66,8 @@ pub fn Alert(
 
 /// A small pill: `<span class="badge badge--{variant}">`.
 ///
-/// `variant`: `"neutral"` (default, slate), `"primary"`/`"blue"`, `"success"`/`"green"`,
-/// `"warning"`/`"amber"`, `"danger"`/`"red"`, `"purple"`, `"outline"`, `"solid"`.
+/// `variant`: `"neutral"` (default, slate), `"primary"`, `"success"`, `"warning"`/`"amber"`,
+/// `"danger"`, `"purple"`, `"outline"`.
 #[component]
 pub fn Badge(
     #[prop(optional)] variant: Option<&'static str>,
@@ -120,27 +120,21 @@ pub fn Loading(
 
 /// A thin progress bar: `<div class="progress" role="progressbar">`.
 ///
-/// `value: None` renders an indeterminate bar. `variant`: `"success"`, `"warning"`,
-/// `"danger"`. `large` makes it 10px tall.
+/// `value: None` renders an indeterminate bar.
 #[component]
 pub fn Progress(
     #[prop(into, optional)] value: Option<Signal<f64>>,
     /// The value of a full bar (default 100).
     #[prop(optional)]
     total: f64,
-    #[prop(into, optional)] variant: Option<Signal<&'static str>>,
-    #[prop(optional)] large: bool,
     #[prop(into, optional)] label: Option<String>,
     #[prop(into, optional)] class: Signal<String>,
 ) -> impl IntoView {
     let total = if total > 0.0 { total } else { 100.0 };
     let percent = move || value.map(|v| (v.get() / total * 100.0).clamp(0.0, 100.0));
     let classes = move || {
-        let variant = variant.map(|v| format!("progress--{}", v.get()));
         join_classes(&[
             "progress",
-            variant.as_deref().unwrap_or(""),
-            if large { "progress--lg" } else { "" },
             if value.is_none() {
                 "progress--indeterminate"
             } else {

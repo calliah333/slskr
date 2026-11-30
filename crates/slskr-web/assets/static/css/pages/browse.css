@@ -1,6 +1,5 @@
 /* ---------- page: browse (components/browse.rs, browse/*.rs) ---------- */
 .browse-form .card__content > * + * { margin-top: var(--space-4); }
-.browse-error .alert__body p + p { margin-top: var(--space-1); }
 
 /* Browsed user: name and counts, actions on the right. */
 .browse-summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
@@ -179,10 +178,7 @@
 }
 .selection-bar__text { flex: 1 1 auto; font-weight: 500; font-variant-numeric: tabular-nums; }
 
-/* Context menu at a viewport position (ui::ContextMenu; may move to app.css). */
-
 /* ---------- page: users (components/users.rs) ---------- */
-.users-error .alert__body p + p { margin-top: var(--space-1); }
 .users-error__actions { margin-top: var(--space-2); }
 .users-profile__identity { display: flex; align-items: center; gap: var(--space-4); flex: 1 1 16rem; min-width: 0; }
 .users-profile__name { min-width: 0; }

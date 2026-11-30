@@ -373,7 +373,7 @@ pub fn Browse() -> impl IntoView {
                 </form>
                 {progress_view}
                 {move || error.get().map(|(name, message)| view! {
-                    <Alert variant="danger" title=format!("Could not browse {name}") class="browse-error">
+                    <Alert variant="danger" title=format!("Could not browse {name}")>
                         <p>{message}</p>
                     </Alert>
                 })}

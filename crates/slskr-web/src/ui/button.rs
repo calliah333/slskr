@@ -9,9 +9,8 @@ use super::join_classes;
 /// A button.
 ///
 /// - `variant`: `"outline"` (default: card background with a border, like teacup's
-///   Logout), `"primary"` (solid blue), `"secondary"` (muted fill), `"ghost"`,
-///   `"destructive"` (solid red), `"danger-outline"` (red text), `"link"` or `"action"`
-///   (quiet icon button for table rows).
+///   Logout), `"primary"` (solid blue), `"ghost"`, `"destructive"` (solid red),
+///   `"danger-outline"` (red text) or `"action"` (quiet icon button for table rows).
 /// - `size`: `"xs"`, `"sm"`, `"lg"`.
 /// - `icon`: a leading [`Icon`] name. Without children (and `text`) the button is a
 ///   square icon button, and `label` is required: it becomes `aria-label` and `title`.
@@ -51,11 +50,7 @@ pub fn Button(
             "btn",
             variant_class.as_deref().unwrap_or(""),
             size_class.as_deref().unwrap_or(""),
-            if icon_only && variant != Some("link") {
-                "btn--icon"
-            } else {
-                ""
-            },
+            if icon_only { "btn--icon" } else { "" },
             if block { "btn--block" } else { "" },
             &class.get(),
         ])

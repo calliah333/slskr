@@ -9,9 +9,8 @@ use super::join_classes;
 /// description, actions on the right), the children in `card__content` and an optional
 /// `card__footer`.
 ///
-/// `flush` drops the content padding (a table or list that reaches the card edges);
-/// `compact` uses smaller padding. `title_id` sets the heading id (the section is then
-/// labelled by it).
+/// `flush` drops the content padding (a table or list that reaches the card edges).
+/// `title_id` sets the heading id (the section is then labelled by it).
 #[component]
 pub fn Card(
     #[prop(into, optional)] title: Option<String>,
@@ -21,7 +20,6 @@ pub fn Card(
     actions: Option<ViewFn>,
     #[prop(optional)] footer: Option<ViewFn>,
     #[prop(optional)] flush: bool,
-    #[prop(optional)] compact: bool,
     /// Heading element for the title (default `h2`): `"h2"`, `"h3"`.
     #[prop(optional)]
     heading: Option<&'static str>,
@@ -30,14 +28,8 @@ pub fn Card(
     #[prop(into, optional)] class: Signal<String>,
     children: Children,
 ) -> impl IntoView {
-    let classes = move || {
-        join_classes(&[
-            "card",
-            if flush { "card--flush" } else { "" },
-            if compact { "card--compact" } else { "" },
-            &class.get(),
-        ])
-    };
+    let classes =
+        move || join_classes(&["card", if flush { "card--flush" } else { "" }, &class.get()]);
     let has_header = title.is_some() || actions.is_some();
     let labelled_by = title.as_ref().and(title_id.clone());
     let header = has_header.then(|| {
@@ -99,18 +91,10 @@ pub fn EmptyState(
     #[prop(optional)] icon: Option<&'static str>,
     #[prop(into)] title: Signal<String>,
     #[prop(into, optional)] description: Option<Signal<String>>,
-    /// Dashed border (drop-zone look).
-    #[prop(optional)]
-    dashed: bool,
     #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
-    let class = if dashed {
-        "empty-state empty-state--dashed"
-    } else {
-        "empty-state"
-    };
     view! {
-        <div class=class>
+        <div class="empty-state">
             {icon.map(|name| view! { <div class="empty-state__icon"><Icon name=name/></div> })}
             <p class="empty-state__title">{move || title.get()}</p>
             {description.map(|d| view! { <p class="empty-state__description">{move || d.get()}</p> })}
@@ -126,20 +110,12 @@ pub fn Stat(
     #[prop(into)] label: String,
     #[prop(into)] value: Signal<String>,
     #[prop(into, optional)] hint: Option<Signal<String>>,
-    /// Larger value text (dashboard headline numbers).
-    #[prop(optional)]
-    large: bool,
     #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
-    let value_class = if large {
-        "stat__value stat__value--lg"
-    } else {
-        "stat__value"
-    };
     view! {
         <div class="stat">
             <div class="stat__label">{label}</div>
-            <div class=value_class>{move || value.get()}</div>
+            <div class="stat__value">{move || value.get()}</div>
             {hint.map(|h| view! { <div class="stat__hint">{move || h.get()}</div> })}
             {children.map(|c| c())}
         </div>
