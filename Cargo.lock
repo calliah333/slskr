@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "slskr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "slskr-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "slskr-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "soulseek"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "flate2",
