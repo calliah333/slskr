@@ -120,16 +120,21 @@
 .transfer-row.is-removed { opacity: 0.8; }
 
 .transfer-progress { display: flex; flex-direction: column; gap: 0.3125rem; min-width: 0; }
+/* One line: a wrapped line would start with a separator. The time left gives way first. */
 .transfer-progress__meta {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0 var(--space-2);
+  gap: var(--space-1);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
   font-size: 0.75rem;
   line-height: 1rem;
   color: hsl(var(--muted-foreground));
 }
+.transfer-progress__meta > span { flex-shrink: 0; }
+.transfer-progress__meta > span:last-child { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .transfer-progress__meta > span:empty { display: none; }
-.transfer-progress__meta > span + span::before { content: "·"; margin-right: var(--space-2); }
+.transfer-progress__meta > span + span::before { content: "·"; margin-right: var(--space-1); }
 .transfer-note {
   display: block;
   overflow: hidden;

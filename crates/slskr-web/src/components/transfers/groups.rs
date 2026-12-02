@@ -667,7 +667,8 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
                         aria-valuemin="0" aria-valuemax="100" aria-valuenow=move || percent.get()>
                         <div class="progress__bar" style:width=move || format!("{}%", percent.get())></div>
                     </div>
-                    <div class="transfer-progress__meta tabular">
+                    <div class="transfer-progress__meta tabular"
+                        title=move || file.with(|file| file.remaining_ms.map(|ms| format!("{} left", short_duration(ms))))>
                         <span class="font-medium">{move || format!("{}%", percent.get())}</span>
                         <span>{move || file.with(|file| util::format_speed(file.average_speed))}</span>
                         <span>{move || file.with(|file| file.remaining_ms.map(|ms| format!("{} left", short_duration(ms))))}</span>
