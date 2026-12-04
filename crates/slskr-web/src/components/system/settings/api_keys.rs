@@ -225,10 +225,10 @@ fn CreateKeyDialog(open: RwSignal<bool>) -> impl IntoView {
         if let Some(input) = key_ref.get_untracked() {
             input.select();
         }
-        let promise = window().navigator().clipboard().write_text(&key);
+        let copying = crate::services::clipboard::copy(&key);
         // Without clipboard access the key stays selected for Ctrl+C.
         leptos::task::spawn_local(async move {
-            let ok = wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
+            let ok = copying.await;
             copied.set(ok);
         });
     };

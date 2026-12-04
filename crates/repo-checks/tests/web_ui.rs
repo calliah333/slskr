@@ -252,3 +252,26 @@ fn detectors_work() {
     let text = "<Button icon=\"x\" on_click=cb/> <Button icon=\"y\" label=\"Y\"/>";
     assert!(element(text, 0, "</Button>").ends_with("/>"));
 }
+
+/// The clipboard is reached through `services::clipboard` only: the Clipboard API is
+/// missing over plain HTTP (how slskr is usually opened on a LAN), and that module falls
+/// back to a selection copy. Every UI change that copied text rebuilt that fallback.
+#[test]
+fn clipboard_goes_through_one_module() {
+    const HELPER: &str = "services/clipboard.rs";
+    let mut violations = Vec::new();
+    for path in ui_sources().iter().filter(|p| !p.ends_with(HELPER)) {
+        for (n, line) in read(path).lines().enumerate() {
+            if ["clipboard()", "write_text(", "exec_command(", "execCommand"]
+                .iter()
+                .any(|call| line.contains(call))
+            {
+                violations.push(format!("{}:{}: {}", rel(path), n + 1, line.trim()));
+            }
+        }
+    }
+    check(
+        "Copy text with services::clipboard::copy (or copy_and_forget).",
+        violations,
+    );
+}

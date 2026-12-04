@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::{
-    actions::{BrowseActions, MenuAnchor, copy_text},
+    actions::{BrowseActions, MenuAnchor},
     tree::Shares,
 };
 use crate::{
@@ -99,7 +99,7 @@ pub fn Selection(
             !matches!(entry, MenuEntry::Item { label, .. } if label == "Copy path")
         }));
         entries.push(MenuEntry::item("Copy path", "copy", move || {
-            copy_text(&path)
+            crate::services::clipboard::copy_and_forget(&path)
         }));
         let label = shares.with_value(|shares| {
             util::get_file_name(&shares.files[index][file].filename).to_owned()

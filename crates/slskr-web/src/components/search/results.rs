@@ -840,7 +840,7 @@ fn FolderCard(
                 },
                 "copy",
                 move || {
-                    let _ = window().navigator().clipboard().write_text(&path);
+                    crate::services::clipboard::copy_and_forget(&path);
                 },
             ),
             MenuEntry::Separator,

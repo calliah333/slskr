@@ -191,7 +191,7 @@ impl BrowseActions {
         }
         entries.push(MenuEntry::Separator);
         entries.push(MenuEntry::item("Copy path", "copy", move || {
-            copy_text(&path)
+            crate::services::clipboard::copy_and_forget(&path)
         }));
         entries
     }
@@ -219,8 +219,4 @@ impl MenuAnchor {
             Self::Below(element) => ContextMenuState::below(&element, label, entries),
         }
     }
-}
-
-pub fn copy_text(text: &str) {
-    let _ = window().navigator().clipboard().write_text(text);
 }
