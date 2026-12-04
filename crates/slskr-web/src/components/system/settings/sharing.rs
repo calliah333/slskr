@@ -135,7 +135,7 @@ pub fn SharedFolders() -> impl IntoView {
                 <FolderList items=entries on_change=set disabled=is_locked/>
             </Field>
             <Setting key="shares.rescan_interval" label="Rescan every" kind=Kind::OptionalDuration
-                help="Never scans only on start and when you ask."/>
+                help="Also rescans soon after shared files change. Never scans only on start and when you ask."/>
             <Advanced>
                 <Field id="setting-shares-excluded" label="Excluded folders" row=true wide=true
                     locked_reason=locked>

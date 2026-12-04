@@ -31,6 +31,7 @@ use crate::{
 
 mod audio;
 mod index;
+mod monitor;
 mod scan;
 use scan::ShareSpec;
 
@@ -357,6 +358,7 @@ impl ShareService {
                 }
             }
         });
+        tokio::spawn(self.clone().watch());
         if self.needs_scan(&startup) {
             self.launch_scan(core.shutdown.child_token());
         }

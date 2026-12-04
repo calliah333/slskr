@@ -349,7 +349,8 @@ pub struct SharesConfig {
     pub directories: Vec<String>,
     /// Case-insensitive regexes matched against full local paths.
     pub exclude: Vec<String>,
-    /// Rescan when the last scan is older than this; empty never rescans automatically.
+    /// Rescan when the last scan is older than this, and soon after shared files change;
+    /// empty never rescans automatically.
     #[serde(with = "duration::optional")]
     pub rescan_interval: Option<Duration>,
 }

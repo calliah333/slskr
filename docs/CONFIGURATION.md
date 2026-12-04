@@ -140,7 +140,11 @@ Per-user limits; 0 is unlimited. A group's own non-zero limits take precedence.
 | --- | --- | --- | --- | --- |
 | `shares.directories` | `[]` | `SLSKR_SHARES_DIRECTORIES` | | Shared directories. `[Alias]/path` sets the name peers see (default: the last path component); `!/path` excludes a subtree of another share. |
 | `shares.exclude` | `[]` | `SLSKR_SHARES_EXCLUDE` | | Case-insensitive regexes on full local paths; matches are skipped. |
-| `shares.rescan_interval` | `""` | `SLSKR_SHARES_RESCAN_INTERVAL` | | Rescan when the last scan is older than this; `""` scans only on startup (when no cached scan matches) or on request. |
+| `shares.rescan_interval` | `""` | `SLSKR_SHARES_RESCAN_INTERVAL` | | Rescan when the last scan is older than this, and a few seconds after shared files change; `""` scans only on startup (when no cached scan matches) or on request. |
+
+Watching for changes needs inotify, so it does not see changes made on another machine to a
+network mount; the interval still covers those. Rescans read audio headers only for new or
+changed files.
 
 ## `[groups]`
 
