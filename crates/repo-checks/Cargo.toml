@@ -1,0 +1,11 @@
+[package]
+name = "repo-checks"
+description = "Repository rules as tests: UI design rules, crate boundaries, API type conventions, doc links, tracked files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true

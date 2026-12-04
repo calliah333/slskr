@@ -107,6 +107,8 @@
               "slskr-types"
               "-p"
               "soulseek"
+              "-p"
+              "repo-checks"
             ];
             doCheck = false;
             buildFeatures = [ "embed-ui" ];

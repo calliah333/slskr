@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/soulseek", "crates/slskr-types", "crates/slskr", "crates/slskr-web"]
-default-members = ["crates/soulseek", "crates/slskr-types", "crates/slskr"]
+members = ["crates/soulseek", "crates/slskr-types", "crates/slskr", "crates/slskr-web", "crates/repo-checks"]
+default-members = ["crates/soulseek", "crates/slskr-types", "crates/slskr", "crates/repo-checks"]
 
 [workspace.package]
 version = "0.2.0"
