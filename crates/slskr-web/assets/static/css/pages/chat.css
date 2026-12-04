@@ -4,7 +4,7 @@
  * An IRC-style client in one full-height card below the app header: the buffer list
  * (Rooms, Messages), the open buffer (topic bar, monospace line log, input line) and,
  * for rooms, the nick list. Below 768px the buffer list and the buffer are separate
- * views (`.messenger[data-view=list|buffer]`). Tokens only; see docs/UI.md.
+ * views (`.messenger[data-view=list|buffer]`). Tokens only.
  */
 
 /* The page fills the viewport; only the panes inside scroll. */

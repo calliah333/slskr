@@ -1,5 +1,5 @@
-//! slskr's design system components (styled by `assets/static/css/app.css`; reference in
-//! `docs/UI.md`). They carry no business logic.
+//! slskr's design system components, styled by `assets/static/css/app.css`. They carry
+//! no business logic.
 
 mod brand;
 mod button;

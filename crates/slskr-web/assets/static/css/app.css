@@ -1,5 +1,5 @@
 /*
- * slskr design system. Hand-written CSS; see docs/UI.md for every class with an example.
+ * slskr design system. Hand-written CSS.
  *
  * Colors are HSL triples (shadcn/ui slate, as in teacup) so `hsl(var(--x) / .1)` can add
  * alpha. Dark mode swaps the values under `.dark` on <html>. Never hard-code colors in
@@ -178,7 +178,7 @@ summary { cursor: pointer; }
 }
 [hidden] { display: none !important; }
 
-/* ---------- layout utilities (keep this list short; see docs/UI.md) ---------- */
+/* ---------- layout utilities (keep this list short) ---------- */
 .container {
   width: 100%;
   max-width: var(--container);

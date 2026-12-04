@@ -1,7 +1,7 @@
 /*
  * Settings (/settings/<category>), the first-run setup wizard, the folder picker and the
  * form components of src/ui/form.rs (Section, Field, row layout, number/duration/chip
- * inputs, "Show advanced", save bar). Tokens only; see docs/UI.md.
+ * inputs, "Show advanced", save bar). Tokens only.
  */
 
 /* ---------- forms: sections and rows ---------- */

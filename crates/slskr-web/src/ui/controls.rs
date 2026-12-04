@@ -66,7 +66,7 @@ impl TabItem {
 
 /// Button tabs that switch content in place (`role="tablist"`). The segmented control by
 /// default; `underline` for sub-section tabs. For tabs that change the URL, write links
-/// with the same classes instead (see docs/UI.md).
+/// with the same classes instead.
 #[component]
 pub fn Tabs(
     items: Vec<TabItem>,

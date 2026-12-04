@@ -1,6 +1,4 @@
 //! slskr daemon library: HTTP API, live events and services.
-//!
-//! See `docs/DAEMON.md` for module ownership and contracts.
 
 pub mod app;
 pub mod auth;

@@ -1,6 +1,4 @@
 //! Async Soulseek network client library.
-//!
-//! See `docs/ARCHITECTURE.md` for the module layout and contracts.
 
 pub mod client;
 pub mod error;

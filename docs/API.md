@@ -277,7 +277,7 @@ Room tickers and operator changes have no events; reload the room for them.
 
 An invalid command is answered with `{"type": "error", "data": {"message", "topic"}}`.
 Close codes: `4401` sign in again, `4408` idle, `4429` too slow (reconnect and
-resubscribe), `1001` shutdown. See [daemon internals](DAEMON.md#live-events-srcrealtime).
+resubscribe), `1001` shutdown.
 
 ## Example
 
