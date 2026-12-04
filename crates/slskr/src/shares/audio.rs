@@ -1,16 +1,12 @@
 //! Read only audio properties needed by Soulseek, without loading tags or pictures.
 
 use std::{
-    cell::OnceCell,
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
+use cap_std::fs::{Dir, OpenOptions};
 use lofty::{
     config::ParseOptions,
     file::{AudioFile, FileType},
@@ -19,13 +15,10 @@ use lofty::{
 
 use super::{Attribute, AttributeType, NamedAttribute};
 
-pub(super) fn read(
-    cache: &OnceCell<Option<Dir>>,
-    root: &Path,
-    path: &Path,
-    extension: &str,
-) -> Vec<Attribute> {
-    let kind = match extension {
+/// The audio format whose properties are read for files with this lowercase
+/// extension; `None` for files that are not read.
+pub(super) fn file_type(extension: &str) -> Option<FileType> {
+    Some(match extension {
         "aac" => FileType::Aac,
         "aiff" => FileType::Aiff,
         "ape" => FileType::Ape,
@@ -36,23 +29,36 @@ pub(super) fn read(
         "ogg" | "oga" => FileType::Vorbis,
         "wav" => FileType::Wav,
         "wv" => FileType::WavPack,
-        _ => return Vec::new(),
-    };
-    let directory = cache.get_or_init(|| Dir::open_ambient_dir(root, ambient_authority()).ok());
-    let attributes = directory.as_ref().and_then(|directory| {
-        let relative = path.strip_prefix(root).ok()?;
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        let file = directory.open_with(relative, &options).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        read_properties(BufReader::new(file), kind)
-    });
-    attributes.unwrap_or_default()
+        _ => return None,
+    })
+}
+
+/// Reads the properties of `path` inside the share `root`, opened as
+/// `directory`, without following symlinks. `None` when the file could not be
+/// opened; empty when its header could not be parsed.
+pub(super) fn read(
+    directory: &Dir,
+    root: &Path,
+    path: &Path,
+    kind: FileType,
+) -> Option<Vec<Attribute>> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = directory.open_with(relative, &options).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(read_properties(BufReader::new(file), kind).unwrap_or_default())
 }
 
 fn read_properties(mut reader: impl Read + Seek, kind: FileType) -> Option<Vec<Attribute>> {
+    if kind == FileType::Flac
+        && let Some(attributes) = flac_stream_info(&mut reader)
+    {
+        return Some(attributes);
+    }
+    reader.seek(SeekFrom::Start(0)).ok()?;
     let options = ParseOptions::new().read_tags(false).read_cover_art(false);
     let probe = Probe::with_file_type(&mut reader, kind).options(options);
     // Ogg extensions can contain Vorbis, Opus or Speex.
@@ -64,37 +70,72 @@ fn read_properties(mut reader: impl Read + Seek, kind: FileType) -> Option<Vec<A
     .read()
     .ok()?;
     let properties = tagged.properties();
-    let mut attributes = Vec::with_capacity(3);
-    let mut push = |kind, value: Option<u32>| {
-        if let Some(value) = value.and_then(|value| i32::try_from(value).ok()) {
-            attributes.push(Attribute {
-                kind: AttributeType::Named(kind),
-                value,
-            });
-        }
-    };
     let length = u32::try_from(properties.duration().as_secs()).ok();
-    if let Some(depth) = properties.bit_depth().filter(|depth| *depth > 0) {
-        push(NamedAttribute::Length, length);
-        push(
-            NamedAttribute::SampleRate,
-            properties.sample_rate().filter(|rate| *rate > 0),
-        );
-        push(NamedAttribute::BitDepth, Some(u32::from(depth)));
-    } else {
-        push(
-            NamedAttribute::BitRate,
-            properties.audio_bitrate().filter(|rate| *rate > 0),
-        );
-        push(NamedAttribute::Length, length);
-        let vbr = match kind {
-            FileType::Mpeg => mpeg_vbr(&mut reader),
-            FileType::Aac => adts_vbr(&mut reader),
-            _ => None,
-        };
-        push(NamedAttribute::VariableBitRate, vbr.map(u32::from));
+    Some(
+        if let Some(depth) = properties.bit_depth().filter(|depth| *depth > 0) {
+            attributes([
+                (NamedAttribute::Length, length),
+                (
+                    NamedAttribute::SampleRate,
+                    properties.sample_rate().filter(|rate| *rate > 0),
+                ),
+                (NamedAttribute::BitDepth, Some(u32::from(depth))),
+            ])
+        } else {
+            let bitrate = properties.audio_bitrate().filter(|rate| *rate > 0);
+            let vbr = match kind {
+                FileType::Mpeg => mpeg_vbr(&mut reader),
+                FileType::Aac => adts_vbr(&mut reader),
+                _ => None,
+            };
+            attributes([
+                (NamedAttribute::BitRate, bitrate),
+                (NamedAttribute::Length, length),
+                (NamedAttribute::VariableBitRate, vbr.map(u32::from)),
+            ])
+        },
+    )
+}
+
+/// The attributes with a value, in wire order.
+fn attributes<const N: usize>(values: [(NamedAttribute, Option<u32>); N]) -> Vec<Attribute> {
+    values
+        .into_iter()
+        .filter_map(|(kind, value)| {
+            Some(Attribute {
+                kind: AttributeType::Named(kind),
+                value: i32::try_from(value?).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Lossless properties from the STREAMINFO block that starts a FLAC file, as
+/// lofty reports them. One read: lofty also walks the remaining metadata
+/// blocks, seeking past embedded pictures, which costs disk seeks per file.
+/// `None` when the file does not start with it, such as behind an ID3v2 tag.
+fn flac_stream_info(reader: &mut impl Read) -> Option<Vec<Attribute>> {
+    let mut header = [0; 42];
+    reader.read_exact(&mut header).ok()?;
+    // "fLaC", then a STREAMINFO block header: type 0, 34 bytes long.
+    if &header[..4] != b"fLaC" || header[4] & 0x7f != 0 || header[5..8] != [0, 0, 34] {
+        return None;
     }
-    Some(attributes)
+    let info = &header[8..];
+    let sample_rate =
+        u32::from(info[10]) << 12 | u32::from(info[11]) << 4 | u32::from(info[12]) >> 4;
+    let bit_depth = ((info[12] & 1) << 4 | info[13] >> 4) + 1;
+    let samples = u64::from(info[13] & 0x0f) << 32
+        | u64::from(u32::from_be_bytes(info[14..18].try_into().ok()?));
+    let seconds = samples.checked_div(u64::from(sample_rate)).unwrap_or(0);
+    Some(attributes([
+        (NamedAttribute::Length, u32::try_from(seconds).ok()),
+        (
+            NamedAttribute::SampleRate,
+            Some(sample_rate).filter(|rate| *rate > 0),
+        ),
+        (NamedAttribute::BitDepth, Some(u32::from(bit_depth))),
+    ]))
 }
 
 fn audio_start(reader: &mut (impl Read + Seek)) -> Option<u64> {
@@ -170,6 +211,21 @@ fn adts_vbr(reader: &mut (impl Read + Seek)) -> Option<bool> {
     Some(fullness == 0x7ff)
 }
 
+/// One second of 8 kHz mono 16-bit silence.
+#[cfg(test)]
+pub(super) fn wav() -> Vec<u8> {
+    let mut wav = Vec::from(*b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(8_000u32.to_le_bytes());
+    wav.extend(16_000u32.to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend(16_000u32.to_le_bytes());
+    wav.resize(wav.len() + 16_000, 0);
+    let riff_size = (wav.len() as u32 - 8).to_le_bytes();
+    wav[4..8].copy_from_slice(&riff_size);
+    wav
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,16 +234,7 @@ mod tests {
 
     #[test]
     fn lossless_audio_attributes_follow_wire_order() {
-        let mut wav = Vec::from(*b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0");
-        wav.extend(8_000u32.to_le_bytes());
-        wav.extend(16_000u32.to_le_bytes());
-        wav.extend([2, 0, 16, 0]);
-        wav.extend(b"data");
-        wav.extend(16_000u32.to_le_bytes());
-        wav.resize(wav.len() + 16_000, 0);
-        let riff_size = (wav.len() as u32 - 8).to_le_bytes();
-        wav[4..8].copy_from_slice(&riff_size);
-        let attributes = read_properties(Cursor::new(wav), FileType::Wav).unwrap();
+        let attributes = read_properties(Cursor::new(wav()), FileType::Wav).unwrap();
         assert_eq!(
             attributes
                 .iter()
@@ -196,6 +243,47 @@ mod tests {
             [(Duration, 1), (SampleRate, 8_000), (BitDepth, 16)]
         );
         assert!(read_properties(Cursor::new(b"not a WAV file"), FileType::Wav).is_none());
+    }
+
+    #[test]
+    fn flac_stream_info_matches_lofty() {
+        let mut flac = Vec::from(*b"fLaC\x80\0\0\x22");
+        // Block sizes, unknown frame sizes, then 44.1 kHz, stereo, 24 bits,
+        // 2,000,000 samples and an empty MD5.
+        flac.extend([0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        flac.extend([0x0a, 0xc4, 0x43, 0x70, 0x00, 0x1e, 0x84, 0x80]);
+        flac.extend([0; 16]);
+        flac.extend([0; 64]);
+        let lofty = Probe::with_file_type(Cursor::new(&flac), FileType::Flac)
+            .read()
+            .unwrap();
+        let properties = lofty.properties();
+        let expected = attributes([
+            (
+                NamedAttribute::Length,
+                Some(properties.duration().as_secs() as u32),
+            ),
+            (NamedAttribute::SampleRate, properties.sample_rate()),
+            (
+                NamedAttribute::BitDepth,
+                properties.bit_depth().map(u32::from),
+            ),
+        ]);
+        assert_eq!(
+            expected.iter().map(|a| a.value).collect::<Vec<_>>(),
+            [45, 44_100, 24]
+        );
+        assert_eq!(flac_stream_info(&mut Cursor::new(&flac)), Some(expected));
+        // Behind an ID3v2 tag, lofty finds the stream.
+        let mut tagged = Vec::from(*b"ID3\x04\0\0\0\0\0\0");
+        tagged.extend(&flac);
+        assert_eq!(flac_stream_info(&mut Cursor::new(&tagged)), None);
+        assert_eq!(
+            read_properties(Cursor::new(tagged), FileType::Flac)
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]

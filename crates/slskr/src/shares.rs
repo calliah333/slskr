@@ -60,13 +60,13 @@ struct Snapshot {
     shares: BTreeMap<String, ShareContents>,
     /// Built from `shares` on first use; never written to the share cache.
     #[serde(skip)]
-    index: OnceLock<Option<index::SearchIndex>>,
+    index: OnceLock<Option<Arc<index::SearchIndex>>>,
     /// The SharesReply frame answering browse requests, encoded on first use.
     #[serde(skip)]
     browse: OnceLock<bytes::Bytes>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct ShareContents {
     root: PathBuf,
     configured_root: PathBuf,
@@ -111,7 +111,7 @@ impl ShareContents {
 }
 
 /// Audio properties in the share cache, named as written by earlier versions.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum NamedAttribute {
     BitRate,
     Length,
@@ -120,14 +120,14 @@ enum NamedAttribute {
     BitDepth,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Attribute {
     #[serde(rename = "type")]
     kind: AttributeType,
     value: i32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum AttributeType {
     Named(NamedAttribute),
@@ -149,7 +149,7 @@ impl Attribute {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct ShareFile {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +158,9 @@ struct ShareFile {
     extension: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attributes: Vec<Attribute>,
+    /// An audio file whose header gave no properties; read again only once it changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unreadable: bool,
 }
 
 impl Snapshot {
@@ -172,8 +175,8 @@ impl Snapshot {
     /// is too large to index and searches scan it linearly.
     fn search_index(&self) -> Option<&index::SearchIndex> {
         self.index
-            .get_or_init(|| index::SearchIndex::build(&self.shares))
-            .as_ref()
+            .get_or_init(|| index::SearchIndex::build(&self.shares).map(Arc::new))
+            .as_deref()
     }
 
     /// Collects matches in search order: shares, directories, then files.
@@ -238,6 +241,11 @@ impl Snapshot {
 }
 
 impl ShareFile {
+    /// Whether its audio properties were read: none are read for other files.
+    fn probed(&self) -> bool {
+        self.unreadable || !self.attributes.is_empty()
+    }
+
     fn wire(&self, filename: String) -> soulseek::File {
         soulseek::File {
             code: 1,
@@ -275,11 +283,12 @@ impl ShareService {
                         .context("reading share cache")
                 });
             match result {
-                Ok(snapshot)
-                    if snapshot.options.matches(&options)
-                        && snapshot_has_configured_roots(&snapshot) =>
-                {
-                    snapshot.search_index();
+                // Kept under other share settings too: the next scan reuses
+                // its audio properties, though it is never served.
+                Ok(snapshot) if snapshot_has_configured_roots(&snapshot) => {
+                    if snapshot.options.matches(&options) {
+                        snapshot.search_index();
+                    }
                     Some(Arc::new(snapshot))
                 }
                 Ok(_) => None,
@@ -430,7 +439,8 @@ impl ShareService {
 
     fn scan_and_publish(&self, options: ScanOptions, cancel: &CancellationToken) -> Result<()> {
         tracing::info!("scanning shares");
-        let previous = self.snapshot();
+        // The last scan under any share settings, for its audio properties.
+        let previous = self.0.snapshot.reading().clone();
         let previous_files = previous
             .as_deref()
             .map(snapshot_counts)
@@ -457,6 +467,17 @@ impl ShareService {
             serde_json::to_writer(&mut writer, &snapshot)?;
             writer.flush()?;
             writer.get_ref().sync_all()?;
+            // An unchanged rescan keeps the index and browse frame already built.
+            if let Some(previous) = previous.as_deref()
+                && previous.shares == snapshot.shares
+            {
+                if let Some(index) = previous.index.get() {
+                    snapshot.index.get_or_init(|| index.clone());
+                }
+                if let Some(browse) = previous.browse.get() {
+                    snapshot.browse.get_or_init(|| browse.clone());
+                }
+            }
             // Index on this blocking thread, not in the first incoming search.
             snapshot.search_index();
             // Likewise encode the share list here, not in the first browse.
@@ -915,6 +936,12 @@ mod tests {
         assert_eq!(capped.len(), 1);
         assert_eq!(capped[0].filename, "music\\first.txt");
         assert!(shares.search(&txt, 0).unwrap().is_empty());
+        shares.scan(CancellationToken::new()).await.unwrap();
+        assert_eq!(
+            frame.as_ptr(),
+            shares.browse_frame().as_ptr(),
+            "an unchanged rescan keeps the frame"
+        );
         fs::remove_file(root.join("first.txt")).unwrap();
         assert!(shares.resolve_file("music\\first.txt").is_err());
     }
@@ -1029,6 +1056,7 @@ mod tests {
                         size: 1,
                         extension: "mp3".into(),
                         attributes: Vec::new(),
+                        unreadable: false,
                     })
                     .collect();
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1170,6 +1198,7 @@ mod tests {
             size: 1,
             extension: String::new(),
             attributes: Vec::new(),
+            unreadable: false,
         };
         share.directories.insert(
             format!("{alias}\\Pink Pink"),
