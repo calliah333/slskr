@@ -194,10 +194,10 @@ pub fn Shares() -> impl IntoView {
                                                         <div class="muted text-xs mono shares-remote" title="The path peers see">{remote}</div>
                                                     })}
                                                 </td>
-                                                <td class="mono text-sm shares-path" title=local_title>{local}</td>
-                                                <td class="num">{count(share.directories)}</td>
-                                                <td class="num">{count(share.files)}</td>
-                                                <td class="shrink">
+                                                <td class="mono text-sm shares-path" title=local_title data-label="Local path">{local}</td>
+                                                <td class="num" data-label="Folders">{count(share.directories)}</td>
+                                                <td class="num" data-label="Files">{count(share.files)}</td>
+                                                <td class="shrink" data-label="Status">
                                                     {move || if excluded {
                                                         view! { <Badge variant="outline" text="Excluded"/> }.into_any()
                                                     } else if scanning.get() {

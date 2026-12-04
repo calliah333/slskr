@@ -392,6 +392,25 @@ impl ConfigStore {
         self.commit(&mut layers, next).await
     }
 
+    /// Append one exact username while holding the same lock as settings edits.
+    pub async fn ban_user(&self, username: &str) -> Result<bool, SettingsError> {
+        let mut layers = self.0.layers.lock().await;
+        let mut users = self.get().blacklist.users.clone();
+        if users.iter().any(|name| name.eq_ignore_ascii_case(username)) {
+            return Ok(false);
+        }
+        check_pinned(&self.0.sources.pinned(&layers.file), "blacklist.users")?;
+        users.push(username.to_owned());
+        let mut next = layers.store.clone();
+        store::insert(
+            &mut next.settings,
+            &["blacklist".into(), "users".into()],
+            serde_json::json!(users),
+        );
+        self.commit(&mut layers, next).await?;
+        Ok(true)
+    }
+
     /// Removes `key` (a dotted key or a whole section) from the settings store, returning it
     /// to the default or to what the file sets.
     pub async fn reset(&self, key: &str) -> Result<Settings, SettingsError> {
@@ -1562,6 +1581,18 @@ mod tests {
             Err(SettingsError::Invalid(message)) => message,
             other => panic!("expected a validation error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_bans_preserve_each_user_and_survive_reload() {
+        let fixture = Fixture::new();
+        let store = fixture.load().await.unwrap();
+        let (first, second) = tokio::join!(store.ban_user("Alice"), store.ban_user("Bob"));
+        assert!(first.unwrap() && second.unwrap());
+        assert!(!store.ban_user("ALICE").await.unwrap());
+        let mut users = fixture.load().await.unwrap().get().blacklist.users.clone();
+        users.sort();
+        assert_eq!(users, ["Alice", "Bob"]);
     }
 
     #[tokio::test]

@@ -629,6 +629,7 @@ summary { cursor: pointer; }
 /* ---------- table ---------- */
 /* <div class="table-wrap"><table class="table">…</table></div>; the wrapper scrolls on phones. */
 .table-wrap {
+  position: relative;
   width: 100%;
   overflow-x: auto;
   border: 1px solid hsl(var(--border));
@@ -825,6 +826,13 @@ summary { cursor: pointer; }
   border-top: 1px solid hsl(var(--border));
   background: hsl(var(--secondary) / 0.5);
 }
+@media (max-width: 639px) {
+  .modal-backdrop { padding: var(--space-2); }
+  .modal { max-height: calc(100dvh - 2 * var(--space-2)); }
+  .modal__header, .modal__body, .modal__footer { padding: var(--space-3) var(--space-4); }
+  .modal__body { overscroll-behavior-y: contain; }
+  .modal__close.btn, .modal__footer .btn { min-height: 2.75rem; min-width: 2.75rem; }
+}
 body.modal-open { overflow: hidden; }
 @keyframes fade-in { from { opacity: 0; } }
 @keyframes modal-in { from { opacity: 0; transform: translateY(4px) scale(0.98); } }
@@ -1006,6 +1014,21 @@ code:not(.code) {
 .connection-error { font-size: 0.75rem; color: hsl(var(--danger)); max-width: 16rem; }
 @media (max-width: 639px) {
   .app-header { padding-top: var(--space-4); }
+  .app-header__bar, .app-header__actions { flex-wrap: wrap; }
+  .app-header__actions { justify-content: flex-end; margin-inline-start: auto; }
+  .app-header__actions .btn { min-width: 2.75rem; min-height: 2.75rem; }
+  .connection-error { overflow-wrap: anywhere; }
+  .app-nav-row { margin-top: var(--space-3); }
+  .app-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .app-nav .tabs__tab {
+    flex-direction: column;
+    justify-content: center;
+    gap: var(--space-1);
+    min-height: 2.75rem;
+    padding: var(--space-1);
+    font-size: 0.75rem;
+  }
+  .input, .select, .textarea { font-size: 1rem; }
   .brand__logo { width: 2.25rem; height: 2.25rem; }
   .brand__name { font-size: 1.25rem; line-height: 1.5rem; }
   .brand__version { display: none; }

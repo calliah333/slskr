@@ -1,7 +1,9 @@
 use crate::{
     config,
     services::{api, util},
-    ui::{Alert, Badge, Button, Card, Icon, Loading, PageHeader, Stat, StatusDot},
+    ui::{
+        Alert, Badge, Button, Card, Icon, Loading, Modal, ModalAction, PageHeader, Stat, StatusDot,
+    },
 };
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_url};
@@ -70,6 +72,18 @@ pub fn Users() -> impl IntoView {
             }
         }
     });
+    let ban_target = RwSignal::new(String::new());
+    let confirm_ban = RwSignal::new(false);
+    let ban = Action::new_local(move |name: &String| {
+        let name = name.clone();
+        async move {
+            let path = format!("/users/{}/ban", util::encode_uri_component(&name));
+            api::post_empty::<()>(&path)
+                .await
+                .map(|()| name)
+                .map_err(|e| e.to_string())
+        }
+    });
     let clear = Callback::new(move |_| navigate("/users", Default::default()));
     let loading = Signal::derive(move || lookup.with(|l| matches!(l, Lookup::Loading(_))));
     let has_user = Signal::derive(move || lookup.with(|l| !matches!(l, Lookup::Idle)));
@@ -77,19 +91,38 @@ pub fn Users() -> impl IntoView {
         <div class="users users-container stack">
             <PageHeader title="Users"/>
             <Card class="users-form">
-                <form class="input-group" on:submit=move |event| { event.prevent_default(); search.run(()); }>
-                    <div class="input-icon grow">
-                        <Icon name="search"/>
-                        <input class="input users-input" type="search" placeholder="Username" aria-label="Username"
-                            autocomplete="off" spellcheck="false"
-                            prop:value=move || input.get()
-                            on:input=move |event| input.set(event_target_value(&event))/>
-                    </div>
-                    <Button variant="primary" button_type="submit" icon="search" text="Look up" loading=loading/>
-                    <Show when=move || has_user.get()>
-                        <Button icon="x" label="Clear" on_click=clear/>
-                    </Show>
-                </form>
+                <div class="cluster">
+                    <form class="input-group grow" on:submit=move |event| { event.prevent_default(); search.run(()); }>
+                        <div class="input-icon grow">
+                            <Icon name="search"/>
+                            <input class="input users-input" type="search" placeholder="Username" aria-label="Username"
+                                autocomplete="off" spellcheck="false"
+                                prop:value=move || input.get()
+                                on:input=move |event| input.set(event_target_value(&event))/>
+                        </div>
+                        <Button variant="primary" button_type="submit" icon="search" text="Look up" loading=loading/>
+                        <Show when=move || has_user.get()>
+                            <Button icon="x" label="Clear" on_click=clear/>
+                        </Show>
+                    </form>
+                    <Button icon="ban" text="Ban user" loading=ban.pending()
+                        disabled=Signal::derive(move || input.with(|s| s.trim().is_empty()))
+                        on_click=Callback::new(move |_| {
+                            ban_target.set(input.get_untracked().trim().to_owned());
+                            confirm_ban.set(true);
+                        })/>
+                </div>
+                <Modal open=confirm_ban on_close=Callback::new(move |()| confirm_ban.set(false))
+                    size="sm" title="Ban user?" actions=vec![
+                        ModalAction::new("Cancel"),
+                        ModalAction::new("Ban user").negative().on_click(move || { ban.dispatch(ban_target.get_untracked()); }),
+                    ]>
+                    <p>"Add "<strong class="break-all">{move || ban_target.get()}</strong>" to the blacklist? Their queued uploads will be canceled and their failed uploads removed. Manage banned users in Settings → Sharing."</p>
+                </Modal>
+                {move || ban.value().get().map(|result| match result {
+                    Ok(name) => view! { <p role="status" class="break-all">{format!("{name} is banned.")}</p> }.into_any(),
+                    Err(message) => view! { <Alert variant="danger" title="Could not ban user"><p>{message}</p></Alert> }.into_any(),
+                })}
             </Card>
             {move || match lookup.get() {
                 Lookup::Idle => ().into_any(),

@@ -22,7 +22,7 @@ use tokio::{sync::broadcast, time::Instant};
 
 use crate::{
     app::{AppState, Core},
-    auth::{Authenticated, RequireReadWrite, ip::IpRange},
+    auth::{Authenticated, RequireAdminSession, RequireReadWrite, ip::IpRange},
     http::{ApiError, ApiResult, Json, Path, Query, Routes},
 };
 
@@ -489,6 +489,7 @@ pub(crate) fn convert_file(file: soulseek::File) -> slskr_types::users::File {
 
 pub fn routes() -> Routes {
     Routes::new()
+        .post("/api/users/{username}/ban", ban_user)
         .get("/api/users/{username}/browse", browse)
         .get("/api/users/{username}/browse/status", browse_status)
         .get("/api/users/{username}/directory", directory)
@@ -496,6 +497,18 @@ pub fn routes() -> Routes {
         .get("/api/users/{username}/info", info)
         .get("/api/users/{username}/statistics", statistics)
         .get("/api/users/{username}/status", status)
+}
+
+async fn ban_user(
+    _: RequireAdminSession,
+    State(app): State<AppState>,
+    Path(username): Path<String>,
+) -> ApiResult<axum::http::StatusCode> {
+    app.options
+        .ban_user(&username)
+        .await
+        .map_err(crate::core_api::settings_error)?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 /// Blacklisted peers are hidden from network lookups.

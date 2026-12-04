@@ -227,6 +227,12 @@
   .search-row__query { min-width: 7rem; }
   .search-history__table th,
   .search-history__table td { padding-inline: var(--space-2); }
+  .search-detail__header { align-items: flex-start; gap: var(--space-3); }
+  .search-detail__header .page-header__actions { width: 100%; }
+  .search-detail__header .page-header__actions > .btn { flex: 1 1 auto; }
+  .results-toolbar__row { align-items: stretch; }
+  .results-toolbar__count { flex-basis: 100%; margin-left: 0; }
+  .results-toolbar__toggles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
 }
 
 /* Folder-first results: one card per (user, folder). */
@@ -263,6 +269,9 @@
   .folder-card__header { flex-wrap: wrap; }
   .folder-card__title { flex-basis: calc(100% - 3rem); }
   .folder-card__actions { width: 100%; padding-left: var(--space-8); }
+  .folder-card__bar { padding-inline: var(--space-3); }
+  .folder-card__bar > .btn,
+  .folder-card__bar > .split-button { flex: 1 1 auto; }
 }
 
 /* Split button: main action and a chevron menu joined edge to edge. */

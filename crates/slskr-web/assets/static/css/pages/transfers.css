@@ -25,6 +25,9 @@
 .transfers-view { margin-left: auto; }
 @media (max-width: 639px) {
   .transfers-toolbar .input-icon { flex-basis: 100%; }
+  .transfers-toolbar .transfers-filter { min-width: 0; width: 100%; flex-wrap: wrap; }
+  .transfers-filter .tabs__tab { flex: 1 1 auto; justify-content: center; min-height: 2.75rem; }
+  .transfers-view { margin-left: 0; }
 }
 
 .transfers-empty .empty-state { padding-block: var(--space-10); }
@@ -171,6 +174,16 @@
 .transfers:has(.transfers-selection) { padding-bottom: 4.5rem; }
 
 .transfer-details .dl { font-size: 0.8125rem; }
+
+@media (max-width: 639px) {
+  .transfer-group__header { padding-inline: var(--space-3); }
+  .transfer-group__title { flex-basis: calc(100% - 3rem); }
+  .transfer-group__badges { flex-basis: 100%; order: 3; padding-left: var(--space-8); }
+  .transfer-group__menu { margin-left: auto; }
+  .transfers-selection { bottom: max(var(--space-2), env(safe-area-inset-bottom)); max-width: calc(100% - 1rem); gap: var(--space-2); }
+  .transfers-selection__actions { flex: 1 1 100%; }
+  .transfers-selection__actions > .btn { flex: 1 1 auto; }
+}
 
 /* ----- compact rows (the toolbar's rows toggle, remembered per browser) ----- */
 .transfers--compact .transfers-groups { gap: var(--space-2); }

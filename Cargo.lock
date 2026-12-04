@@ -1416,6 +1416,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "linkify"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19ddb16a872aaef460efdefe77da5f20e12226d220580952710c4a9d60e1aa7c"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2342,6 +2351,7 @@ dependencies = [
  "js-sys",
  "leptos",
  "leptos_router",
+ "linkify",
  "serde",
  "serde_json",
  "slskr-types",

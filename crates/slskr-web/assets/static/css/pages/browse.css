@@ -41,6 +41,7 @@
 @media (max-width: 899px) {
   .browse-tree-card__body { border-top: 1px solid hsl(var(--border)); }
   .browse-tree-card.is-collapsed .browse-tree-card__body { display: none; }
+  .browse-tree-card__scroll { max-height: min(45vh, 22rem); }
 }
 
 /* Folder tree rows: indent guides every level, chevron, icon, name, file count. */
@@ -157,6 +158,20 @@
 .browse-file-row.is-selected .browse-file__more,
 .browse-file__more:focus-visible { opacity: 1; }
 @media (hover: none) { .browse-file__more { opacity: 1; } }
+
+@media (max-width: 639px) {
+  .browse-summary { align-items: flex-start; }
+  .browse-summary__text { flex-basis: 100%; }
+  .browse-summary__actions { width: 100%; }
+  .browse-summary__actions > .btn { flex: 1 1 auto; }
+  .browse-folder > .card__header { align-items: flex-start; padding-inline: var(--space-4); }
+  .browse-folder__heading { flex-basis: 100%; }
+  .browse-folder__title { overflow-wrap: anywhere; }
+  .browse-folder__split { flex: 1 1 auto; }
+  .browse-folder__split > .btn { min-width: 0; }
+  .browse-folder__split > .btn:first-child { flex: 1 1 auto; }
+  .browse-files .browse-file { min-width: 0; }
+}
 
 /* Selection bar: sticks to the bottom of the viewport while files are selected.
    (Shared with search; the integrator may move it to app.css.) */

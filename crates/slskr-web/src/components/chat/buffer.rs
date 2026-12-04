@@ -289,6 +289,31 @@ pub(crate) fn BufferView(
     }
 }
 
+/// Keep chat content as text nodes, making only recognized web URLs interactive.
+fn message_text(text: &str) -> impl IntoView + use<> {
+    let mut finder = linkify::LinkFinder::new();
+    finder
+        .kinds(&[linkify::LinkKind::Url])
+        .url_must_have_scheme(false);
+    finder.spans(text).map(|span| {
+        let label = span.as_str().to_owned();
+        if span.kind().is_some() {
+            let href = if label.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("www.")) {
+                Some(format!("https://{label}"))
+            } else {
+                label.split_once("://").and_then(|(scheme, _)| {
+                    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                        .then(|| label.clone())
+                })
+            };
+            if let Some(href) = href {
+                return view! { <a href=href target="_blank" rel="noopener noreferrer">{label}</a> }.into_any();
+            }
+        }
+        label.into_any()
+    }).collect_view()
+}
+
 fn line_view(entry: Entry, repeat: bool, own_nick: Signal<String>) -> impl IntoView {
     let title = full_time(&entry.at);
     let datetime = entry.at.to_string();
@@ -306,7 +331,7 @@ fn line_view(entry: Entry, repeat: bool, own_nick: Signal<String>) -> impl IntoV
                 <div class="line line--msg" class:line--own=is_own class:line--repeat=repeat>
                     {time}
                     <span class="line__from"><bdi class=format!("line__nick {color}") title=title_nick>{nick}</bdi></span>
-                    <span class="line__text">{text}</span>
+                    <span class="line__text">{message_text(&text)}</span>
                 </div>
             }
             .into_any()

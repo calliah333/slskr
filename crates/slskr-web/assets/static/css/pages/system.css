@@ -19,6 +19,34 @@
 .maintenance-message > .alert { margin-top: var(--space-4); }
 .shares-table .shares-path { max-width: 24rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .shares-table .shares-remote { margin-top: 0.125rem; padding-left: 1.5rem; }
+@media (max-width: 639px) {
+  .shares-table { min-width: 0; }
+  .shares-table thead { display: none; }
+  .shares-table tbody { display: block; }
+  .shares-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2) var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    border-top: 1px solid hsl(var(--border));
+  }
+  .shares-table tbody td { display: block; min-width: 0; padding: 0; border: 0; }
+  .shares-table tbody td:first-child,
+  .shares-table .shares-path { grid-column: 1 / -1; overflow-wrap: anywhere; }
+  .shares-table td.shrink { width: auto; }
+  .shares-table tbody td::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 0.125rem;
+    color: hsl(var(--muted-foreground));
+    font-size: 0.6875rem;
+    text-align: left;
+  }
+  .shares-table tbody td:first-child::before { content: none; }
+  .shares-table .shares-path { max-width: none; overflow-wrap: anywhere; white-space: normal; }
+  .shares-table .shares-remote { padding-left: 0; overflow-wrap: anywhere; }
+  .shares-table td.num { text-align: left; }
+}
 
 /* Files */
 .files-toolbar {
@@ -83,6 +111,8 @@
 .log-file-name { margin-bottom: var(--space-3); overflow-wrap: anywhere; }
 .log-file-content { max-height: 65vh; }
 @media (max-width: 639px) {
+  .system-tabs { gap: var(--space-1); }
+  .system-tabs > .tabs__tab { min-height: 2.75rem; padding-inline: var(--space-3); }
   .log-toolbar { padding: var(--space-3) var(--space-4); }
   .log-footer { padding: var(--space-2) var(--space-4); }
   .log-line {

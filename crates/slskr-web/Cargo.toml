@@ -25,3 +25,4 @@ gloo-net = { version = "0.6", default-features = false, features = ["http", "jso
 gloo-timers = { version = "0.3", features = ["futures"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 console_error_panic_hook = "0.1"
+linkify = "0.12"

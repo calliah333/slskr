@@ -170,6 +170,7 @@ purpose, so keep administrator access to trusted people.
 | POST | `/api/transfers/uploads/{id}/cancel` | readwrite | | 204 |
 | POST | `/api/batches` | readwrite | `CreateBatch` `{username, files, id?, search_id?, destination?, external_id?}` | 201/207/200 `CreatedBatch` `{batch, failed}`; 409 if the id exists |
 | GET | `/api/batches/{id}` | readonly | | `Batch`, with its transfers |
+| POST | `/api/users/{username}/ban` | admin session | | 204; adds the exact username to `blacklist.users`, including while offline |
 | GET | `/api/users/{username}/browse` | readwrite | | `BrowseResponse`, the user's shares (can take minutes) |
 | GET | `/api/users/{username}/browse/status` | readonly | | `BrowseStatus` of a running browse; 404 when none |
 | GET | `/api/users/{username}/directory` | readwrite | `?path=<remote directory>` | `[Directory]` |

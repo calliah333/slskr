@@ -44,20 +44,9 @@ impl TransferService {
     pub(super) fn ban_looping_user(&self, username: String) {
         let service = self.clone();
         tokio::spawn(async move {
-            let options = &service.0.core.options;
-            let mut users = options.get().blacklist.users.clone();
-            if users
-                .iter()
-                .any(|user| user.eq_ignore_ascii_case(&username))
-            {
-                return;
-            }
-            users.push(username.clone());
-            match options
-                .patch(serde_json::json!({ "blacklist": { "users": users } }))
-                .await
-            {
-                Ok(_) => tracing::warn!(
+            match service.0.core.options.ban_user(&username).await {
+                Ok(false) => (),
+                Ok(true) => tracing::warn!(
                     %username,
                     "banned a user whose uploads kept failing in a loop; remove them from the blacklist to undo"
                 ),
