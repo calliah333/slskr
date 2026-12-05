@@ -2028,7 +2028,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "repo-checks"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "reqwest"
@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "slskr"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "slskr-types"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jiff",
  "serde",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "slskr-web"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "soulseek"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "flate2",
