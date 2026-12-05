@@ -259,8 +259,10 @@ pub fn DirectoryTree(
         on_select,
         actions: expect_context::<BrowseActions>(),
     });
-    // Selecting a folder (from the filter, a breadcrumb or the parent) reveals it.
+    // Selecting a folder (from the filter, a breadcrumb, the parent or a `path` link) reveals
+    // it: its ancestors expand, and once they render the row scrolls into view.
     let reveal = context.clone();
+    let tree = NodeRef::<leptos::html::Div>::new();
     Effect::new(move |_| {
         if let Some(index) = reveal.selected.get() {
             for ancestor in reveal.shares.lineage(index).into_iter().rev().skip(1) {
@@ -269,6 +271,18 @@ pub fn DirectoryTree(
                     signal.set(true);
                 }
             }
+            request_animation_frame(move || {
+                let row = tree.get_untracked().and_then(|tree| {
+                    tree.query_selector(&format!("[data-index=\"{index}\"]"))
+                        .ok()
+                        .flatten()
+                });
+                if let Some(row) = row {
+                    let options = web_sys::ScrollIntoViewOptions::new();
+                    options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                    row.scroll_into_view_with_scroll_into_view_options(&options);
+                }
+            });
         }
     });
     let query = Memo::new(move |_| filter.with(|filter| filter.trim().to_lowercase()));
@@ -278,7 +292,7 @@ pub fn DirectoryTree(
         handle_key(&event, &keyboard, filtering.get_untracked());
     };
     view! {
-        <div class="browse-tree" role="tree" aria-label="Folders" on:keydown=on_keydown>
+        <div class="browse-tree" role="tree" aria-label="Folders" node_ref=tree on:keydown=on_keydown>
             {move || if filtering.get() {
                 let context = context.clone();
                 (move || {
