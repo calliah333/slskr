@@ -29,7 +29,7 @@ use crate::{
     services::{
         api,
         events::{Event, Status as EventsStatus, Topic, use_events},
-        util,
+        util::{self, spawn_in},
     },
     ui::{
         Alert, Badge, Button, DropdownMenu, EmptyState, Icon, Loading, Modal, ModalAction, Pager,
@@ -87,17 +87,6 @@ impl Filter {
         Self::Failed,
     ];
 
-    fn value(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Active => "active",
-            Self::Queued => "queued",
-            Self::Retrying => "retrying",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -117,6 +106,18 @@ impl Filter {
             Self::All | Self::Active | Self::Queued | Self::Retrying => CompletedFilter::All,
             Self::Completed => CompletedFilter::Succeeded,
             Self::Failed => CompletedFilter::Failed,
+        }
+    }
+
+    /// The files the filter's tab counts.
+    fn count(self, counts: &Counts) -> usize {
+        match self {
+            Self::All => counts.files,
+            Self::Active => counts.active,
+            Self::Queued => counts.queued,
+            Self::Retrying => counts.retrying,
+            Self::Completed => counts.succeeded,
+            Self::Failed => counts.failed + counts.cancelled,
         }
     }
 
@@ -457,7 +458,7 @@ impl Page {
     }
 
     fn base(self) -> String {
-        config::url_base().trim_end_matches('/').to_owned()
+        config::url_base()
     }
 }
 
@@ -543,9 +544,8 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let pages = Signal::derive(move || {
         let completed = counts.with(|c| match filter.get() {
             Filter::All => c.succeeded + c.failed + c.cancelled,
-            Filter::Completed => c.succeeded,
-            Filter::Failed => c.failed + c.cancelled,
             Filter::Active | Filter::Queued | Filter::Retrying => 0,
+            other => other.count(c),
         });
         u32::try_from(completed)
             .unwrap_or(u32::MAX)
@@ -564,7 +564,6 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     // Actions run in the page's owner, not the clicked control's: a menu, the selection
     // bar or a row can unmount while the requests are still running.
     let owner = StoredValue::new(Owner::current().expect("the page has an owner"));
-    let in_page = move |f: Box<dyn FnOnce()>| owner.with_value(|owner| owner.with(f));
 
     // The list is fetched on load, on reconnect and every 30 s; the `transfers` topic
     // keeps it current in between. A hidden page keeps the list but renders it when shown.
@@ -598,17 +597,15 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             collection(direction),
             text_param()
         );
-        in_page(Box::new(move || {
-            spawn_local_scoped_with_cancellation(async move {
-                let result = api::get::<TransferListSummary>(&url).await;
-                if summaries.try_get_value() == Some(ticket)
-                    && let Ok(result) = result
-                    && summary.with_untracked(|current| current.as_ref() != Some(&result))
-                {
-                    summary.set(Some(result));
-                }
-            });
-        }));
+        spawn_in(owner, async move {
+            let result = api::get::<TransferListSummary>(&url).await;
+            if summaries.try_get_value() == Some(ticket)
+                && let Ok(result) = result
+                && summary.with_untracked(|current| current.as_ref() != Some(&result))
+            {
+                summary.set(Some(result));
+            }
+        });
     };
     let validator = StoredValue::new(None::<(String, String)>);
     let fetches = StoredValue::new(0_u64);
@@ -634,42 +631,35 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             live.begin_fetch();
         });
         fetch_summary();
-        in_page(Box::new(move || {
-            spawn_local_scoped_with_cancellation(async move {
-                let snapshot = api::get_if_changed::<Vec<Transfer>>(&url, etag.as_deref()).await;
-                // A newer fetch (or a view change) supersedes this one.
-                if fetches.try_get_value() != Some(ticket) {
-                    return;
+        spawn_in(owner, async move {
+            let snapshot = api::get_if_changed::<Vec<Transfer>>(&url, etag.as_deref()).await;
+            // A newer fetch (or a view change) supersedes this one.
+            if fetches.try_get_value() != Some(ticket) {
+                return;
+            }
+            let message = match snapshot {
+                Ok(Some((list, etag))) => {
+                    live.update_value(|live| live.finish_fetch(list));
+                    render();
+                    validator.set_value(etag.map(|etag| (url, etag)));
+                    None
                 }
-                match snapshot {
-                    Ok(Some((list, etag))) => {
-                        live.update_value(|live| live.finish_fetch(list));
-                        render();
-                        validator.set_value(etag.map(|etag| (url, etag)));
-                        if load_error.with_untracked(Option::is_some) {
-                            load_error.set(None);
-                        }
-                    }
-                    Ok(None) => {
-                        live.update_value(live::LiveList::end_fetch);
-                        if load_error.with_untracked(Option::is_some) {
-                            load_error.set(None);
-                        }
-                    }
-                    Err(error) => {
-                        live.update_value(live::LiveList::end_fetch);
-                        let message = error.to_string();
-                        if load_error.with_untracked(|previous| previous.as_ref() != Some(&message))
-                        {
-                            load_error.set(Some(message));
-                        }
-                    }
+                Ok(None) => {
+                    live.update_value(live::LiveList::end_fetch);
+                    None
                 }
-                if loading.get_untracked() {
-                    loading.set(false);
+                Err(error) => {
+                    live.update_value(live::LiveList::end_fetch);
+                    Some(error.to_string())
                 }
-            });
-        }));
+            };
+            if load_error.with_untracked(|previous| *previous != message) {
+                load_error.set(message);
+            }
+            if loading.get_untracked() {
+                loading.set(false);
+            }
+        });
     };
     // A new page starts at the top.
     Effect::new(move |previous: Option<u32>| {
@@ -757,20 +747,18 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         }
         working.set(Some(operation));
         action_error.set(None);
-        in_page(Box::new(move || {
-            spawn_local_scoped_with_cancellation(async move {
-                let errors = match operation {
-                    Operation::Retry => retry(files).await,
-                    Operation::Cancel | Operation::Remove => {
-                        change_transfers(direction, operation, files).await
-                    }
-                };
-                if !errors.is_empty() {
-                    action_error.set(Some(errors.into_iter().collect::<Vec<_>>().join("; ")));
+        spawn_in(owner, async move {
+            let errors = match operation {
+                Operation::Retry => retry(files).await,
+                Operation::Cancel | Operation::Remove => {
+                    change_transfers(direction, operation, files).await
                 }
-                working.set(None);
-            });
-        }));
+            };
+            if !errors.is_empty() {
+                action_error.set(Some(errors.into_iter().collect::<Vec<_>>().join("; ")));
+            }
+            working.set(None);
+        });
     });
 
     let page = Page {
@@ -801,15 +789,13 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         }
         working.set(Some(Operation::Remove));
         action_error.set(None);
-        in_page(Box::new(move || {
-            spawn_local_scoped_with_cancellation(async move {
-                let url = format!("{}/completed", collection(direction));
-                if let Err(error) = api::request_text(Method::DELETE, &url, None).await {
-                    action_error.set(Some(error.to_string()));
-                }
-                working.set(None);
-            });
-        }));
+        spawn_in(owner, async move {
+            let url = format!("{}/completed", collection(direction));
+            if let Err(error) = api::request_text(Method::DELETE, &url, None).await {
+                action_error.set(Some(error.to_string()));
+            }
+            working.set(None);
+        });
     };
 
     let compact = util::stored_flag(COMPACT_KEY);
@@ -855,7 +841,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     };
 
     let title = if is_download { "Downloads" } else { "Uploads" };
-    let filter_value = Signal::derive(move || filter.get().value().to_owned());
+    let filter_value = Signal::derive(move || filter.get().label().to_lowercase());
     let empty = Signal::derive(move || index.with(Vec::is_empty));
     let no_matches = Signal::derive(move || layout.with(Vec::is_empty));
     let base = page.base();
@@ -898,17 +884,10 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                     <div class="tabs transfers-filter" role="group" aria-label="Filter by state">
                         {Filter::ALL.into_iter().map(|option| {
                             let selected = Memo::new(move |_| filter.get() == option);
-                            let count = move || counts.with(|c| match option {
-                                Filter::All => c.files,
-                                Filter::Active => c.active,
-                                Filter::Queued => c.queued,
-                                Filter::Retrying => c.retrying,
-                                Filter::Completed => c.succeeded,
-                                Filter::Failed => c.failed + c.cancelled,
-                            });
+                            let count = move || counts.with(|c| option.count(c));
                             view! {
                                 <button type="button" class="tabs__tab" class:is-active=selected
-                                    data-filter=option.value()
+                                    data-filter=option.label().to_lowercase()
                                     title=move || format!("{} {}", util::group_digits(count()), option.label().to_lowercase())
                                     aria-pressed=move || selected.get().to_string()
                                     on:click=move |_| filter.set(option)>
@@ -1045,29 +1024,24 @@ fn apply_snapshot(
     }
 }
 
+/// The total and the current speed; the tabs below count each state.
 fn summary_badges(counts: Counts, speed: f64, is_download: bool) -> impl IntoView {
     let total = format!(
         "{} · {}",
         util::plural(counts.files, "file", "files"),
         util::format_bytes(counts.bytes as f64)
     );
-    let mut badges = Vec::new();
-    if counts.files > 0 {
-        badges.push(view! { <Badge variant="outline" text=total/> }.into_any());
+    let icon = if is_download {
+        "arrow-down"
+    } else {
+        "arrow-up"
+    };
+    view! {
+        {(counts.files > 0).then(|| view! { <Badge variant="outline" text=total/> })}
+        {(speed > 0.0).then(|| view! {
+            <Badge variant="primary" icon=icon text=util::format_speed(speed) title="Current speed"/>
+        })}
     }
-    // The tabs below count each state.
-    if speed > 0.0 {
-        let icon = if is_download {
-            "arrow-down"
-        } else {
-            "arrow-up"
-        };
-        badges.push(
-            view! { <Badge variant="primary" icon=icon text=util::format_speed(speed) title="Current speed"/> }
-                .into_any(),
-        );
-    }
-    badges.collect_view()
 }
 
 /// The floating bar with actions for the selected rows.

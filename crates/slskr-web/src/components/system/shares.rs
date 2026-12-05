@@ -7,7 +7,7 @@ use crate::{
     components::app::AppContext,
     config,
     services::{api, util},
-    ui::{Alert, Badge, Card, EmptyState, Icon, Progress, Stat},
+    ui::{Alert, Badge, Card, EmptyState, Icon, Progress, Stat, spinner_or},
 };
 
 /// Badge variant and text for the scan as a whole.
@@ -87,7 +87,7 @@ pub fn Shares() -> impl IntoView {
     });
 
     let base = config::url_base();
-    let settings_href = format!("{}/settings?section=shares", base.trim_end_matches('/'));
+    let settings_href = format!("{base}/settings?section=shares");
     let settings_href_empty = settings_href.clone();
     let shared = Memo::new(move |_| {
         shares.with(|s| {
@@ -141,11 +141,7 @@ pub fn Shares() -> impl IntoView {
                                 <button type="button" class="btn btn--sm btn--primary shares-rescan" disabled=move || busy.get()
                                     aria-busy=move || busy.get().then_some("true")
                                     on:click=move |_| request(true)>
-                                    {move || if busy.get() {
-                                        view! { <span class="spinner" aria-hidden="true"></span> }.into_any()
-                                    } else {
-                                        view! { <Icon name="rotate-cw"/> }.into_any()
-                                    }}
+                                    {spinner_or(move || busy.get(), "rotate-cw")}
                                     "Rescan shares"
                                 </button>
                             }.into_any()

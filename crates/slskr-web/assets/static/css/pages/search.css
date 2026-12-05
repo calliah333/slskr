@@ -270,8 +270,7 @@
   .folder-card__title { flex-basis: calc(100% - 3rem); }
   .folder-card__actions { width: 100%; padding-left: var(--space-8); }
   .folder-card__bar { padding-inline: var(--space-3); }
-  .folder-card__bar > .btn,
-  .folder-card__bar > .split-button { flex: 1 1 auto; }
+  .folder-card__bar > .btn { flex: 1 1 auto; }
 }
 
 /* Split button: main action and a chevron menu joined edge to edge. */
@@ -357,4 +356,3 @@
 .folder-card__message { flex: 1 1 100%; }
 .results-more { display: flex; flex-direction: column; gap: var(--space-2); }
 
-/* Right-click menu (src/ui/context_menu.rs), placed at the pointer. */

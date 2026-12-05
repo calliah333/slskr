@@ -24,55 +24,22 @@ use crate::{
 };
 use charts::{ChartLegend, HistoryChart, Sparkline};
 
-#[derive(Clone, Copy)]
-struct Period {
-    label: &'static str,
-    days: Option<i64>,
-    buckets: usize,
-}
-const PERIODS: [Period; 7] = [
-    Period {
-        label: "24h",
-        days: Some(1),
-        buckets: 24,
-    },
-    Period {
-        label: "7d",
-        days: Some(7),
-        buckets: 84,
-    },
-    Period {
-        label: "30d",
-        days: Some(30),
-        buckets: 60,
-    },
-    Period {
-        label: "90d",
-        days: Some(90),
-        buckets: 90,
-    },
-    Period {
-        label: "180d",
-        days: Some(180),
-        buckets: 90,
-    },
-    Period {
-        label: "1y",
-        days: Some(365),
-        buckets: 100,
-    },
-    Period {
-        label: "All",
-        days: None,
-        buckets: 100,
-    },
+/// The history ranges: label, days back (`None`: everything) and chart buckets.
+const PERIODS: [(&str, Option<i64>, usize); 7] = [
+    ("24h", Some(1), 24),
+    ("7d", Some(7), 84),
+    ("30d", Some(30), 60),
+    ("90d", Some(90), 90),
+    ("180d", Some(180), 90),
+    ("1y", Some(365), 100),
+    ("All", None, 100),
 ];
 
 /// One report: `None` while it loads, then its result.
 type Slot<T> = RwSignal<Option<Result<T, String>>>;
 
 /// The history reports, each filled independently as its request answers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Reports {
     summary: Slot<TransferSummaryReport>,
     histogram: Slot<TransferHistogram>,
@@ -86,20 +53,6 @@ struct Reports {
 }
 
 impl Reports {
-    fn new() -> Self {
-        Self {
-            summary: RwSignal::new(None),
-            histogram: RwSignal::new(None),
-            uploads: RwSignal::new(None),
-            downloads: RwSignal::new(None),
-            directories: RwSignal::new(None),
-            upload_pareto: RwSignal::new(None),
-            download_pareto: RwSignal::new(None),
-            upload_errors: RwSignal::new(None),
-            download_errors: RwSignal::new(None),
-        }
-    }
-
     fn clear_tabs(self) {
         self.uploads.set(None);
         self.downloads.set(None);
@@ -153,8 +106,7 @@ fn count(report: &TransferSummaryReport, direction: TransferDirection) -> u64 {
         .get(&direction)
         .map_or_default(|states| states.values().map(|summary| summary.count).sum())
 }
-fn directory_label(path: Option<&str>) -> String {
-    let path = path.unwrap_or_default();
+fn directory_label(path: &str) -> String {
     let parts = path
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
@@ -185,14 +137,14 @@ pub(crate) fn time_ago(time: Timestamp) -> impl IntoView {
 pub fn Dashboard() -> impl IntoView {
     let cache = expect_context::<ReportCache>();
     let period = RwSignal::new(2_usize);
-    let data = Reports::new();
+    let data = Reports::default();
     let tab = RwSignal::new("users".to_owned());
     // Bumped per load so a slow response for an earlier period cannot overwrite a newer one.
     let generation = StoredValue::new(0_u64);
 
     Effect::new(move |previous: Option<ReportWindow>| {
         let period = period.get();
-        let selected = PERIODS[period];
+        let (_, days, buckets) = PERIODS[period];
         let active_tab = tab.get();
         let previous = previous.filter(|window| window.period == period);
         let new_period = previous.is_none();
@@ -201,7 +153,7 @@ pub fn Dashboard() -> impl IntoView {
             let now = Timestamp::now();
             let end =
                 Timestamp::from_second((now.as_second().div_euclid(60) + 1) * 60).unwrap_or(now);
-            let start = selected.days.map_or(Timestamp::UNIX_EPOCH, |days| {
+            let start = days.map_or(Timestamp::UNIX_EPOCH, |days| {
                 end - SignedDuration::from_hours(24 * days)
             });
             ReportWindow {
@@ -224,7 +176,7 @@ pub fn Dashboard() -> impl IntoView {
             }};
         }
         if new_period {
-            load!(histogram, histogram, selected.buckets);
+            load!(histogram, histogram, buckets);
         }
         // Give the chart the first turn on SQLite's transfer connection.
         if data.histogram.with(Option::is_none) {
@@ -254,11 +206,11 @@ pub fn Dashboard() -> impl IntoView {
 
     let period_items = PERIODS
         .iter()
-        .map(|period| TabItem::new(period.label, period.label))
+        .map(|(label, ..)| TabItem::new(*label, *label))
         .collect::<Vec<_>>();
-    let period_value = Signal::derive(move || PERIODS[period.get()].label.to_owned());
+    let period_value = Signal::derive(move || PERIODS[period.get()].0.to_owned());
     let pick_period = Callback::new(move |label: String| {
-        if let Some(index) = PERIODS.iter().position(|period| period.label == label) {
+        if let Some(index) = PERIODS.iter().position(|(period, ..)| *period == label) {
             period.set(index);
         }
     });
@@ -301,8 +253,8 @@ pub fn Dashboard() -> impl IntoView {
 /// The slot's content: a skeleton while loading, an alert on failure, `ready` once loaded.
 fn slot_view<T>(
     value: Option<Result<T, String>>,
-    loading: fn() -> AnyView,
-    ready: impl Fn(T) -> AnyView,
+    loading: impl FnOnce() -> AnyView,
+    ready: impl FnOnce(T) -> AnyView,
 ) -> AnyView {
     match value {
         None => loading(),
@@ -472,51 +424,87 @@ fn LiveStats() -> impl IntoView {
     }
 }
 
-fn empty_row(columns: usize, text: &'static str) -> AnyView {
-    view! { <tr class="empty-row"><td colspan=columns.to_string()>{text}</td></tr> }.into_any()
+/// A report under the chart: its title (with `tabs` beside it) over `content`.
+fn report(
+    title: &'static str,
+    tabs: Option<AnyView>,
+    content: impl IntoView + 'static,
+) -> impl IntoView {
+    let row = tabs.is_some();
+    view! {
+        <section class="report">
+            <div class="report__head" class:report__head--row=row>
+                <h3 class="report__title">{title}</h3>
+                {tabs}
+            </div>
+            {content}
+        </section>
+    }
+}
+
+/// A report's table: [`slot_view`] with a skeleton of its columns while loading, then the
+/// `head` columns (`(class, label)`) and a row per item, or `empty` without items.
+fn report_table<T>(
+    value: Option<Result<Vec<T>, String>>,
+    head: &'static [(&'static str, &'static str)],
+    empty: &'static str,
+    row: impl Fn(usize, T) -> AnyView,
+) -> AnyView {
+    let columns = head.len();
+    slot_view(
+        value,
+        || table_skeleton(columns),
+        |rows| {
+            view! {
+        <div class="table-wrap">
+            <table class="table table--compact">
+                <thead><tr>
+                    {head.iter().map(|&(class, label)| view! { <th class=(!class.is_empty()).then_some(class)>{label}</th> }).collect_view()}
+                </tr></thead>
+                <tbody>
+                    {if rows.is_empty() {
+                        view! { <tr class="empty-row"><td colspan=columns.to_string()>{empty}</td></tr> }.into_any()
+                    } else {
+                        rows.into_iter().enumerate().map(|(index, item)| row(index, item)).collect_view().into_any()
+                    }}
+                </tbody>
+            </table>
+        </div>
+    }.into_any()
+        },
+    )
 }
 
 fn leaderboard_view(
     uploads: Slot<TransferLeaderboard>,
     downloads: Slot<TransferLeaderboard>,
 ) -> impl IntoView {
-    let base = config::url_base();
-    let base = base.trim_end_matches('/').to_owned();
     let section = move |title: &'static str, slot: Slot<TransferLeaderboard>| {
-        let base = base.clone();
-        view! {
-            <section class="report">
-                <div class="report__head">
-                    <h3 class="report__title">{title}</h3>
-                </div>
-                {move || {
-                    let base = base.clone();
-                    slot_view(slot.get(), || table_skeleton(4), move |rows| view! {
-                        <div class="table-wrap">
-                            <table class="table table--compact">
-                                <thead><tr><th>"User"</th><th class="num">"Files"</th><th class="num">"Size"</th><th class="num">"Avg speed"</th></tr></thead>
-                                <tbody>
-                                    {if rows.is_empty() { empty_row(4, "No transfers in this period") } else {
-                                        rows.into_iter().map(|row| {
-                                            let username = row.username.unwrap_or_default();
-                                            let href = format!("{base}/users?username={}", util::encode_uri_component(&username));
-                                            view! {
-                                                <tr>
-                                                    <td class="report__user"><A href=href attr:class="truncate">{username}</A></td>
-                                                    <td class="num">{util::group_digits(row.count)}</td>
-                                                    <td class="num">{pretty_bytes(row.total_bytes)}</td>
-                                                    <td class="num">{util::format_speed(row.average_speed)}</td>
-                                                </tr>
-                                            }
-                                        }).collect_view().into_any()
-                                    }}
-                                </tbody>
-                            </table>
-                        </div>
-                    }.into_any())
-                }}
-            </section>
-        }
+        report(title, None, move || {
+            const HEAD: &[(&str, &str)] = &[
+                ("", "User"),
+                ("num", "Files"),
+                ("num", "Size"),
+                ("num", "Avg speed"),
+            ];
+            report_table(slot.get(), HEAD, "No transfers in this period", |_, row| {
+                let username = row.username.unwrap_or_default();
+                let href = format!(
+                    "{}/users?username={}",
+                    config::url_base(),
+                    util::encode_uri_component(&username)
+                );
+                view! {
+                    <tr>
+                        <td class="report__user"><A href=href attr:class="truncate">{username}</A></td>
+                        <td class="num">{util::group_digits(row.count)}</td>
+                        <td class="num">{pretty_bytes(row.total_bytes)}</td>
+                        <td class="num">{util::format_speed(row.average_speed)}</td>
+                    </tr>
+                }
+                .into_any()
+            })
+        })
     };
     view! {
         <div class="grid grid--2 reports-grid">
@@ -527,36 +515,32 @@ fn leaderboard_view(
 }
 
 fn directories_view(directories: Slot<Vec<TransferDirectorySummary>>) -> impl IntoView {
-    view! {
-        <section class="report">
-            <div class="report__head">
-                <h3 class="report__title">"Your most downloaded folders"</h3>
-            </div>
-            {move || slot_view(directories.get(), || table_skeleton(4), |rows| view! {
-                <div class="table-wrap">
-                    <table class="table table--compact">
-                        <thead><tr><th class="shrink num">"#"</th><th>"Folder"</th><th class="num">"Downloads"</th><th class="num">"Users"</th></tr></thead>
-                        <tbody>
-                            {if rows.is_empty() { empty_row(4, "No data for this period") } else {
-                                rows.into_iter().enumerate().map(|(index, row)| {
-                                    let path = row.directory.unwrap_or_default();
-                                    let label = directory_label(Some(&path));
-                                    view! {
-                                        <tr>
-                                            <td class="num muted">{index + 1}</td>
-                                            <td class="report__path"><span class="mono truncate" title=path>{label}</span></td>
-                                            <td class="num">{util::group_digits(row.count)}</td>
-                                            <td class="num">{util::group_digits(row.distinct_users)}</td>
-                                        </tr>
-                                    }
-                                }).collect_view().into_any()
-                            }}
-                        </tbody>
-                    </table>
-                </div>
-            }.into_any())}
-        </section>
-    }
+    const HEAD: &[(&str, &str)] = &[
+        ("shrink num", "#"),
+        ("", "Folder"),
+        ("num", "Downloads"),
+        ("num", "Users"),
+    ];
+    report("Your most downloaded folders", None, move || {
+        report_table(
+            directories.get(),
+            HEAD,
+            "No data for this period",
+            |index, row| {
+                let path = row.directory.unwrap_or_default();
+                let label = directory_label(&path);
+                view! {
+                <tr>
+                    <td class="num muted">{index + 1}</td>
+                    <td class="report__path"><span class="mono truncate" title=path>{label}</span></td>
+                    <td class="num">{util::group_digits(row.count)}</td>
+                    <td class="num">{util::group_digits(row.distinct_users)}</td>
+                </tr>
+            }
+            .into_any()
+            },
+        )
+    })
 }
 
 fn direction_badge(direction: TransferDirection) -> impl IntoView {
@@ -570,11 +554,11 @@ fn direction_badge(direction: TransferDirection) -> impl IntoView {
     }
 }
 
-fn direction_tabs(value: RwSignal<String>, label: &'static str) -> impl IntoView {
-    view! {
+fn direction_tabs(value: RwSignal<String>, label: &'static str) -> Option<AnyView> {
+    Some(view! {
         <Tabs label=label value=value on_change=Callback::new(move |picked| value.set(picked))
             items=vec![TabItem::new("All", "All"), TabItem::new("Upload", "Uploads"), TabItem::new("Download", "Downloads")]/>
-    }
+    }.into_any())
 }
 
 /// Both directions of a report, merged by `order` and cut to ten when showing all.
@@ -601,78 +585,64 @@ fn pick<T: Clone + Send + Sync + 'static>(
 }
 
 fn errors_view(data: Reports) -> impl IntoView {
+    const PARETO: &[(&str, &str)] = &[("", "Error"), ("num", "Count"), ("num", "Users")];
+    const RECENT: &[(&str, &str)] = &[
+        ("", "When"),
+        ("", "Direction"),
+        ("", "User"),
+        ("", "File"),
+        ("", "Error"),
+    ];
     let pareto_direction = RwSignal::new("All".to_owned());
     let recent_direction = RwSignal::new("All".to_owned());
+    let pareto = move || {
+        let rows = pick(
+            &pareto_direction.get(),
+            data.upload_pareto,
+            data.download_pareto,
+            |rows| rows.sort_by_key(|row| std::cmp::Reverse(row.count)),
+        );
+        report_table(rows, PARETO, "No errors in this period", |_, row| {
+            let error = row.error.unwrap_or_default();
+            view! {
+                <tr>
+                    <td class="report__error"><span class="truncate" title=error>{util::truncate(&error, 160)}</span></td>
+                    <td class="num">{util::group_digits(row.count)}</td>
+                    <td class="num">{util::group_digits(row.distinct_users)}</td>
+                </tr>
+            }
+            .into_any()
+        })
+    };
+    let recent = move || {
+        let rows = pick(
+            &recent_direction.get(),
+            data.upload_errors,
+            data.download_errors,
+            |rows| rows.sort_by_key(|row| std::cmp::Reverse(row.ended_at)),
+        );
+        report_table(rows, RECENT, "No errors in this period", |_, row| {
+            let exception = row.error.unwrap_or_default();
+            let basename = util::get_file_name(&row.filename).to_owned();
+            view! {
+                <tr>
+                    <td class="muted">{row.ended_at.map_or_else(|| "—".into_any(), |time| time_ago(time).into_any())}</td>
+                    <td>{direction_badge(row.direction)}</td>
+                    <td class="nowrap">{row.username}</td>
+                    <td class="report__file"><span class="truncate" title=row.filename>{basename}</span></td>
+                    <td class="report__error"><span class="truncate" title=exception>{util::truncate(&exception, 160)}</span></td>
+                </tr>
+            }
+            .into_any()
+        })
+    };
     view! {
         <div class="stack stack--lg">
             {move || slot_view(data.histogram.get(), chart_skeleton, |histogram| view! {
                 <HistoryChart histogram errors=true/>
             }.into_any())}
-            <section class="report">
-                <div class="report__head report__head--row">
-                    <h3 class="report__title">"Failures by error"</h3>
-                    {direction_tabs(pareto_direction, "Error type direction")}
-                </div>
-                {move || {
-                    let rows = pick(&pareto_direction.get(), data.upload_pareto, data.download_pareto,
-                        |rows| rows.sort_by_key(|row| std::cmp::Reverse(row.count)));
-                    slot_view(rows, || table_skeleton(3), |rows| view! {
-                        <div class="table-wrap">
-                            <table class="table table--compact">
-                                <thead><tr><th>"Error"</th><th class="num">"Count"</th><th class="num">"Users"</th></tr></thead>
-                                <tbody>
-                                    {if rows.is_empty() { empty_row(3, "No errors in this period") } else {
-                                        rows.into_iter().map(|row| {
-                                            let error = row.error.unwrap_or_default();
-                                            view! {
-                                                <tr>
-                                                    <td class="report__error"><span class="truncate" title=error>{util::truncate(&error, 160)}</span></td>
-                                                    <td class="num">{util::group_digits(row.count)}</td>
-                                                    <td class="num">{util::group_digits(row.distinct_users)}</td>
-                                                </tr>
-                                            }
-                                        }).collect_view().into_any()
-                                    }}
-                                </tbody>
-                            </table>
-                        </div>
-                    }.into_any())
-                }}
-            </section>
-            <section class="report">
-                <div class="report__head report__head--row">
-                    <h3 class="report__title">"Recent failed transfers"</h3>
-                    {direction_tabs(recent_direction, "Recent error direction")}
-                </div>
-                {move || {
-                    let rows = pick(&recent_direction.get(), data.upload_errors, data.download_errors,
-                        |rows| rows.sort_by_key(|row| std::cmp::Reverse(row.ended_at)));
-                    slot_view(rows, || table_skeleton(5), |rows| view! {
-                        <div class="table-wrap">
-                            <table class="table table--compact">
-                                <thead><tr><th>"When"</th><th>"Direction"</th><th>"User"</th><th>"File"</th><th>"Error"</th></tr></thead>
-                                <tbody>
-                                    {if rows.is_empty() { empty_row(5, "No errors in this period") } else {
-                                        rows.into_iter().map(|row| {
-                                            let exception = row.error.unwrap_or_default();
-                                            let basename = util::get_file_name(&row.filename).to_owned();
-                                            view! {
-                                                <tr>
-                                                    <td class="muted">{row.ended_at.map_or_else(|| "—".into_any(), |time| time_ago(time).into_any())}</td>
-                                                    <td>{direction_badge(row.direction)}</td>
-                                                    <td class="nowrap">{row.username}</td>
-                                                    <td class="report__file"><span class="truncate" title=row.filename>{basename}</span></td>
-                                                    <td class="report__error"><span class="truncate" title=exception>{util::truncate(&exception, 160)}</span></td>
-                                                </tr>
-                                            }
-                                        }).collect_view().into_any()
-                                    }}
-                                </tbody>
-                            </table>
-                        </div>
-                    }.into_any())
-                }}
-            </section>
+            {report("Failures by error", direction_tabs(pareto_direction, "Error type direction"), pareto)}
+            {report("Recent failed transfers", direction_tabs(recent_direction, "Recent error direction"), recent)}
         </div>
     }
 }

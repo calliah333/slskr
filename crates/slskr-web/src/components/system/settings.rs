@@ -3,8 +3,7 @@
 //!
 //! A sticky sidebar lists five categories; each shows a stack of cards of setting rows.
 //! All categories stay rendered (inactive ones `hidden`) so changes, errors and the save
-//! bar span the whole page. `?section=<card>` scrolls to a card (`settings-<card>`) and
-//! also accepts the anchors of the old one-page layout (`?section=soulseek`).
+//! bar span the whole page. `?section=<card>` scrolls to a card (`settings-<card>`).
 
 mod account;
 mod advanced;
@@ -34,6 +33,7 @@ use crate::{
     ui::{
         Icon, Loading, PageHeader, Toast,
         form::{FormMessage, SaveBar},
+        spinner_or,
     },
 };
 
@@ -297,13 +297,13 @@ pub fn SettingsPage() -> impl IntoView {
         }
     });
 
-    let base = crate::config::url_base().trim_end_matches('/').to_owned();
+    let base = crate::config::url_base();
     view! {
         <div class="settings">
             <PageHeader title="Settings" show_title=true/>
             <PendingRestart/>
             {move || form.top_error.get().map(|message| view! {
-                <FormMessage kind="danger" role="alert" title="Could not save the settings"><p>{message}</p></FormMessage>
+                <FormMessage kind="danger" title="Could not save the settings"><p>{message}</p></FormMessage>
             })}
             <Show when=move || form.settings.with(Option::is_some)
                 fallback=|| view! { <Loading label="Loading settings"/> }>
@@ -429,11 +429,7 @@ fn PendingRestart() -> impl IntoView {
                 </div>
                 <button type="button" class="btn btn--sm pending-restart-button" disabled=restarting
                     aria-busy=move || restarting.get().then_some("true") on:click=restart>
-                    {move || if restarting.get() {
-                        view! { <span class="spinner" aria-hidden="true"></span> }.into_any()
-                    } else {
-                        view! { <Icon name="power"/> }.into_any()
-                    }}
+                    {spinner_or(move || restarting.get(), "power")}
                     "Restart now"
                 </button>
             </div>
@@ -459,21 +455,5 @@ mod tests {
         anchors.sort_unstable();
         anchors.dedup();
         assert_eq!(anchors.len(), count);
-        // Every anchor of the old one-page layout still resolves.
-        for old in [
-            "soulseek",
-            "web",
-            "api-keys",
-            "shares",
-            "downloads",
-            "uploads",
-            "groups",
-            "blacklist",
-            "search",
-            "retention",
-            "logging",
-        ] {
-            assert!(category_of_card(old).is_some(), "{old}");
-        }
     }
 }

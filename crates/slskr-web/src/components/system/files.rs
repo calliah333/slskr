@@ -49,7 +49,6 @@ pub fn Files() -> impl IntoView {
         })
     });
     let base = config::url_base();
-    let base = base.trim_end_matches('/').to_owned();
     view! {
         <div class="system-files stack">
             <nav class="tabs files-roots" aria-label="Folder">
@@ -112,31 +111,25 @@ fn Directory(root: &'static str) -> impl IntoView {
         spawn_local_scoped_with_cancellation(async move {
             match api::get::<FilesystemDirectory>(&endpoint(root, &request_path)).await {
                 Ok(dir) => {
+                    let entry = |name: String, size: Option<u64>, modified| Entry {
+                        path: child_path(&request_path, &name),
+                        name,
+                        is_dir: size.is_none(),
+                        size,
+                        modified,
+                    };
+                    // Folders first, then files, each by name.
                     let mut entries: Vec<Entry> = dir
                         .directories
                         .into_iter()
-                        .map(|d| Entry {
-                            path: child_path(&request_path, &d.name),
-                            name: d.name,
-                            is_dir: true,
-                            size: None,
-                            modified: d.modified_at,
-                        })
+                        .map(|d| entry(d.name, None, d.modified_at))
+                        .chain(
+                            dir.files
+                                .into_iter()
+                                .map(|f| entry(f.name, Some(f.size), f.modified_at)),
+                        )
                         .collect();
-                    entries.sort_by_cached_key(|e| e.name.to_lowercase());
-                    let mut files: Vec<Entry> = dir
-                        .files
-                        .into_iter()
-                        .map(|f| Entry {
-                            path: child_path(&request_path, &f.name),
-                            name: f.name,
-                            is_dir: false,
-                            size: Some(f.size),
-                            modified: f.modified_at,
-                        })
-                        .collect();
-                    files.sort_by_cached_key(|e| e.name.to_lowercase());
-                    entries.extend(files);
+                    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
                     // Drop selections that no longer exist.
                     if !selected.with_untracked(BTreeSet::is_empty) {
                         let paths: BTreeSet<_> =

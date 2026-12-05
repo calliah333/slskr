@@ -1,73 +1,16 @@
 //! `Icon`: inline SVG line icons from a curated set of [lucide](https://lucide.dev) icons
 //! (ISC license, reproduced in `icon_data.rs`). The markup lives in `icon_data.rs`.
 //!
-//! Names are lucide's (`"folder-open"`, `"trash-2"`); a few common aliases are accepted
-//! (see [`ALIASES`]). An unknown name renders `circle-help` and logs a warning in debug
-//! builds. To add an icon, append its lucide name to the list in the generator noted at
-//! the top of `icon_data.rs`, or copy the inner markup of `lucide-static/icons/<name>.svg`
-//! into `ICONS` keeping it sorted.
-//!
-//! Semantic UI icon names the old UI used, and their lucide equivalents:
-//!
-//! | Semantic UI                      | lucide            |
-//! |----------------------------------|-------------------|
-//! | search                           | search            |
-//! | folder, folder open              | folder, folder-open |
-//! | x, close, delete                 | x                 |
-//! | trash alternate                  | trash-2           |
-//! | redo / refresh / sync (alternate)| rotate-cw / refresh-cw |
-//! | lock                             | lock (unlock: lock-open) |
-//! | download, upload                 | download, upload  |
-//! | chevron right / down             | chevron-right / chevron-down |
-//! | plug (connected/disconnected)    | plug / unplug     |
-//! | flask (canary)                   | flask-conical     |
-//! | exclamation circle               | circle-alert      |
-//! | clock, time                      | clock             |
-//! | circle (status)                  | use `StatusDot`   |
-//! | bullhorn (new version)           | megaphone         |
-//! | users, user                      | users, user       |
-//! | stop circle                      | circle-stop       |
-//! | info circle                      | info              |
-//! | sign in, sign out                | log-in, log-out   |
-//! | plus                             | plus              |
-//! | level up alternate               | corner-left-up    |
-//! | left arrow                       | arrow-left        |
-//! | loading circle notch             | loader-circle (with `spin`) |
-//! | check                            | check             |
-//! | arrow up / down                  | arrow-up / arrow-down |
-//! | filter                           | filter            |
-//! | copy                             | copy              |
-//! | comments (rooms), comment (chat) | messages-square, message-square |
-//! | cogs (system)                    | settings          |
-//! | chart bar (dashboard)            | chart-column      |
-//! | adjust (theme)                   | sun / moon / monitor (`ThemeToggle`) |
+//! Names are lucide's (`"folder-open"`, `"trash-2"`). An unknown name renders
+//! `circle-help` and logs a warning in debug builds. To add an icon, copy the inner markup
+//! of `lucide-static/icons/<name>.svg` into `ICONS` keeping it sorted.
 
 use leptos::prelude::*;
 
 use super::icon_data::ICONS;
 
-/// Alternative names accepted by [`Icon`] (`alias -> lucide name`).
-pub const ALIASES: &[(&str, &str)] = &[
-    ("alert-circle", "circle-alert"),
-    ("alert-triangle", "triangle-alert"),
-    ("bar-chart", "chart-column"),
-    ("help", "circle-help"),
-    ("loader", "loader-circle"),
-    ("messages", "messages-square"),
-    ("more-horizontal", "ellipsis"),
-    ("sort", "arrow-up-down"),
-    ("stop", "square"),
-    ("trash", "trash-2"),
-    ("unlock", "lock-open"),
-    ("warning", "triangle-alert"),
-];
-
-/// The inner SVG markup of a named icon, if known (lucide names or [`ALIASES`]).
+/// The inner SVG markup of a named lucide icon, if known.
 pub fn icon_markup(name: &str) -> Option<&'static str> {
-    let name = ALIASES
-        .iter()
-        .find(|(alias, _)| *alias == name)
-        .map_or(name, |(_, real)| real);
     ICONS
         .binary_search_by(|(known, _)| (*known).cmp(name))
         .ok()
@@ -149,11 +92,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icons_are_sorted_and_aliases_resolve() {
+    fn icons_are_sorted_and_found() {
         assert!(ICONS.is_sorted_by(|a, b| a.0 < b.0));
-        for (alias, real) in ALIASES {
-            assert!(icon_markup(real).is_some(), "{alias} -> {real}");
-        }
         assert!(icon_markup("folder-open").is_some());
         assert!(icon_markup("no-such-icon").is_none());
     }

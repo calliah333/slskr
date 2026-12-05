@@ -4,77 +4,15 @@ use std::{
 };
 
 use super::actions::{BrowseActions, MenuAnchor};
-use crate::ui::Icon;
+use crate::{
+    services::util::{current_element, detect_separator},
+    ui::Icon,
+};
 use leptos::{
     prelude::*, reactive::computed::Selector, tachys::html::attribute::custom::custom_attribute,
 };
 use slskr_types::users::{Directory, File};
 use wasm_bindgen::JsCast;
-
-#[derive(Clone)]
-pub struct TreeNode {
-    pub directory: Directory,
-    pub children: Vec<TreeNode>,
-    pub locked: bool,
-}
-
-/// Detects the peer's path separator from the first directory name containing one,
-/// defaulting to `\` like upstream.
-pub fn detect_separator<'a>(names: impl IntoIterator<Item = &'a str>) -> char {
-    names
-        .into_iter()
-        .find_map(|name| {
-            if name.contains('\\') {
-                Some('\\')
-            } else if name.contains('/') {
-                Some('/')
-            } else {
-                None
-            }
-        })
-        .unwrap_or('\\')
-}
-
-/// Builds the directory tree in a single pass by grouping each directory under its
-/// parent path (upstream `Browse.getDirectoryTree`). Each entry carries its locked flag.
-pub fn build_tree(directories: Vec<(Directory, bool)>, separator: char) -> Vec<TreeNode> {
-    let mut by_parent: HashMap<String, Vec<usize>> = HashMap::new();
-    let names: HashSet<String> = directories.iter().map(|(d, _)| d.name.clone()).collect();
-    let mut roots = Vec::new();
-    for (index, (directory, _)) in directories.iter().enumerate() {
-        if let Some((parent, _)) = directory.name.rsplit_once(separator)
-            && names.contains(parent)
-        {
-            by_parent.entry(parent.to_owned()).or_default().push(index);
-        } else {
-            roots.push(index);
-        }
-    }
-    let mut slots: Vec<Option<(Directory, bool)>> = directories.into_iter().map(Some).collect();
-    // Each slot is taken exactly once, so the build is O(N) and never clones files.
-    fn build(
-        index: usize,
-        slots: &mut [Option<(Directory, bool)>],
-        by_parent: &mut HashMap<String, Vec<usize>>,
-    ) -> Option<TreeNode> {
-        let (directory, locked) = slots[index].take()?;
-        let children = by_parent
-            .remove(&directory.name)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|child| build(child, slots, by_parent))
-            .collect();
-        Some(TreeNode {
-            directory,
-            children,
-            locked,
-        })
-    }
-    roots
-        .into_iter()
-        .filter_map(|index| build(index, &mut slots, &mut by_parent))
-        .collect()
-}
 
 /// A folder of [`Shares`]. Folders are stored in pre-order, so the subtree of the folder at
 /// `index` is `index..end`.
@@ -100,57 +38,84 @@ pub struct Shares {
     pub separator: char,
 }
 
+type Slots = [Option<(Directory, bool)>];
+
 impl Shares {
-    pub fn new(mut tree: Vec<TreeNode>, separator: char) -> Self {
-        fn sort(nodes: &mut [TreeNode]) {
-            nodes.sort_by_cached_key(|node| node.directory.name.to_lowercase());
+    /// Lays out the folders of a browse result, each with its locked flag. A folder goes
+    /// under the listed folder its path continues, else at the top level (upstream
+    /// `Browse.getDirectoryTree`).
+    pub fn new(directories: Vec<(Directory, bool)>) -> Self {
+        fn sort(folders: &mut [usize], slots: &Slots) {
+            folders.sort_by_cached_key(|&index| {
+                slots[index]
+                    .as_ref()
+                    .map(|(dir, _)| dir.name.to_lowercase())
+            });
         }
-        fn flatten(
-            node: TreeNode,
+        fn add(
+            index: usize,
             depth: usize,
             parent: Option<usize>,
-            separator: char,
+            slots: &mut Slots,
+            children: &mut HashMap<String, Vec<usize>>,
             shares: &mut Shares,
         ) {
-            let TreeNode {
-                directory,
-                mut children,
-                locked,
-            } = node;
-            let index = shares.nodes.len();
+            let Some((directory, locked)) = slots[index].take() else {
+                return;
+            };
+            let position = shares.nodes.len();
             let label = match parent {
                 None => directory.name.clone(),
                 Some(_) => directory
                     .name
-                    .rsplit(separator)
+                    .rsplit(shares.separator)
                     .next()
-                    .unwrap_or(&directory.name)
+                    .unwrap_or_default()
                     .to_owned(),
             };
+            let mut below = children.remove(&directory.name).unwrap_or_default();
             shares.nodes.push(FlatNode {
                 search: directory.name.to_lowercase(),
                 path: directory.name,
                 label,
                 depth,
                 parent,
-                end: index + 1,
+                end: position + 1,
                 locked,
             });
             shares.files.push(directory.files);
-            sort(&mut children);
-            for child in children {
-                flatten(child, depth + 1, Some(index), separator, shares);
+            sort(&mut below, slots);
+            for child in below {
+                add(child, depth + 1, Some(position), slots, children, shares);
             }
-            shares.nodes[index].end = shares.nodes.len();
+            shares.nodes[position].end = shares.nodes.len();
         }
+
+        let separator = detect_separator(directories.iter().map(|(dir, _)| dir.name.as_str()));
+        let names: HashSet<&str> = directories
+            .iter()
+            .map(|(dir, _)| dir.name.as_str())
+            .collect();
+        let mut children = HashMap::<String, Vec<usize>>::new();
+        let mut roots = Vec::new();
+        for (index, (directory, _)) in directories.iter().enumerate() {
+            match directory.name.rsplit_once(separator) {
+                Some((parent, _)) if names.contains(parent) => {
+                    children.entry(parent.to_owned()).or_default().push(index);
+                }
+                _ => roots.push(index),
+            }
+        }
+        // Each slot is taken once, so the layout is O(N) and never clones files.
+        let mut slots: Vec<_> = directories.into_iter().map(Some).collect();
         let mut shares = Shares {
             nodes: Vec::new(),
             files: Vec::new(),
             separator,
         };
-        sort(&mut tree);
-        for root in tree {
-            flatten(root, 0, None, separator, &mut shares);
+        sort(&mut roots, &slots);
+        for root in roots {
+            add(root, 0, None, &mut slots, &mut children, &mut shares);
         }
         shares
     }
@@ -457,7 +422,7 @@ fn tree_row(index: usize, context: &Arc<TreeContext>, flat: bool, first: bool) -
                 title="Folder actions" aria-haspopup="menu"
                 on:click=move |event| {
                     event.stop_propagation();
-                    if let Some(button) = event.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+                    if let Some(button) = current_element(&event) {
                         actions.open_folder_menu(index, MenuAnchor::Below(button));
                     }
                 }>
@@ -500,9 +465,10 @@ fn handle_key(event: &web_sys::KeyboardEvent, context: &TreeContext, flat: bool)
         .find(|e| row_index(e).is_some())
     };
     let previous_row = |element: &web_sys::Element| {
-        std::iter::successors(element.previous_element_sibling(), |e| {
-            e.previous_element_sibling()
-        })
+        std::iter::successors(
+            element.previous_element_sibling(),
+            web_sys::Element::previous_element_sibling,
+        )
         .find(|e| row_index(e).is_some())
     };
     let has_children = !flat && context.shares.has_children(index);
@@ -543,10 +509,7 @@ fn handle_key(event: &web_sys::KeyboardEvent, context: &TreeContext, flat: bool)
             }
         }
         "Enter" | " " => context.on_select.run(index),
-        "ContextMenu" => context
-            .actions
-            .open_folder_menu(index, MenuAnchor::Below(row)),
-        "F10" if event.shift_key() => context
+        key if key == "ContextMenu" || (key == "F10" && event.shift_key()) => context
             .actions
             .open_folder_menu(index, MenuAnchor::Below(row)),
         _ => return,
@@ -576,17 +539,13 @@ mod tests {
 
     #[test]
     fn flattens_in_sorted_pre_order() {
-        let tree = build_tree(
-            vec![
-                directory("@@a\\Music\\B", 1),
-                directory("@@a\\Music", 0),
-                directory("@@a\\Music\\A", 2),
-                directory("@@a\\Music\\A\\CD1", 3),
-                directory("@@b", 0),
-            ],
-            '\\',
-        );
-        let shares = Shares::new(tree, '\\');
+        let shares = Shares::new(vec![
+            directory("@@a\\Music\\B", 1),
+            directory("@@a\\Music", 0),
+            directory("@@a\\Music\\A", 2),
+            directory("@@a\\Music\\A\\CD1", 3),
+            directory("@@b", 0),
+        ]);
         let paths: Vec<&str> = shares.nodes.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(
             paths,

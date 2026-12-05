@@ -82,29 +82,14 @@ impl ContextMenuState {
         label: impl Into<String>,
         entries: Vec<MenuEntry>,
     ) -> Self {
-        let (x, y) = rect(element).map_or((0.0, 0.0), |(left, bottom)| (left, bottom + 4.0));
+        let rect = element.get_bounding_client_rect();
         Self {
-            x,
-            y,
+            x: rect.left(),
+            y: rect.bottom() + 4.0,
             label: label.into(),
             entries,
         }
     }
-}
-
-/// `getBoundingClientRect()` left and bottom, without the `DomRect` web-sys feature.
-fn rect(element: &web_sys::Element) -> Option<(f64, f64)> {
-    let function = js_sys::Reflect::get(element, &JsValue::from_str("getBoundingClientRect"))
-        .ok()?
-        .dyn_into::<js_sys::Function>()
-        .ok()?;
-    let rect = function.call0(element).ok()?;
-    let read = |name: &str| {
-        js_sys::Reflect::get(&rect, &JsValue::from_str(name))
-            .ok()
-            .and_then(|value| value.as_f64())
-    };
-    Some((read("left")?, read("bottom")?))
 }
 
 fn menu_items(menu: &web_sys::Element) -> Vec<web_sys::HtmlElement> {

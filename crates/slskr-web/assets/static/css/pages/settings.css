@@ -281,12 +281,7 @@
 .pending-restart > .alert__body { flex: 1 1 14rem; }
 .pending-restart-button { margin-left: auto; }
 
-/* Soulseek account card. */
-.settings-connection { display: flex; align-items: center; gap: var(--space-2); }
-.settings-connection-dot { width: 0.4375rem; height: 0.4375rem; border-radius: 50%; background: currentColor; }
-.settings-connection-status .spinner { width: 0.625rem; height: 0.625rem; border-width: 1.5px; }
-.settings-connection-error { width: 100%; text-align: right; }
-.settings-test-result { display: inline-flex; align-items: center; gap: 0.375rem; }
+/* API keys. */
 .settings-cidr { font-size: 0.75rem; }
 
 /* Shared folders. */

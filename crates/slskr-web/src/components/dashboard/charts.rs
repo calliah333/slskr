@@ -9,7 +9,7 @@ use slskr_types::{
     transfers::{TransferDirection, TransferState},
 };
 
-use crate::ui::EmptyState;
+use crate::{services::util, ui::EmptyState};
 
 #[derive(Clone, Copy)]
 struct Series {
@@ -65,16 +65,8 @@ fn nice_step(range: f64, ticks: f64) -> f64 {
     let raw = (range / ticks).max(f64::MIN_POSITIVE);
     let magnitude = 10f64.powf(raw.log10().floor());
     let normal = raw / magnitude;
-    let nice = if normal <= 1.0 {
-        1.0
-    } else if normal <= 2.0 {
-        2.0
-    } else if normal <= 5.0 {
-        5.0
-    } else {
-        10.0
-    };
-    nice * magnitude
+    let nice = [1.0, 2.0, 5.0].into_iter().find(|nice| normal <= *nice);
+    nice.unwrap_or(10.0) * magnitude
 }
 
 fn trim_number(value: f64) -> String {
@@ -121,9 +113,9 @@ fn scale(maximum: f64, bytes: bool) -> Scale {
 
 fn format_amount(amount: f64, bytes: bool) -> String {
     if bytes {
-        crate::services::util::format_bytes(amount)
+        util::format_bytes(amount)
     } else {
-        format!("{}", amount as u64)
+        (amount as u64).to_string()
     }
 }
 
@@ -282,9 +274,7 @@ pub fn HistoryChart(
             .enumerate()
             .map(|(position, index)| {
                 let text = stamps.with_value(|stamps| {
-                    crate::services::util::local(stamps[index])
-                        .strftime(axis_format)
-                        .to_string()
+                    util::local(stamps[index]).strftime(axis_format).to_string()
                 });
                 let class = match position {
                     0 => "chart__x-label chart__x-label--start",
@@ -348,7 +338,7 @@ pub fn HistoryChart(
                     </div>
                     {move || hovered.get().map(|index| {
                         let row = amounts.with_value(|amounts| amounts[index]);
-                        let when = stamps.with_value(|stamps| crate::services::util::local(stamps[index]).strftime(tip_format).to_string());
+                        let when = stamps.with_value(|stamps| util::local(stamps[index]).strftime(tip_format).to_string());
                         let x = (index as f64 + 0.5) / count as f64 * 100.0;
                         let (side, offset) = if x > 50.0 { ("right", 100.0 - x) } else { ("left", x) };
                         let style = format!("{side}: calc({offset}% - 0.5rem)");

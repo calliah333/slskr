@@ -14,13 +14,13 @@
 //! (label and help on the left, a right-sized control on the right; settings). A `wide`
 //! row puts a control that needs the width (lists, text areas) below its label.
 
-use leptos::ev::{Event, KeyboardEvent};
+use leptos::ev::KeyboardEvent;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::tachys::reactive_graph::OwnedView;
 use slskr_types::config::duration;
 
-use super::feedback::Alert;
+use super::feedback::{Alert, spinner_or};
 use super::icon::Icon;
 
 /// What a [`Field`] tells the control inside it.
@@ -37,10 +37,6 @@ pub struct FieldContext {
     pub locked: Signal<bool>,
 }
 
-fn field_context() -> Option<FieldContext> {
-    use_context::<FieldContext>()
-}
-
 /// The parts of the [`FieldContext`] a native control needs.
 struct Bound {
     id: Option<String>,
@@ -52,7 +48,7 @@ struct Bound {
 
 impl Bound {
     fn get() -> Self {
-        let field = field_context();
+        let field = use_context::<FieldContext>();
         Self {
             id: field.as_ref().map(|f| f.id.clone()),
             label: field
@@ -80,21 +76,16 @@ impl Bound {
     }
 }
 
-/// Focuses the first control marked invalid inside `scope` (a CSS selector), after the
-/// DOM has been updated.
-pub fn focus_first_invalid(scope: &'static str) {
+/// Focuses the first element matching the CSS `selector` after the DOM has been updated.
+pub fn focus_soon(selector: impl Into<String>) {
+    let selector = selector.into();
     request_animation_frame(move || {
-        let selector = format!("{scope} [aria-invalid=true]");
         if let Ok(Some(element)) = document().query_selector(&selector)
             && let Ok(element) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(element)
         {
             let _ = element.focus();
         }
     });
-}
-
-fn target_value(event: &Event) -> String {
-    event_target_value(event)
 }
 
 /// A titled card of setting rows: `<section class="card form-section">`.
@@ -131,16 +122,8 @@ pub fn Section(
 
 /// A small heading between the rows of a [`Section`].
 #[component]
-pub fn RowHeading(
-    #[prop(into)] title: String,
-    #[prop(into, optional)] description: Option<String>,
-) -> impl IntoView {
-    view! {
-        <div class="form-rows-heading">
-            <h3>{title}</h3>
-            {description.map(|text| view! { <p class="help">{text}</p> })}
-        </div>
-    }
+pub fn RowHeading(#[prop(into)] title: String) -> impl IntoView {
+    view! { <div class="form-rows-heading"><h3>{title}</h3></div> }
 }
 
 /// A labelled control with optional help, lock reason and error.
@@ -269,45 +252,31 @@ pub fn TextInput(
     #[prop(into)] value: Signal<String>,
     #[prop(into)] on_input: Callback<String>,
     #[prop(into, optional)] placeholder: Option<String>,
-    #[prop(into, optional)] disabled: Signal<bool>,
     /// `type` attribute; default `text`.
     #[prop(optional)]
     input_type: Option<&'static str>,
     #[prop(optional)] autocomplete: Option<&'static str>,
-    #[prop(optional)] inputmode: Option<&'static str>,
     #[prop(into, optional)] name: Option<String>,
-    #[prop(optional)] node_ref: Option<NodeRef<html::Input>>,
     /// Monospace text (paths, addresses).
     #[prop(optional)]
     mono: bool,
-    /// Called when the value is committed (`change`: blur or Enter).
-    #[prop(into, optional)]
-    on_change: Option<Callback<String>>,
 ) -> impl IntoView {
     let bound = Bound::get();
     let is_locked = bound.is_locked();
-    let node_ref = node_ref.unwrap_or_default();
     view! {
         <input
-            node_ref=node_ref
             class=if mono { "input input--mono form-input" } else { "input form-input" }
             type=input_type.unwrap_or("text")
             id=bound.id.clone()
             name=name.filter(|name| !name.is_empty())
             autocomplete=autocomplete
-            inputmode=inputmode
             spellcheck="false"
             placeholder=placeholder
             aria-describedby=bound.describedby()
             aria-invalid=bound.aria_invalid()
-            disabled=move || disabled.get() || is_locked()
+            disabled=is_locked
             prop:value=move || value.get()
-            on:input=move |event| on_input.run(target_value(&event))
-            on:change=move |event| {
-                if let Some(on_change) = on_change {
-                    on_change.run(target_value(&event));
-                }
-            }
+            on:input=move |event| on_input.run(event_target_value(&event))
         />
     }
 }
@@ -318,14 +287,13 @@ pub fn PasswordInput(
     #[prop(into)] value: Signal<String>,
     #[prop(into)] on_input: Callback<String>,
     #[prop(into, optional)] placeholder: Option<String>,
-    #[prop(into, optional)] disabled: Signal<bool>,
     /// Default `new-password`.
     #[prop(optional)]
     autocomplete: Option<&'static str>,
     #[prop(into, optional)] name: Option<String>,
 ) -> impl IntoView {
     view! {
-        <TextInput value on_input placeholder=placeholder.unwrap_or_default() disabled
+        <TextInput value on_input placeholder=placeholder.unwrap_or_default()
             name=name.unwrap_or_default() input_type="password"
             autocomplete=autocomplete.unwrap_or("new-password")/>
     }
@@ -340,20 +308,18 @@ pub fn NumberInput(
     #[prop(into)] value: Signal<String>,
     #[prop(into)] on_input: Callback<String>,
     #[prop(into, optional)] placeholder: Option<String>,
-    #[prop(into, optional)] disabled: Signal<bool>,
     #[prop(default = None)] unit: Option<String>,
     /// Label of the "0" checkbox, e.g. "Unlimited".
     #[prop(default = None)]
     zero_label: Option<String>,
     /// Text set when the "0" checkbox is unchecked.
-    #[prop(into, optional)]
-    fallback: Option<String>,
+    #[prop(into)]
+    fallback: String,
 ) -> impl IntoView {
     let bound = Bound::get();
     let is_locked = bound.is_locked();
     let has_zero = zero_label.is_some();
     let is_zero = move || has_zero && value.with(|v| v.trim() == "0");
-    let fallback = fallback.unwrap_or_else(|| "1".to_owned());
     let zero_aria = format!(
         "{}: {}",
         bound.label,
@@ -371,9 +337,9 @@ pub fn NumberInput(
             placeholder=move || if is_zero() { placeholder_text.clone() } else { placeholder.clone() }
             aria-describedby=bound.describedby()
             aria-invalid=bound.aria_invalid()
-            disabled=move || disabled.get() || is_locked() || is_zero()
+            disabled=move || is_locked() || is_zero()
             prop:value=move || if is_zero() { String::new() } else { value.get() }
-            on:input=move |event| on_input.run(target_value(&event))
+            on:input=move |event| on_input.run(event_target_value(&event))
         />
     };
     view! {
@@ -390,7 +356,7 @@ pub fn NumberInput(
             {zero_label.map(|text| view! {
                 <label class="check form-zero">
                     <input type="checkbox" class="checkbox" aria-label=zero_aria
-                        disabled=move || disabled.get() || is_locked()
+                        disabled=is_locked
                         prop:checked=is_zero
                         on:change=move |event| {
                             on_input.run(if event_target_checked(&event) { "0".to_owned() } else { fallback.clone() });
@@ -402,13 +368,13 @@ pub fn NumberInput(
     }
 }
 
-/// Units offered by [`DurationInput`]: `(suffix, name)`, largest last.
-const DURATION_UNITS: [(&str, &str); 5] = [
-    ("s", "seconds"),
-    ("m", "minutes"),
-    ("h", "hours"),
-    ("d", "days"),
-    ("w", "weeks"),
+/// Units offered by [`DurationInput`]: `(suffix, name, milliseconds)`, largest last.
+const DURATION_UNITS: [(&str, &str, u128); 5] = [
+    ("s", "seconds", 1_000),
+    ("m", "minutes", 60_000),
+    ("h", "hours", 3_600_000),
+    ("d", "days", 86_400_000),
+    ("w", "weeks", 604_800_000),
 ];
 const NEVER: &str = "never";
 
@@ -422,14 +388,7 @@ fn split_duration(text: &str) -> Option<(String, String)> {
     }
     if let Ok(parsed) = duration::parse(text) {
         let ms = parsed.as_millis();
-        for (suffix, _) in DURATION_UNITS.iter().rev() {
-            let size: u128 = match *suffix {
-                "w" => 604_800_000,
-                "d" => 86_400_000,
-                "h" => 3_600_000,
-                "m" => 60_000,
-                _ => 1_000,
-            };
+        for (suffix, _, size) in DURATION_UNITS.iter().rev() {
             if ms > 0 && ms % size == 0 {
                 return Some(((ms / size).to_string(), (*suffix).to_owned()));
             }
@@ -460,7 +419,6 @@ pub fn DurationInput(
     /// Offer "Never" (empty text).
     #[prop(optional)]
     optional: bool,
-    #[prop(into, optional)] disabled: Signal<bool>,
 ) -> impl IntoView {
     let bound = Bound::get();
     let is_locked = bound.is_locked();
@@ -499,10 +457,6 @@ pub fn DurationInput(
     let never = move || unit.with(|u| u == NEVER);
     let select_id = bound.id.as_ref().map(|id| format!("{id}-unit"));
     let unit_label = format!("{} unit", bound.label);
-    let options = DURATION_UNITS
-        .iter()
-        .map(|(suffix, name)| ((*suffix).to_owned(), (*name).to_owned()))
-        .collect::<Vec<_>>();
     view! {
         <div class="form-duration">
             <input
@@ -515,10 +469,10 @@ pub fn DurationInput(
                 hidden=never
                 aria-describedby=bound.describedby()
                 aria-invalid=bound.aria_invalid()
-                disabled=move || disabled.get() || is_locked()
+                disabled=is_locked
                 prop:value=move || number.get()
                 on:input=move |event| {
-                    number.set(target_value(&event));
+                    number.set(event_target_value(&event));
                     on_input.run(joined());
                 }
             />
@@ -527,10 +481,10 @@ pub fn DurationInput(
                 id=select_id
                 aria-label=unit_label
                 aria-describedby=bound.describedby()
-                disabled=move || disabled.get() || is_locked()
+                disabled=is_locked
                 prop:value=move || unit.get()
                 on:change=move |event| {
-                    let picked = target_value(&event);
+                    let picked = event_target_value(&event);
                     if picked != NEVER && number.with_untracked(|n| n.trim().is_empty()) {
                         number.set("1".to_owned());
                     }
@@ -539,12 +493,9 @@ pub fn DurationInput(
                 }
             >
                 {move || unit.with(|u| u == "ms").then(|| view! { <option value="ms">"milliseconds"</option> })}
-                {options.into_iter().map(|(suffix, name)| {
-                    let selected = {
-                        let suffix = suffix.clone();
-                        move || unit.with(|u| *u == suffix)
-                    };
-                    view! { <option value=suffix selected=selected>{name}</option> }
+                {DURATION_UNITS.map(|(suffix, name, _)| {
+                    let selected = move || unit.with(|u| u == suffix);
+                    view!{ <option value=suffix selected=selected>{name}</option> }
                 }).collect_view()}
                 {optional.then(|| view! { <option value=NEVER selected=never>"Never"</option> })}
             </select>
@@ -558,8 +509,6 @@ pub fn TextArea(
     #[prop(into)] value: Signal<String>,
     #[prop(into)] on_input: Callback<String>,
     #[prop(into, optional)] placeholder: Option<String>,
-    #[prop(into, optional)] disabled: Signal<bool>,
-    #[prop(default = 3)] rows: u32,
 ) -> impl IntoView {
     let bound = Bound::get();
     let is_locked = bound.is_locked();
@@ -567,26 +516,22 @@ pub fn TextArea(
         <textarea
             class="textarea form-input"
             id=bound.id.clone()
-            rows=rows
+            rows=3
             placeholder=placeholder
             aria-describedby=bound.describedby()
             aria-invalid=bound.aria_invalid()
-            disabled=move || disabled.get() || is_locked()
+            disabled=is_locked
             prop:value=move || value.get()
-            on:input=move |event| on_input.run(target_value(&event))
+            on:input=move |event| on_input.run(event_target_value(&event))
         ></textarea>
     }
 }
 
-/// An on/off switch: `<label class="switch form-toggle">`, optionally with state text.
+/// An on/off switch: `<label class="switch form-toggle">`.
 #[component]
 pub fn Toggle(
     #[prop(into)] checked: Signal<bool>,
     #[prop(into)] on_change: Callback<bool>,
-    #[prop(into, optional)] disabled: Signal<bool>,
-    /// Text shown next to the switch for each state.
-    #[prop(optional)]
-    states: Option<(&'static str, &'static str)>,
 ) -> impl IntoView {
     let bound = Bound::get();
     let is_locked = bound.is_locked();
@@ -599,14 +544,11 @@ pub fn Toggle(
                 id=bound.id.clone()
                 aria-labelledby=labelled_by
                 aria-describedby=bound.describedby()
-                disabled=move || disabled.get() || is_locked()
+                disabled=is_locked
                 prop:checked=move || checked.get()
                 on:change=move |event| on_change.run(event_target_checked(&event))
             />
             <span class="switch__track" aria-hidden="true"></span>
-            {states.map(|(on, off)| view! {
-                <span class="switch__label" aria-hidden="true">{move || if checked.get() { on } else { off }}</span>
-            })}
         </label>
     }
 }
@@ -616,8 +558,7 @@ pub fn Toggle(
 pub fn Select(
     #[prop(into)] value: Signal<String>,
     #[prop(into)] on_change: Callback<String>,
-    options: Vec<(String, String)>,
-    #[prop(into, optional)] disabled: Signal<bool>,
+    options: Vec<(&'static str, &'static str)>,
 ) -> impl IntoView {
     let bound = Bound::get();
     let is_locked = bound.is_locked();
@@ -627,16 +568,13 @@ pub fn Select(
             id=bound.id.clone()
             aria-describedby=bound.describedby()
             aria-invalid=bound.aria_invalid()
-            disabled=move || disabled.get() || is_locked()
+            disabled=is_locked
             prop:value=move || value.get()
-            on:change=move |event| on_change.run(target_value(&event))
+            on:change=move |event| on_change.run(event_target_value(&event))
         >
             {options.into_iter().map(|(option, label)| {
-                let selected = {
-                    let option = option.clone();
-                    move || value.with(|value| *value == option)
-                };
-                view! { <option value=option selected=selected>{label}</option> }
+                let selected = move || value.with(|value| value == option);
+                view!{ <option value=option selected=selected>{label}</option> }
             }).collect_view()}
         </select>
     }
@@ -649,14 +587,13 @@ pub fn ChipInput(
     #[prop(into)] items: Signal<Vec<String>>,
     #[prop(into)] on_change: Callback<Vec<String>>,
     #[prop(into, optional)] placeholder: Option<String>,
-    #[prop(into, optional)] disabled: Signal<bool>,
     /// Monospace chips (patterns, addresses).
     #[prop(optional)]
     mono: bool,
 ) -> impl IntoView {
     let bound = Bound::get();
     let is_locked = bound.is_locked();
-    let is_disabled = Signal::derive(move || disabled.get() || is_locked());
+    let is_disabled = Signal::derive(is_locked);
     let pending = RwSignal::new(String::new());
     let input_ref = NodeRef::<html::Input>::new();
     let add = move || {
@@ -723,7 +660,7 @@ pub fn ChipInput(
                 aria-invalid=bound.aria_invalid()
                 disabled=is_disabled
                 prop:value=move || pending.get()
-                on:input=move |event| pending.set(target_value(&event))
+                on:input=move |event| pending.set(event_target_value(&event))
                 on:blur=move |_| add()
                 on:keydown=move |event: KeyboardEvent| match event.key().as_str() {
                     "Enter" => {
@@ -778,20 +715,12 @@ pub fn Advanced(
 /// A status or error message: an [`Alert`] with the `form-message` hook class.
 #[component]
 pub fn FormMessage(
-    /// `danger` (or `negative`), `success` (or `positive`), `warning` or `info`.
+    /// `danger`, `success`, `warning` or `info`.
     kind: &'static str,
-    /// `alert` for errors, `status` for everything else.
-    #[prop(optional)]
-    role: Option<&'static str>,
     #[prop(into, optional)] title: Option<String>,
     children: Children,
 ) -> impl IntoView {
-    let title = title.unwrap_or_default();
-    match role {
-        Some(role) => view! { <Alert variant=kind role=role title=title class="form-message">{children()}</Alert> }
-            .into_any(),
-        None => view! { <Alert variant=kind title=title class="form-message">{children()}</Alert> }.into_any(),
-    }
+    view! { <Alert variant=kind title=title.unwrap_or_default() class="form-message">{children()}</Alert> }
 }
 
 /// The bar with the number of unsaved changes and the Discard and Save buttons, fixed at
@@ -827,11 +756,7 @@ pub fn SaveBar(
                     </button>
                     <button type="button" class="btn btn--primary" disabled=saving aria-busy=move || saving.get().then_some("true")
                         on:click=move |_| on_save.run(())>
-                        {move || if saving.get() {
-                            view! { <span class="spinner" aria-hidden="true"></span> }.into_any()
-                        } else {
-                            view! { <Icon name="check"/> }.into_any()
-                        }}
+                        {spinner_or(move || saving.get(), "check")}
                         "Save changes"
                     </button>
                 </span>
@@ -843,11 +768,7 @@ pub fn SaveBar(
 
 #[cfg(test)]
 mod tests {
-    use super::split_duration;
-
-    fn split(text: &str) -> Option<(String, String)> {
-        split_duration(text)
-    }
+    use super::split_duration as split;
 
     #[test]
     fn durations_split_into_number_and_unit() {

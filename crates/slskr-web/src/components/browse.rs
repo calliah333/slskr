@@ -6,7 +6,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use self::actions::BrowseActions;
 use self::selection::Selection;
-use self::tree::{DirectoryTree, Shares, build_tree, detect_separator};
+use self::tree::{DirectoryTree, Shares};
 use crate::{
     config,
     services::{api, util},
@@ -79,17 +79,22 @@ pub fn Browse() -> impl IntoView {
     };
     provide_context(actions);
 
-    let start = move |name: String| {
+    // Forgets the current browse (and makes its requests stale) for one of `name`.
+    let reset = move |name: &str| {
         let ticket = generation.get_untracked().wrapping_add(1);
         generation.set(ticket);
         actions.menu.set(None);
         selected.set(None);
         results.set(None);
-        username.set(name.clone());
-        input.set(name.clone());
+        username.set(name.to_owned());
+        input.set(name.to_owned());
         progress.set(None);
-        loading.set(true);
+        loading.set(!name.is_empty());
         error.set(None);
+        ticket
+    };
+    let start = move |name: String| {
+        let ticket = reset(&name);
         let current = move || generation.try_get_untracked() == Some(ticket);
         let done = Rc::new(Cell::new(false));
         let poll_done = done.clone();
@@ -118,13 +123,6 @@ pub fn Browse() -> impl IntoView {
             }
             match result {
                 Ok(response) => {
-                    let separator = detect_separator(
-                        response
-                            .directories
-                            .iter()
-                            .chain(&response.locked_directories)
-                            .map(|d| d.name.as_str()),
-                    );
                     let all_files = || {
                         response
                             .directories
@@ -145,7 +143,7 @@ pub fn Browse() -> impl IntoView {
                         .map(|d| (d, false))
                         .chain(response.locked_directories.into_iter().map(|d| (d, true)))
                         .collect();
-                    let shares = Shares::new(build_tree(all, separator), separator);
+                    let shares = Shares::new(all);
                     let _ = info.try_set(summary);
                     let _ = browsed.try_set(name.clone());
                     let _ = results.try_set(Some(Arc::new(shares)));
@@ -167,17 +165,9 @@ pub fn Browse() -> impl IntoView {
             return;
         }
         if name.is_empty() {
-            generation.update(|ticket| *ticket = ticket.wrapping_add(1));
-            actions.menu.set(None);
+            reset("");
             actions.notice.set(None);
-            username.set(String::new());
-            input.set(String::new());
             browsed.set(String::new());
-            selected.set(None);
-            results.set(None);
-            progress.set(None);
-            loading.set(false);
-            error.set(None);
         } else {
             start(name);
         }
@@ -236,7 +226,7 @@ pub fn Browse() -> impl IntoView {
             tree_open.set(false);
         }
     });
-    let base = config::url_base().trim_end_matches('/').to_owned();
+    let base = config::url_base();
 
     let progress_view = move || {
         loading.get().then(|| {
@@ -382,7 +372,7 @@ pub fn Browse() -> impl IntoView {
             <ContextMenu state=actions.menu/>
             <div class="toast-region" role="status" aria-live="polite">
                 {move || actions.notice.get().map(|notice| {
-                    let href = format!("{}/downloads", config::url_base().trim_end_matches('/'));
+                    let href = format!("{}/downloads", config::url_base());
                     view! {
                         <Toast variant=notice.variant on_dismiss=Callback::new(move |()| actions.notice.set(None))>
                             <div class="font-medium">{notice.title}</div>

@@ -17,33 +17,24 @@ use crate::{
     components::app::AppContext,
     config,
     services::{
+        api,
         events::{Event as LiveEvent, Status as LiveStatus, Topic, use_events},
         util,
     },
-    ui::{Button, EmptyState, Icon, Loading, StatusDot},
+    ui::{Button, EmptyState, Icon, Loading, StatusDot, form::focus_soon},
 };
 
 pub(crate) mod buffer;
 pub(crate) mod sidebar;
 
 use buffer::{
-    BufferView, Command, Entry, Events, HELP, InputLine, OFFLINE_REASON, PollProblem, Tone,
-    announce_connection, merge, parse_command, push_event, set_if_changed, use_logged_in,
-    use_own_nick,
+    BufferView, Command, Entry, Events, InputLine, PollProblem, Tone, announce_connection,
+    chat_path, fetch_conversations, merge, parse_command, push_event, replace_url, room_path,
+    send_problem, set_if_changed, show_help, use_logged_in, use_own_nick,
 };
-use sidebar::{BufferList, NewMessage, QueryRow, RoomRow};
+use sidebar::{BufferList, NewMessage, RoomRow, query_rows};
 
 const ACTIVE_CHAT_KEY: &str = "slskr.activeChat";
-
-fn stored_username() -> Option<String> {
-    web_sys::window()?
-        .session_storage()
-        .ok()
-        .flatten()?
-        .get_item(ACTIVE_CHAT_KEY)
-        .ok()
-        .flatten()
-}
 
 pub(crate) fn presence_dot(presence: UserPresence) -> (&'static str, &'static str) {
     match presence {
@@ -67,7 +58,9 @@ pub fn Chat() -> impl IntoView {
     let show_buffer = RwSignal::new(from_url.is_some());
     // A linked user without a conversation opens a new one once the list is loaded.
     let pending_link = StoredValue::new(from_url.clone());
-    let initial = from_url.or_else(stored_username).unwrap_or_default();
+    let initial = from_url
+        .or_else(|| util::session_item(ACTIVE_CHAT_KEY))
+        .unwrap_or_default();
     let navigate = StoredValue::new_local(use_navigate());
     let conversations = RwSignal::new(Vec::<Conversation>::new());
     let loaded = RwSignal::new(false);
@@ -190,7 +183,7 @@ pub fn Chat() -> impl IntoView {
         }
         spawn_local(async move {
             let path = format!("/users/{}/status", util::encode_uri_component(&username));
-            if let Ok(value) = crate::services::api::get::<Status>(&path).await
+            if let Ok(value) = api::get::<Status>(&path).await
                 && target.try_get_untracked().as_deref() == Some(username.as_str())
             {
                 let _ = status.try_set(Some((username, value.presence)));
@@ -202,20 +195,8 @@ pub fn Chat() -> impl IntoView {
         navigate.with_value(|navigate| navigate(&path, NavigateOptions::default()));
     };
     let remember = move |username: &str| {
-        if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
-            let _ = storage.set_item(ACTIVE_CHAT_KEY, username);
-        }
-        // The router resolves the path under `web.url_base`.
-        navigate.with_value(|navigate| {
-            navigate(
-                &format!("/chat?username={}", util::encode_uri_component(username)),
-                NavigateOptions {
-                    replace: true,
-                    scroll: false,
-                    ..Default::default()
-                },
-            )
-        });
+        util::set_session_item(ACTIVE_CHAT_KEY, username);
+        navigate.with_value(|navigate| replace_url(navigate, &chat_path(username)));
     };
     let select = move |username: String| {
         compose_to.set(None);
@@ -226,7 +207,7 @@ pub fn Chat() -> impl IntoView {
         active.set(username.clone());
         remember(&username);
         refresh();
-        buffer::focus_later("chat-message-input");
+        focus_soon("#chat-message-input");
     };
     let start = Callback::new(move |username: String| {
         let exists = conversations.with_untracked(|c| c.iter().any(|c| c.username == username));
@@ -237,7 +218,7 @@ pub fn Chat() -> impl IntoView {
             draft.set(String::new());
             show_buffer.set(true);
             remember(&username);
-            buffer::focus_later("chat-message-input");
+            focus_soon("#chat-message-input");
         }
     });
     let error_line = move |buffer: String, text: String| {
@@ -246,9 +227,7 @@ pub fn Chat() -> impl IntoView {
     let remove = move |username: String| {
         spawn_local(async move {
             let path = format!("/conversations/{}", util::encode_uri_component(&username));
-            match crate::services::api::request_text(gloo_net::http::Method::DELETE, &path, None)
-                .await
-            {
+            match api::request_text(gloo_net::http::Method::DELETE, &path, None).await {
                 Ok(_) => {
                     let Some(current) = active.try_get_untracked() else {
                         return;
@@ -264,16 +243,9 @@ pub fn Chat() -> impl IntoView {
         });
     };
     let say = move |username: String, text: String| {
-        if username.is_empty() {
-            error_line(
-                username,
-                "Open a conversation first (/query nick)".to_owned(),
-            );
-            draft.set(text);
-            return;
-        }
-        if !logged_in.get_untracked() {
-            error_line(username, format!("Not sent: {OFFLINE_REASON}"));
+        let hint = "Open a conversation first (/query nick)";
+        if let Some(problem) = send_problem(&username, logged_in.get_untracked(), hint) {
+            error_line(username, problem);
             draft.set(text);
             return;
         }
@@ -310,7 +282,7 @@ pub fn Chat() -> impl IntoView {
             Command::Join(room) => spawn_local(async move {
                 match buffer::join_room(&room).await {
                     Ok(()) if target.try_get_untracked().as_ref() == Some(&here) => {
-                        go(format!("/rooms?room={}", util::encode_uri_component(&room)));
+                        go(room_path(&room));
                     }
                     Ok(()) => {}
                     Err(e) => error_line(here, format!("Could not join #{room}: {e}")),
@@ -331,11 +303,7 @@ pub fn Chat() -> impl IntoView {
                     Err(e) => error_line(here, format!("Not sent to {nick}: {e}")),
                 }
             }),
-            Command::Help => {
-                for line in HELP {
-                    push_event(events, Some(here.clone()), Tone::Info, true, line);
-                }
-            }
+            Command::Help => show_help(events, &here),
             Command::Invalid(problem) => error_line(here, problem),
         }
     });
@@ -381,23 +349,7 @@ pub fn Chat() -> impl IntoView {
     let buffer_loaded =
         Memo::new(move |_| compose_to.with(Option::is_some) || messages.with(Option::is_some));
 
-    let queries = Memo::new(move |_| {
-        let mut rows: Vec<QueryRow> = conversations.with(|list| {
-            list.iter()
-                .map(|c| QueryRow {
-                    nick: c.username.clone(),
-                    unread: c.unacknowledged_count,
-                })
-                .collect()
-        });
-        if let Some(nick) = compose_to.get()
-            && !rows.iter().any(|r| r.nick == nick)
-        {
-            rows.push(QueryRow { nick, unread: 0 });
-        }
-        rows.sort_by_key(|r| r.nick.to_lowercase());
-        rows
-    });
+    let queries = Memo::new(move |_| conversations.with(|list| query_rows(list, compose_to.get())));
     let joined_rooms = use_context::<AppContext>().map(|c| c.state);
     let rooms = Signal::derive(move || {
         let mut rows: Vec<RoomRow> = joined_rooms.map_or_default(|state| {
@@ -427,9 +379,7 @@ pub fn Chat() -> impl IntoView {
             _ => None,
         })
     });
-    let offline_reason =
-        Signal::derive(move || (!logged_in.get()).then(|| OFFLINE_REASON.to_owned()));
-    let base = StoredValue::new(config::url_base().trim_end_matches('/').to_owned());
+    let base = StoredValue::new(config::url_base());
     let user_link = move |page: &str| {
         format!(
             "{}/{page}?username={}",
@@ -447,7 +397,7 @@ pub fn Chat() -> impl IntoView {
                 active_room=Signal::derive(|| None::<String>)
                 active_query=Signal::derive(move || Some(target.get()).filter(|t| !t.is_empty()))
                 rooms_loaded=Signal::derive(|| true) queries_loaded=loaded
-                on_room=Callback::new(move |room: String| go(format!("/rooms?room={}", util::encode_uri_component(&room))))
+                on_room=Callback::new(move |room: String| go(room_path(&room)))
                 on_query=Callback::new(move |nick: String| select(nick))
                 on_join=Callback::new(move |()| join_open.set(true))
                 on_new=Callback::new(move |()| new_open.set(true))/>
@@ -497,24 +447,20 @@ pub fn Chat() -> impl IntoView {
                     empty=ViewFn::from(move || {
                         if !has_target.get() {
                             view! {
-                                <div class="buffer__empty">
-                                    <EmptyState icon="message-square" title="No conversation open">
-                                        <Button variant="primary" size="sm" icon="plus" text="New message"
-                                            on_click=Callback::new(move |_| new_open.set(true))/>
-                                    </EmptyState>
-                                </div>
+                                <EmptyState icon="message-square" title="No conversation open">
+                                    <Button variant="primary" size="sm" icon="plus" text="New message"
+                                        on_click=Callback::new(move |_| new_open.set(true))/>
+                                </EmptyState>
                             }.into_any()
                         } else if buffer_loaded.get() {
                             view! {
-                                <div class="buffer__empty">
-                                    <p class="buffer__hint">{format!("* This is the start of your conversation with {}.", target.get_untracked())}</p>
-                                </div>
+                                <p class="buffer__hint">{format!("* This is the start of your conversation with {}.", target.get_untracked())}</p>
                             }.into_any()
                         } else {
-                            view! { <div class="buffer__empty"><Loading label="Loading messages"/></div> }.into_any()
+                            view! { <Loading label="Loading messages"/> }.into_any()
                         }
                     })/>
-                <InputLine draft=draft on_submit=submit offline_reason=offline_reason nick=own_nick
+                <InputLine draft=draft on_submit=submit logged_in=logged_in nick=own_nick
                     input_id="chat-message-input"
                     placeholder=Signal::derive(move || {
                         let t = target.get();
@@ -524,7 +470,7 @@ pub fn Chat() -> impl IntoView {
         </div>
         <NewMessage open=new_open on_start=start/>
         <crate::components::rooms::RoomJoin open=join_open rooms=room_list joined=joined_names
-            on_join=Callback::new(move |room: String| go(format!("/rooms?room={}", util::encode_uri_component(&room))))/>
+            on_join=Callback::new(move |room: String| go(room_path(&room)))/>
     }
 }
 
@@ -534,10 +480,7 @@ async fn load_conversations(
     selected: String,
     acknowledge: bool,
 ) -> Result<(String, Vec<Conversation>, Option<String>), String> {
-    let mut list = crate::services::api::get::<Vec<Conversation>>("/conversations")
-        .await
-        .map_err(|e| e.to_string())?;
-    list.retain(|conversation| conversation.username != "..");
+    let mut list = fetch_conversations().await.map_err(|e| e.to_string())?;
     let selected = if list.iter().any(|c| c.username == selected) {
         selected
     } else {
@@ -551,11 +494,11 @@ async fn load_conversations(
             .any(|c| c.username == selected && c.unacknowledged_count > 0);
         if unread
             && acknowledge
-            && let Err(e) = crate::services::api::post_empty::<()>(&format!("{path}/ack")).await
+            && let Err(e) = api::post_empty::<()>(&format!("{path}/ack")).await
         {
             problem = Some(e.to_string());
         }
-        match crate::services::api::get::<Conversation>(&path).await {
+        match api::get::<Conversation>(&path).await {
             Ok(full) => {
                 if let Some(item) = list.iter_mut().find(|c| c.username == selected) {
                     *item = full;

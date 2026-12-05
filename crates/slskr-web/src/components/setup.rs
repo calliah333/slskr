@@ -13,14 +13,22 @@ use crate::{
     services::{api, forms},
     ui::{
         Icon, Loading,
-        form::{Field, FormMessage, PasswordInput, TextInput, focus_first_invalid},
+        form::{Field, FormMessage, PasswordInput, TextInput, focus_soon},
+        spinner_or,
     },
 };
 
-/// Minimum web password length (`POST /api/setup` refuses shorter ones).
-const MIN_PASSWORD_LENGTH: usize = 8;
+/// Minimum web password length (`POST /api/setup` and settings refuse shorter ones).
+pub(crate) const MIN_PASSWORD_LENGTH: usize = 8;
 /// Longest Soulseek username the server accepts.
 const SOULSEEK_USERNAME_LIMIT: usize = 30;
+const WRONG_CODE: &str = "That setup code is not right. Use the code from the current daemon log.";
+
+/// Why the dotted `key`, pinned in the configuration, can not be changed here.
+pub(crate) fn lock_reason(key: &str) -> String {
+    let env = key.replace('.', "_").to_ascii_uppercase();
+    format!("Set in slskr.toml or SLSKR_{env} ({key})")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Step {
@@ -119,7 +127,7 @@ pub(crate) fn login_test_message(result: &LoginTestResult) -> String {
 }
 
 /// Runs `POST /api/soulseek/test-login` and turns every outcome into `(ok, message)`.
-pub(crate) async fn test_login(credentials: Credentials) -> (bool, String) {
+async fn test_login(credentials: Credentials) -> (bool, String) {
     match api::post::<_, LoginTestResult>("/soulseek/test-login", &credentials).await {
         Ok(result) => (result.ok, login_test_message(&result)),
         Err(error) if error.status == 429 => (
@@ -294,7 +302,7 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
         let ok = found.is_empty();
         set_errors(found);
         if !ok {
-            focus_first_invalid(".setup-step");
+            focus_soon(".setup-step [aria-invalid=true]");
         }
         ok
     };
@@ -328,11 +336,7 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
                     return;
                 }
                 Err(error) if error.status == 403 => {
-                    set_errors(vec![(
-                        "code",
-                        "That setup code is not right. Use the code from the current daemon log."
-                            .to_owned(),
-                    )]);
+                    set_errors(vec![("code", WRONG_CODE.to_owned())]);
                     step.set(Step::Welcome);
                 }
                 Err(error) if error.status == 429 => top_error.set(Some(rate_limited(&error))),
@@ -395,11 +399,9 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
                     match api::get::<DirectoryListing>("/fs/dirs").await {
                         Ok(_) => step.set(Step::Web),
                         // Any other answer (an unreadable home, say) still accepted the code.
-                        Err(error) if error.status == 403 => set_errors(vec![(
-                            "code",
-                            "That setup code is not right. Use the code from the current daemon log."
-                                .to_owned(),
-                        )]),
+                        Err(error) if error.status == 403 => {
+                            set_errors(vec![("code", WRONG_CODE.to_owned())]);
+                        }
                         Err(error) if error.status == 429 => {
                             set_errors(vec![("code", rate_limited(&error))]);
                         }
@@ -423,19 +425,18 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
             }
             return;
         }
-        let credentials = Credentials {
+        let current = move || Credentials {
             username: soulseek_username.get_untracked(),
             password: soulseek_password.get_untracked(),
         };
+        let credentials = current();
         testing.set(true);
         test_result.set(None);
         leptos::task::spawn_local(async move {
-            let result = test_login(credentials.clone()).await;
-            if testing.try_set(false).is_none()
-                && soulseek_username.get_untracked() == credentials.username
-                && soulseek_password.get_untracked() == credentials.password
-            {
-                test_result.set(Some(result));
+            let answer = test_login(credentials.clone()).await;
+            // Drop the outcome when the credentials changed meanwhile.
+            if testing.try_set(false).is_none() && current() == credentials {
+                test_result.set(Some(answer));
             }
         });
     };
@@ -461,10 +462,8 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
                 })}
             }.into_any(),
             Step::Web => {
-                let username_lock = Signal::derive(move || status.web_username_pinned
-                    .then(|| "Set in slskr.toml or SLSKR_WEB_USERNAME (web.username)".to_owned()));
-                let password_lock = Signal::derive(move || status.web_password_pinned
-                    .then(|| "Set in slskr.toml or SLSKR_WEB_PASSWORD (web.password)".to_owned()));
+                let username_lock = Signal::derive(move || status.web_username_pinned.then(|| lock_reason("web.username")));
+                let password_lock = Signal::derive(move || status.web_password_pinned.then(|| lock_reason("web.password")));
                 view! {
                     <Field id="setup-web-username" label="Username" error=error_of("web.username") locked_reason=username_lock>
                         <TextInput value=Signal::derive(move || if status.web_username_pinned { String::new() } else { web_username.get() })
@@ -505,11 +504,7 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
                 <div class="setup-test">
                     <button type="button" class="btn btn--sm setup-test-login" disabled=testing
                         aria-busy=move || testing.get().then_some("true") on:click=test>
-                        {move || if testing.get() {
-                            view! { <span class="spinner" aria-hidden="true"></span> }.into_any()
-                        } else {
-                            view! { <Icon name="log-in"/> }.into_any()
-                        }}
+                        {spinner_or(move || testing.get(), "log-in")}
                         "Test login"
                     </button>
                     {move || test_result.get().map(|(ok, message)| view! {
@@ -603,13 +598,7 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
                     <button type="submit" class="btn btn--primary setup-next" disabled=busy
                         aria-busy=move || busy.get().then_some("true")>
                         {if current == Step::Review { "Finish" } else { "Next" }}
-                        {move || if busy.get() {
-                            view! { <span class="spinner" aria-hidden="true"></span> }.into_any()
-                        } else if current == Step::Review {
-                            view! { <Icon name="check"/> }.into_any()
-                        } else {
-                            view! { <Icon name="arrow-right"/> }.into_any()
-                        }}
+                        {spinner_or(move || busy.get(), if current == Step::Review { "check" } else { "arrow-right" })}
                     </button>
                 </div>
             </form>

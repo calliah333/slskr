@@ -12,23 +12,6 @@ use slskr_types::transfers::{
     DownloadFile, EnqueueDownloads, EnqueueDownloadsRequest, EnqueuedDownloads,
 };
 
-/// Queues `files` (all under the remote folder `root`) with `POST /api/transfers/downloads`;
-/// the daemon saves them as `<downloads>/<last component of root>/<path below root>`.
-///
-/// Browse already holds the whole tree, so folder downloads use this rather than
-/// `POST /api/transfers/downloads/folder`, which would ask the peer for the folder again.
-async fn enqueue_downloads(
-    username: String,
-    files: Vec<DownloadFile>,
-    root: String,
-) -> Result<EnqueuedDownloads, api::ApiError> {
-    let request = EnqueueDownloadsRequest {
-        downloads: EnqueueDownloads { username, files },
-        root: Some(root),
-    };
-    api::post("/transfers/downloads", &request).await
-}
-
 /// The result of the last download request, shown as a toast.
 #[derive(Clone, PartialEq)]
 pub struct Notice {
@@ -88,6 +71,11 @@ impl BrowseActions {
         self.enqueue(files, shares.nodes[folder].path.clone());
     }
 
+    /// Queues `files` (all under the remote folder `root`) with `POST /api/transfers/downloads`;
+    /// the daemon saves them as `<downloads>/<last component of root>/<path below root>`.
+    ///
+    /// Browse already holds the whole tree, so folder downloads use this rather than
+    /// `POST /api/transfers/downloads/folder`, which would ask the peer for the folder again.
     fn enqueue(self, files: Vec<DownloadFile>, root: String) {
         if files.is_empty() || self.pending.get_untracked() {
             return;
@@ -95,11 +83,18 @@ impl BrowseActions {
         self.pending.set(true);
         let total = files.len();
         let username = self.username.get_untracked();
+        let request = EnqueueDownloadsRequest {
+            downloads: EnqueueDownloads {
+                username: username.clone(),
+                files,
+            },
+            root: Some(root),
+        };
         let notice = self.notice;
         let pending = self.pending;
         leptos::task::spawn_local(async move {
             let (variant, title, body, link) =
-                match enqueue_downloads(username.clone(), files, root).await {
+                match api::post::<_, EnqueuedDownloads>("/transfers/downloads", &request).await {
                     Ok(response) if response.failed.is_empty() => (
                         "success",
                         format!("Queued {}", util::plural(total, "file", "files")),

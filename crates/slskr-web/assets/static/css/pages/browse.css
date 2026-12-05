@@ -173,8 +173,7 @@
   .browse-files .browse-file { min-width: 0; }
 }
 
-/* Selection bar: sticks to the bottom of the viewport while files are selected.
-   (Shared with search; the integrator may move it to app.css.) */
+/* Selection bar: sticks to the bottom of the viewport while files are selected. */
 .selection-bar {
   position: sticky;
   bottom: var(--space-4);

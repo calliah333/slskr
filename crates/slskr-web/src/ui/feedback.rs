@@ -5,22 +5,11 @@ use leptos::prelude::*;
 use super::icon::Icon;
 use super::join_classes;
 
-/// Maps the old Semantic UI message kinds to alert variants.
-fn alert_variant(kind: &str) -> &'static str {
-    match kind {
-        "negative" | "error" | "danger" | "destructive" => "danger",
-        "positive" | "success" => "success",
-        "warning" => "warning",
-        "info" => "info",
-        _ => "",
-    }
-}
-
 /// A bordered message box with a variant icon: `<div class="alert alert--{variant}">`.
 ///
-/// `variant`: `"info"`, `"success"`, `"warning"`, `"danger"` (Semantic's `negative`,
-/// `positive` and `error` are accepted too) or none for a neutral box. `role` defaults to
-/// `alert` for danger and `status` otherwise. `on_dismiss` adds a close button.
+/// `variant`: `"info"`, `"success"`, `"warning"`, `"danger"` or none for a neutral box.
+/// `role` defaults to `alert` for danger and `status` otherwise. `on_dismiss` adds a close
+/// button.
 #[component]
 pub fn Alert(
     #[prop(optional)] variant: Option<&'static str>,
@@ -33,7 +22,7 @@ pub fn Alert(
     #[prop(into, optional)] class: Signal<String>,
     #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
-    let variant = alert_variant(variant.unwrap_or(""));
+    let variant = variant.unwrap_or_default();
     let icon = icon.unwrap_or(match variant {
         "danger" => "circle-alert",
         "success" => "circle-check",
@@ -90,6 +79,22 @@ pub fn Badge(
     }
 }
 
+/// A spinner while `busy`, else the icon `name`: the leading part of a button that works
+/// in the background.
+pub fn spinner_or(
+    busy: impl Fn() -> bool + Send + Sync + 'static,
+    name: impl Into<Signal<String>>,
+) -> impl IntoView {
+    let name = name.into();
+    move || {
+        if busy() {
+            view! { <span class="spinner" aria-hidden="true"></span> }.into_any()
+        } else {
+            view! { <Icon name=name/> }.into_any()
+        }
+    }
+}
+
 /// A centered loading row (spinner + muted text) for a page or a card that is loading.
 #[component]
 pub fn Loading(
@@ -118,41 +123,30 @@ pub fn Loading(
     }
 }
 
-/// A thin progress bar: `<div class="progress" role="progressbar">`.
+/// A thin progress bar out of 100: `<div class="progress" role="progressbar">`.
 ///
 /// `value: None` renders an indeterminate bar.
 #[component]
 pub fn Progress(
     #[prop(into, optional)] value: Option<Signal<f64>>,
-    /// The value of a full bar (default 100).
-    #[prop(optional)]
-    total: f64,
     #[prop(into, optional)] label: Option<String>,
-    #[prop(into, optional)] class: Signal<String>,
 ) -> impl IntoView {
-    let total = if total > 0.0 { total } else { 100.0 };
-    let percent = move || value.map(|v| (v.get() / total * 100.0).clamp(0.0, 100.0));
-    let classes = move || {
-        join_classes(&[
-            "progress",
-            if value.is_none() {
-                "progress--indeterminate"
-            } else {
-                ""
-            },
-            &class.get(),
-        ])
+    let class = if value.is_none() {
+        "progress progress--indeterminate"
+    } else {
+        "progress"
     };
     view! {
         <div
-            class=classes
+            class=class
             role="progressbar"
             aria-valuemin="0"
-            aria-valuemax=total.to_string()
+            aria-valuemax="100"
             aria-valuenow=move || value.map(|v| v.get().to_string())
             aria-label=label
         >
-            <div class="progress__bar" style:width=move || percent().map(|p| format!("{p}%"))></div>
+            <div class="progress__bar"
+                style:width=move || value.map(|v| format!("{}%", v.get().clamp(0.0, 100.0)))></div>
         </div>
     }
 }
@@ -164,17 +158,16 @@ pub fn Toast(
     /// `"success"`, `"danger"`, `"warning"` or none.
     #[prop(optional)]
     variant: Option<&'static str>,
-    #[prop(optional)] icon: Option<&'static str>,
     #[prop(into, optional)] on_dismiss: Option<Callback<()>>,
     children: Children,
 ) -> impl IntoView {
     let class = variant.map_or_else(|| "toast".to_owned(), |v| format!("toast toast--{v}"));
-    let icon = icon.or(match variant {
+    let icon = match variant {
         Some("success") => Some("circle-check"),
         Some("danger") => Some("circle-alert"),
         Some("warning") => Some("triangle-alert"),
         _ => None,
-    });
+    };
     view! {
         <div class=class>
             {icon.map(|name| view! { <Icon name=name/> })}
@@ -193,19 +186,11 @@ pub fn Toast(
 pub fn StatusDot(
     #[prop(into)] status: Signal<&'static str>,
     #[prop(into, optional)] label: Option<Signal<String>>,
-    #[prop(into, optional)] pulse: Signal<bool>,
 ) -> impl IntoView {
-    let class = move || {
-        let mut class = format!("status-dot status-dot--{}", status.get());
-        if pulse.get() {
-            class.push_str(" status-dot--pulse");
-        }
-        class
-    };
     let has_label = label.is_some();
     view! {
         <span
-            class=class
+            class=move || format!("status-dot status-dot--{}", status.get())
             role=has_label.then_some("img")
             aria-hidden=(!has_label).then_some("true")
             aria-label=move || label.map(|l| l.get())

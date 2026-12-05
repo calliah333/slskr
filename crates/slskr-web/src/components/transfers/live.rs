@@ -95,10 +95,7 @@ impl LiveList {
     }
 
     fn remove_one(&mut self, id: &str) {
-        let Some(position) = self.list.iter().position(|file| file.id == id) else {
-            return;
-        };
-        self.list.remove(position);
+        self.list.retain(|file| file.id != id);
     }
 
     fn upsert(&mut self, file: Transfer) {

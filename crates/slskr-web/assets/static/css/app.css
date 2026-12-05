@@ -813,7 +813,6 @@ summary { cursor: pointer; }
   background: hsl(var(--secondary) / 0.5);
 }
 .modal__title { font-size: 1.125rem; font-weight: 600; }
-.modal__description { margin-top: var(--space-1); font-size: 0.875rem; color: hsl(var(--muted-foreground)); }
 .modal__close { margin: -0.25rem -0.5rem 0 0; }
 .modal__body { flex: 1 1 auto; overflow-y: auto; padding: var(--space-4) var(--space-6); }
 .modal__footer {
@@ -972,7 +971,6 @@ code:not(.code) {
 .status-dot--online { background: hsl(var(--success)); box-shadow: 0 0 0 3px hsl(var(--success) / 0.2); }
 .status-dot--away { background: hsl(var(--warning)); box-shadow: 0 0 0 3px hsl(var(--warning) / 0.2); }
 .status-dot--offline { background: hsl(var(--destructive)); box-shadow: 0 0 0 3px hsl(var(--destructive) / 0.2); }
-.status-dot--pulse { animation: pulse 1.2s ease-in-out infinite; }
 
 /* Description list: <dl class="dl"><dt/><dd/></dl> */
 .dl { display: grid; grid-template-columns: minmax(8rem, max-content) 1fr; gap: var(--space-2) var(--space-6); }

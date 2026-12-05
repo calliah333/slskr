@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use gloo_net::http::Method;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use leptos_router::{
     NavigateOptions,
@@ -19,7 +20,7 @@ use crate::{
     services::{
         api,
         events::{Event, Status, Topic, use_events},
-        util,
+        util::{self, spawn_in},
     },
     ui::{Alert, Button, Card, EmptyState, Icon, Modal, ModalAction, PageHeader},
 };
@@ -135,9 +136,7 @@ pub fn Searches() -> impl IntoView {
     // Requests run under this page's owner, not the clicked view's: a `search_deleted`
     // event can dispose the row or detail view before the DELETE answers, which would drop
     // the task and leave `busy` set.
-    let owner = Owner::current().expect("Searches renders under an owner");
-    let create_owner = owner.clone();
-    let clear_owner = owner.clone();
+    let owner = StoredValue::new(Owner::current().expect("Searches renders under an owner"));
     let create = Callback::new(move |(text, open): (String, bool)| {
         let text = text.trim();
         if text.is_empty() || busy.get_untracked() || !connected.get_untracked() {
@@ -151,8 +150,11 @@ pub fn Searches() -> impl IntoView {
         creating.set(true);
         action_error.set(None);
         let revision = searches.with_untracked(|catalog| catalog.revision);
-        let task = async move {
-            match api::post::<_, Search>("/searches", &request).await {
+        spawn_in(owner, async move {
+            let result = api::post::<_, Search>("/searches", &request).await;
+            busy.set(false);
+            creating.set(false);
+            match result {
                 Ok(search) => {
                     let path = endpoint(&search.id);
                     searches.update(|catalog| {
@@ -170,20 +172,13 @@ pub fn Searches() -> impl IntoView {
                         }
                     });
                     query.set(String::new());
-                    busy.set(false);
-                    creating.set(false);
                     if open {
                         navigate.with_value(|navigate| navigate(&path, Default::default()));
                     }
                 }
-                Err(error) => {
-                    action_error.set(Some(error.to_string()));
-                    busy.set(false);
-                    creating.set(false);
-                }
+                Err(error) => action_error.set(Some(error.to_string())),
             }
-        };
-        create_owner.with(|| spawn_local_scoped_with_cancellation(task));
+        });
     });
     let change = Callback::new(move |(id, remove): (String, bool)| {
         if busy.get_untracked() {
@@ -191,17 +186,12 @@ pub fn Searches() -> impl IntoView {
         }
         busy.set(true);
         action_error.set(None);
-        let task = async move {
+        spawn_in(owner, async move {
             let path = endpoint(&id);
             let result = if remove {
-                api::request_text(gloo_net::http::Method::DELETE, &path, None).await
+                api::request_text(Method::DELETE, &path, None).await
             } else {
-                api::request_text(
-                    gloo_net::http::Method::POST,
-                    &format!("{path}/cancel"),
-                    None,
-                )
-                .await
+                api::request_text(Method::POST, &format!("{path}/cancel"), None).await
             };
             match result {
                 Ok(_) if remove => {
@@ -235,8 +225,7 @@ pub fn Searches() -> impl IntoView {
                 Err(error) => action_error.set(Some(error.to_string())),
             }
             busy.set(false);
-        };
-        owner.with(|| spawn_local_scoped_with_cancellation(task));
+        });
     });
     // Deletes every finished search, one request after another (there is no bulk route).
     let clear_completed = Callback::new(move |()| {
@@ -256,11 +245,10 @@ pub fn Searches() -> impl IntoView {
         }
         busy.set(true);
         action_error.set(None);
-        let task = async move {
+        spawn_in(owner, async move {
             let mut failed = 0_usize;
             for id in ids {
-                match api::request_text(gloo_net::http::Method::DELETE, &endpoint(&id), None).await
-                {
+                match api::request_text(Method::DELETE, &endpoint(&id), None).await {
                     Ok(_) => searches.update(|catalog| catalog.update(id, None)),
                     Err(_) => failed += 1,
                 }
@@ -272,8 +260,7 @@ pub fn Searches() -> impl IntoView {
                 )));
             }
             busy.set(false);
-        };
-        clear_owner.with(|| spawn_local_scoped_with_cancellation(task));
+        });
     });
     let completed = Memo::new(move |_| {
         searches.with(|catalog| catalog.searches.values().filter(|s| complete(s)).count())
@@ -367,7 +354,7 @@ fn SearchHistory(
     busy: RwSignal<bool>,
     change: Callback<(String, bool)>,
 ) -> impl IntoView {
-    let base = StoredValue::new(config::url_base().trim_end_matches('/').to_owned());
+    let base = StoredValue::new(config::url_base());
     // Rows re-render only when their search changed (keyed by id and revision).
     let rows = Memo::new(move |_| {
         searches.with(|catalog| {
@@ -550,10 +537,7 @@ fn SearchDetail(
         })
     };
     let working = move || !done.get() || fetching.get();
-    let history = StoredValue::new(format!(
-        "{}/searches",
-        config::url_base().trim_end_matches('/')
-    ));
+    let history = StoredValue::new(format!("{}/searches", config::url_base()));
     view! {
         <div class="search-detail stack">
             <div>

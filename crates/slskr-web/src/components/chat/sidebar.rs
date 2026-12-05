@@ -2,9 +2,10 @@
 //! IRC client) and the "New message" dialog.
 
 use leptos::prelude::*;
+use slskr_types::conversations::Conversation;
 
-use super::buffer::focus_later;
-use crate::ui::{Icon, Modal};
+use super::buffer::{nick_color, room_sigil};
+use crate::ui::{Icon, Modal, form::focus_soon};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RoomRow {
@@ -18,6 +19,25 @@ pub(crate) struct RoomRow {
 pub(crate) struct QueryRow {
     pub nick: String,
     pub unread: u32,
+}
+
+/// The rows of `conversations`, plus `extra` (a new conversation) when not among them,
+/// by nickname.
+pub(crate) fn query_rows(conversations: &[Conversation], extra: Option<String>) -> Vec<QueryRow> {
+    let mut rows: Vec<QueryRow> = conversations
+        .iter()
+        .map(|c| QueryRow {
+            nick: c.username.clone(),
+            unread: c.unacknowledged_count,
+        })
+        .collect();
+    if let Some(nick) = extra
+        && !rows.iter().any(|r| r.nick == nick)
+    {
+        rows.push(QueryRow { nick, unread: 0 });
+    }
+    rows.sort_by_key(|r| r.nick.to_lowercase());
+    rows
 }
 
 #[component]
@@ -39,93 +59,110 @@ pub(crate) fn BufferList(
     on_join: Callback<()>,
     on_new: Callback<()>,
 ) -> impl IntoView {
+    let room_list = move || {
+        view! {
+            <ul class="buffers__list room-menu" role="list">
+                <For each=move || rooms.get() key=|row| row.clone() children=move |row| {
+                    let meta = (row.unread == 0).then(|| row.users.map(|n| view! {
+                        <span class="buffer-item__meta" title=format!("{n} users")>{n}</span>
+                    })).flatten();
+                    buffer_item("room-item", row.name, "buffer-item__name truncate".to_owned(),
+                        room_sigil(row.private), row.unread, meta, active_room, on_room)
+                }/>
+            </ul>
+        }
+    };
+    let query_list = move || {
+        view! {
+            <ul class="buffers__list conversation-menu" role="list">
+                <For each=move || queries.get() key=|row| row.clone() children=move |row| {
+                    let class = format!("buffer-item__name truncate {}", nick_color(&row.nick));
+                    buffer_item("conversation-item", row.nick, class, "@".into_any(), row.unread,
+                        None::<AnyView>, active_query, on_query)
+                }/>
+            </ul>
+        }
+    };
     view! {
         <aside class="messenger__sidebar buffers" aria-label="Buffers">
             <h1 class="sr-only">{title}</h1>
-            <section class="buffers__section" aria-labelledby="buffers-rooms">
-                <div class="buffers__head">
-                    <h2 class="buffers__title" id="buffers-rooms">"Rooms"</h2>
-                    <button type="button" class="btn btn--ghost btn--xs btn--icon room-join-button"
-                        aria-label="Join room" title="Join room" on:click=move |_| on_join.run(())>
-                        <Icon name="plus"/>
-                    </button>
-                </div>
-                <Show when=move || rooms_loaded.get() fallback=|| view! { <p class="buffers__empty">"Loading\u{2026}"</p> }>
-                    <Show when=move || !rooms.with(Vec::is_empty) fallback=move || view! {
-                        <button type="button" class="buffers__empty buffers__empty--action" on:click=move |_| on_join.run(())>
-                            "No rooms joined"
-                        </button>
-                    }>
-                        <ul class="buffers__list room-menu" role="list">
-                            <For each=move || rooms.get() key=|row| row.clone() children=move |row| {
-                                let name = row.name.clone();
-                                let is_active = move || active_room.with(|a| a.as_deref() == Some(name.as_str()));
-                                let target = row.name.clone();
-                                view! {
-                                    <li>
-                                        <button type="button" class="buffer-item room-item"
-                                            class:is-active=is_active.clone() class:is-unread={row.unread > 0}
-                                            aria-current=move || is_active().then_some("page")
-                                            on:click=move |_| on_room.run(target.clone())>
-                                            <span class="buffer-item__sigil" aria-hidden="true">
-                                                {if row.private { view! { <Icon name="lock" size="xs"/> }.into_any() } else { "#".into_any() }}
-                                            </span>
-                                            <span class="buffer-item__name truncate">{row.name.clone()}</span>
-                                            {(row.unread > 0).then(|| view! {
-                                                <span class="count">{row.unread}<span class="sr-only">" unread"</span></span>
-                                            })}
-                                            {(row.unread == 0).then(|| row.users.map(|n| view! {
-                                                <span class="buffer-item__meta" title=format!("{n} users")>{n}</span>
-                                            })).flatten()}
-                                        </button>
-                                    </li>
-                                }
-                            }/>
-                        </ul>
-                    </Show>
-                </Show>
-            </section>
-            <section class="buffers__section" aria-labelledby="buffers-queries">
-                <div class="buffers__head">
-                    <h2 class="buffers__title" id="buffers-queries">"Messages"</h2>
-                    <button type="button" class="btn btn--ghost btn--xs btn--icon chat-new-button"
-                        aria-label="New message" title="New message" on:click=move |_| on_new.run(())>
-                        <Icon name="plus"/>
-                    </button>
-                </div>
-                <Show when=move || queries_loaded.get() fallback=|| view! { <p class="buffers__empty">"Loading\u{2026}"</p> }>
-                    <Show when=move || !queries.with(Vec::is_empty) fallback=move || view! {
-                        <button type="button" class="buffers__empty buffers__empty--action" on:click=move |_| on_new.run(())>
-                            "No conversations"
-                        </button>
-                    }>
-                        <ul class="buffers__list conversation-menu" role="list">
-                            <For each=move || queries.get() key=|row| row.clone() children=move |row| {
-                                let nick = row.nick.clone();
-                                let is_active = move || active_query.with(|a| a.as_deref() == Some(nick.as_str()));
-                                let target = row.nick.clone();
-                                view! {
-                                    <li>
-                                        <button type="button" class="buffer-item conversation-item"
-                                            class:is-active=is_active.clone() class:is-unread={row.unread > 0}
-                                            aria-current=move || is_active().then_some("page")
-                                            on:click=move |_| on_query.run(target.clone())>
-                                            <span class="buffer-item__sigil" aria-hidden="true">"@"</span>
-                                            <span class=format!("buffer-item__name truncate {}", super::buffer::nick_color(&row.nick))>
-                                                {row.nick.clone()}
-                                            </span>
-                                            {(row.unread > 0).then(|| view! {
-                                                <span class="count">{row.unread}<span class="sr-only">" unread"</span></span>
-                                            })}
-                                        </button>
-                                    </li>
-                                }
-                            }/>
-                        </ul>
-                    </Show>
-                </Show>
-            </section>
+            {section("rooms", "Rooms", "Join room", "room-join-button", "No rooms joined",
+                rooms_loaded, Signal::derive(move || rooms.with(Vec::is_empty)), on_join, room_list)}
+            {section("queries", "Messages", "New message", "chat-new-button", "No conversations",
+                queries_loaded, Signal::derive(move || queries.with(Vec::is_empty)), on_new, query_list)}
         </aside>
+    }
+}
+
+/// A section of the buffer list: its heading with an add button (`add`, also the hook
+/// class `add_class`), then `list`, or `empty` (which also adds) when there are no rows.
+#[allow(clippy::too_many_arguments)]
+fn section<V: IntoView + 'static>(
+    id: &'static str,
+    title: &'static str,
+    add: &'static str,
+    add_class: &'static str,
+    empty: &'static str,
+    loaded: Signal<bool>,
+    is_empty: Signal<bool>,
+    on_add: Callback<()>,
+    list: impl Fn() -> V + Send + Sync + 'static,
+) -> impl IntoView {
+    let heading = format!("buffers-{id}");
+    let list = StoredValue::new(list);
+    view! {
+        <section class="buffers__section" aria-labelledby=heading.clone()>
+            <div class="buffers__head">
+                <h2 class="buffers__title" id=heading.clone()>{title}</h2>
+                <button type="button" class=format!("btn btn--ghost btn--xs btn--icon {add_class}")
+                    aria-label=add title=add on:click=move |_| on_add.run(())>
+                    <Icon name="plus"/>
+                </button>
+            </div>
+            <Show when=move || loaded.get() fallback=|| view! { <p class="buffers__empty">"Loading\u{2026}"</p> }>
+                <Show when=move || !is_empty.get() fallback=move || view! {
+                    <button type="button" class="buffers__empty buffers__empty--action" on:click=move |_| on_add.run(())>
+                        {empty}
+                    </button>
+                }>
+                    {list.with_value(|list| list())}
+                </Show>
+            </Show>
+        </section>
+    }
+}
+
+/// One buffer of the list: sigil, name, then the unread count or `meta`.
+#[allow(clippy::too_many_arguments)]
+fn buffer_item(
+    hook: &'static str,
+    name: String,
+    name_class: String,
+    sigil: AnyView,
+    unread: u32,
+    meta: Option<impl IntoView + 'static>,
+    active: Signal<Option<String>>,
+    on_click: Callback<String>,
+) -> impl IntoView {
+    let target = name.clone();
+    let is_active = {
+        let name = name.clone();
+        move || active.with(|a| a.as_deref() == Some(name.as_str()))
+    };
+    view! {
+        <li>
+            <button type="button" class=format!("buffer-item {hook}")
+                class:is-active=is_active.clone() class:is-unread={unread > 0}
+                aria-current=move || is_active().then_some("page")
+                on:click=move |_| on_click.run(target.clone())>
+                <span class="buffer-item__sigil" aria-hidden="true">{sigil}</span>
+                <span class=name_class>{name}</span>
+                {(unread > 0).then(|| view! {
+                    <span class="count">{unread}<span class="sr-only">" unread"</span></span>
+                })}
+                {meta}
+            </button>
+        </li>
     }
 }
 
@@ -138,7 +175,7 @@ pub(crate) fn NewMessage(open: RwSignal<bool>, on_start: Callback<String>) -> im
         if open.get() {
             username.set(String::new());
             problem.set(None);
-            focus_later("chat-new-username");
+            focus_soon("#chat-new-username");
         }
     });
     let submit = move || {

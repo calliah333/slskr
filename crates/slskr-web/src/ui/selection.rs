@@ -181,9 +181,7 @@ impl ListSelection {
 
 /// Focuses the `[data-index="{index}"]` element inside the event's current target.
 fn focus_row(event: &web_sys::KeyboardEvent, index: usize) {
-    let row = event
-        .current_target()
-        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    let row = crate::services::util::current_element(event)
         .and_then(|list| {
             list.query_selector(&format!("[data-index=\"{index}\"]"))
                 .ok()

@@ -1,7 +1,4 @@
 //! Formatting and browser helpers.
-//!
-//! Number formatting follows JavaScript semantics (`Number.prototype.toFixed`,
-//! `Number.prototype.toString`, `Math.round`).
 
 use jiff::{
     Timestamp, ZonedDateTime,
@@ -11,80 +8,10 @@ use wasm_bindgen::{JsCast, JsValue};
 
 const SIZES: [&str; 9] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
 
-/// JavaScript `Number.prototype.toString()` for `value`.
-pub fn js_number_to_string(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    if value == 0.0 {
-        return "0".to_string();
-    }
-    let magnitude = value.abs();
-    if !(1e-6..1e21).contains(&magnitude) {
-        // Rust renders `1.5e-7` / `1e21`; JavaScript adds an explicit `+` to positive exponents.
-        let formatted = format!("{value:e}");
-        return match formatted.split_once('e') {
-            Some((mantissa, exponent)) if !exponent.starts_with('-') => {
-                format!("{mantissa}e+{exponent}")
-            }
-            _ => formatted,
-        };
-    }
-    format!("{value}")
-}
-
-/// JavaScript `Number.prototype.toFixed(digits)`: exact decimal rounding, ties away from zero.
-pub fn to_fixed(value: f64, digits: usize) -> String {
-    if !value.is_finite() || value.abs() >= 1e21 {
-        return js_number_to_string(value);
-    }
-    let digits = digits.min(100);
-    let negative = value < 0.0;
-    // 1100 fractional digits is enough to print any f64 exactly.
-    let exact = format!("{:.1100}", value.abs());
-    let (integer, fraction) = exact.split_once('.').unwrap_or((&exact, ""));
-    let fraction = fraction.as_bytes();
-
-    let mut kept: Vec<u8> = integer
-        .bytes()
-        .chain(fraction[..digits].iter().copied())
-        .collect();
-    if fraction.get(digits).is_some_and(|next| *next >= b'5') {
-        let mut index = kept.len();
-        loop {
-            if index == 0 {
-                kept.insert(0, b'1');
-                break;
-            }
-            index -= 1;
-            if kept[index] == b'9' {
-                kept[index] = b'0';
-            } else {
-                kept[index] += 1;
-                break;
-            }
-        }
-    }
-
-    let split = kept.len() - digits;
-    let mut out = String::with_capacity(kept.len() + 2);
-    if negative {
-        out.push('-');
-    }
-    out.push_str(std::str::from_utf8(&kept[..split]).unwrap_or("0"));
-    if digits > 0 {
-        out.push('.');
-        out.push_str(std::str::from_utf8(&kept[split..]).unwrap_or(""));
-    }
-    out
-}
-
-/// `Number.parseFloat(value.toFixed(digits))`.
-fn round_fixed(value: f64, digits: usize) -> f64 {
-    to_fixed(value, digits).parse().unwrap_or(f64::NAN)
+/// `value` rounded to `decimals`, ties away from zero (like JavaScript's `toFixed`).
+fn round_fixed(value: f64, decimals: usize) -> f64 {
+    let scale = 10f64.powi(decimals as i32);
+    (value * scale).round() / scale
 }
 
 /// Formats a duration in seconds as `MM:SS`, or `HH:MM:SS` from one hour (hours wrap at 24).
@@ -101,22 +28,14 @@ pub fn format_seconds(seconds: f64) -> String {
     }
 }
 
-/// Converts `bytes` to `unit` (`"B"`, `"KB"`, ... `"YB"`) rounded to `decimals`.
-///
-/// For `"B"` this returns `"{bytes} B"` exactly like the JavaScript original.
+/// Converts `bytes` to `unit` (`"KB"`, ... `"YB"`) rounded to `decimals`; `"{bytes} B"`
+/// for `"B"`.
 pub fn format_bytes_as_unit(bytes: f64, unit: &str, decimals: usize) -> String {
-    if unit == "B" {
-        return format!("{} {unit}", js_number_to_string(bytes));
+    match SIZES.iter().position(|size| *size == unit) {
+        Some(0) => format!("{bytes} B"),
+        Some(power) => round_fixed(bytes / 1_024f64.powi(power as i32), decimals).to_string(),
+        None => "NaN".to_string(),
     }
-    let Some(power) = SIZES
-        .iter()
-        .position(|size| *size == unit)
-        .filter(|power| *power > 0)
-    else {
-        return "NaN".to_string();
-    };
-    let value = bytes / 1_024f64.powi(power as i32);
-    js_number_to_string(round_fixed(value, decimals))
 }
 
 /// Formats a byte count with two decimals, e.g. `1.18 MB`.
@@ -131,7 +50,7 @@ pub fn format_bytes_with(bytes: f64, decimals: usize) -> String {
     }
     let index = ((bytes.ln() / 1_024f64.ln()).floor() as usize).min(SIZES.len() - 1);
     let number = round_fixed(bytes / 1_024f64.powi(index as i32), decimals);
-    format!("{} {}", js_number_to_string(number), SIZES[index])
+    format!("{number} {}", SIZES[index])
 }
 
 /// Formats a transfer speed with one decimal, e.g. `1.2 MB/s`; `0 B/s` below 1 B/s.
@@ -210,25 +129,12 @@ pub fn format_attributes(
     bit_depth: Option<u32>,
     sample_rate: Option<u32>,
 ) -> String {
-    let bit_rate = bit_rate.filter(|value| *value != 0);
-    let bit_depth = bit_depth.filter(|value| *value != 0);
-    let sample_rate = sample_rate.filter(|value| *value != 0);
-
-    if let (Some(depth), Some(rate)) = (bit_depth, sample_rate) {
-        return format!(
-            "{depth}/{}kHz",
-            js_number_to_string(f64::from(rate) / 1_000.0)
-        );
-    }
-
-    let bit_rate = bit_rate.map_or_else(|| "undefined".to_string(), |value| value.to_string());
-    if is_variable_bit_rate == Some(true) {
-        return format!("{bit_rate} Kbps, VBR");
-    }
-    if bit_rate == "undefined" {
-        String::new()
-    } else {
-        format!("{bit_rate} Kbps")
+    let known = |value: Option<u32>| value.filter(|value| *value != 0);
+    match (known(bit_depth), known(sample_rate), known(bit_rate)) {
+        (Some(depth), Some(rate), _) => format!("{depth}/{}kHz", f64::from(rate) / 1_000.0),
+        (.., Some(rate)) if is_variable_bit_rate == Some(true) => format!("{rate} Kbps, VBR"),
+        (.., Some(rate)) => format!("{rate} Kbps"),
+        _ => String::new(),
     }
 }
 
@@ -318,6 +224,52 @@ pub fn short_count(value: usize) -> String {
     }
 }
 
+/// Detects the peer's path separator from the first path containing one, defaulting to
+/// `\` like upstream.
+pub fn detect_separator<'a>(paths: impl IntoIterator<Item = &'a str>) -> char {
+    paths
+        .into_iter()
+        .find_map(|path| {
+            ['\\', '/']
+                .into_iter()
+                .find(|&separator| path.contains(separator))
+        })
+        .unwrap_or('\\')
+}
+
+/// The element a listener is on (`event.currentTarget`).
+pub fn current_element(event: &web_sys::Event) -> Option<web_sys::Element> {
+    event.current_target()?.dyn_into().ok()
+}
+
+/// Runs `task` in `owner` rather than the current (possibly short-lived) owner, cancelled
+/// when `owner` is disposed.
+pub fn spawn_in(
+    owner: leptos::prelude::StoredValue<leptos::prelude::Owner>,
+    task: impl Future<Output = ()> + 'static,
+) {
+    use leptos::prelude::WithValue;
+    owner.with_value(|owner| {
+        owner.with(|| leptos::task::spawn_local_scoped_with_cancellation(task))
+    });
+}
+
+fn session_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.session_storage().ok().flatten()
+}
+
+/// The value this tab keeps under `key` in session storage.
+pub fn session_item(key: &str) -> Option<String> {
+    session_storage()?.get_item(key).ok().flatten()
+}
+
+/// Keeps `value` under `key` in this tab's session storage, if available.
+pub fn set_session_item(key: &str, value: &str) {
+    if let Some(storage) = session_storage() {
+        let _ = storage.set_item(key, value);
+    }
+}
+
 /// A view preference kept in this browser's local storage under `key`, so it survives
 /// reloads. Starts `false` when nothing is stored or storage is unavailable.
 pub fn stored_flag(key: &'static str) -> leptos::prelude::RwSignal<bool> {
@@ -371,44 +323,25 @@ mod tests {
     }
 
     #[test]
-    fn format_bytes_as_unit_converts_to_unit() {
+    fn formats_bytes() {
         assert_eq!(format_bytes_as_unit(1_234_567.0, "MB", 2), "1.18");
         assert_eq!(format_bytes_as_unit(512.0, "B", 2), "512 B");
         assert_eq!(format_bytes_as_unit(1_536.0, "KB", 1), "1.5");
-    }
-
-    #[test]
-    fn format_bytes_returns_zero_under_one_byte() {
-        assert_eq!(format_bytes(0.5), "0 B");
-        assert_eq!(format_bytes(0.0), "0 B");
-    }
-
-    #[test]
-    fn format_bytes_formats_values_from_one() {
-        assert_eq!(format_bytes(1.0), "1 B");
-        assert_eq!(format_bytes(1_024.0), "1 KB");
-        assert_eq!(format_bytes(1_234_567.0), "1.18 MB");
+        for (bytes, text) in [
+            (0.0, "0 B"),
+            (0.5, "0 B"),
+            (f64::INFINITY, "0 B"),
+            (1.0, "1 B"),
+            (1_024.0, "1 KB"),
+            (1_234_567.0, "1.18 MB"),
+            // Rounds like JavaScript's `toFixed`: ties away from zero, binary values exactly.
+            (1.125 * 1_024.0, "1.13 KB"),
+            (1.005 * 1_024.0, "1 KB"),
+            (9.996 * 1_024.0, "10 KB"),
+        ] {
+            assert_eq!(format_bytes(bytes), text, "{bytes}");
+        }
         assert_eq!(format_bytes_with(1_536.0, 1), "1.5 KB");
-        assert_eq!(format_bytes(f64::INFINITY), "0 B");
-    }
-
-    #[test]
-    fn to_fixed_matches_javascript() {
-        assert_eq!(to_fixed(0.25, 1), "0.3");
-        assert_eq!(to_fixed(1.005, 2), "1.00");
-        assert_eq!(to_fixed(9.995, 2), "9.99");
-        assert_eq!(to_fixed(9.996, 2), "10.00");
-        assert_eq!(to_fixed(2.5, 0), "3");
-        assert_eq!(to_fixed(-1.5, 0), "-2");
-    }
-
-    #[test]
-    fn js_number_to_string_matches_javascript() {
-        assert_eq!(js_number_to_string(1.0), "1");
-        assert_eq!(js_number_to_string(44.1), "44.1");
-        assert_eq!(js_number_to_string(-0.0), "0");
-        assert_eq!(js_number_to_string(1e21), "1e+21");
-        assert_eq!(js_number_to_string(1.5e-7), "1.5e-7");
     }
 
     #[test]

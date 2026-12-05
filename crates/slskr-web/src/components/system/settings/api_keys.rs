@@ -6,37 +6,30 @@ use slskr_types::{
     settings::{CreateApiKey, CreatedApiKey},
 };
 
-use super::{account::ConfigBadge, fields::use_form};
+use super::fields::use_form;
 use crate::{
     services::{api, util::encode_uri_component},
     ui::{
         Badge, EmptyState, Icon, Modal, ModalAction,
-        form::{ChipInput, Field, FormMessage, Section, Select, TextInput},
+        form::{ChipInput, Field, FormMessage, Section, Select, TextInput, focus_soon},
+        spinner_or,
     },
 };
 
-fn role_badge(role: ApiKeyRole) -> &'static str {
-    match role {
-        ApiKeyRole::ReadOnly => "neutral",
-        ApiKeyRole::ReadWrite => "primary",
-        ApiKeyRole::Admin => "purple",
-    }
-}
+/// `(role, form value, name, badge variant)`.
+const ROLES: [(ApiKeyRole, &str, &str, &str); 3] = [
+    (ApiKeyRole::ReadOnly, "readonly", "Read only", "neutral"),
+    (
+        ApiKeyRole::ReadWrite,
+        "readwrite",
+        "Read & write",
+        "primary",
+    ),
+    (ApiKeyRole::Admin, "admin", "Admin", "purple"),
+];
 
-fn role_name(role: ApiKeyRole) -> &'static str {
-    match role {
-        ApiKeyRole::ReadOnly => "Read only",
-        ApiKeyRole::ReadWrite => "Read & write",
-        ApiKeyRole::Admin => "Admin",
-    }
-}
-
-fn parse_role(text: &str) -> ApiKeyRole {
-    match text {
-        "readwrite" => ApiKeyRole::ReadWrite,
-        "admin" => ApiKeyRole::Admin,
-        _ => ApiKeyRole::ReadOnly,
-    }
+fn role_info(role: ApiKeyRole) -> (ApiKeyRole, &'static str, &'static str, &'static str) {
+    ROLES.into_iter().find(|r| r.0 == role).unwrap_or(ROLES[0])
 }
 
 #[component]
@@ -112,11 +105,11 @@ pub fn ApiKeys() -> impl IntoView {
                                             <td class="font-medium">
                                                 <span class="row"><Icon name="key" class="muted"/>{key.name.clone()}</span>
                                             </td>
-                                            <td><Badge variant=role_badge(key.role) text=role_name(key.role)/></td>
+                                            <td><Badge variant=role_info(key.role).3 text=role_info(key.role).2/></td>
                                             <td><span class="cluster">{networks}</span></td>
                                             <td class="actions">
                                                 {if key.pinned {
-                                                    view! { <ConfigBadge title="Set in slskr.toml; remove it there"/> }.into_any()
+                                                    view! { <Badge variant="outline" icon="lock" title="Set in slskr.toml; remove it there" text="slskr.toml"/> }.into_any()
                                                 } else {
                                                     view! {
                                                         <button type="button" class="btn btn--action is-danger api-key-delete"
@@ -162,7 +155,6 @@ fn CreateKeyDialog(open: RwSignal<bool>) -> impl IntoView {
     let creating = RwSignal::new(false);
     let created = RwSignal::new(None::<CreatedApiKey>);
     let copied = RwSignal::new(false);
-    let name_ref = NodeRef::<leptos::html::Input>::new();
     let key_ref = NodeRef::<leptos::html::Input>::new();
 
     let close = move || {
@@ -176,7 +168,10 @@ fn CreateKeyDialog(open: RwSignal<bool>) -> impl IntoView {
     let create = move || {
         let request = CreateApiKey {
             name: name.get_untracked().trim().to_owned(),
-            role: parse_role(&role.get_untracked()),
+            role: role
+                .with_untracked(|r| ROLES.into_iter().find(|(_, value, ..)| value == r))
+                .unwrap_or(ROLES[0])
+                .0,
             allow: allow.get_untracked(),
         };
         name_error.set(None);
@@ -184,9 +179,7 @@ fn CreateKeyDialog(open: RwSignal<bool>) -> impl IntoView {
         error.set(None);
         if request.name.is_empty() {
             name_error.set(Some("Enter a name for the key".into()));
-            if let Some(input) = name_ref.get_untracked() {
-                let _ = input.focus();
-            }
+            focus_soon("#api-key-name");
             return;
         }
         creating.set(true);
@@ -246,11 +239,7 @@ fn CreateKeyDialog(open: RwSignal<bool>) -> impl IntoView {
                     <button type="button" class="btn" on:click=move |_| close()>"Cancel"</button>
                     <button type="submit" form="api-key-form" class="btn btn--primary api-key-create-button"
                         disabled=creating aria-busy=move || creating.get().then_some("true")>
-                        {move || if creating.get() {
-                            view! { <span class="spinner" aria-hidden="true"></span> }.into_any()
-                        } else {
-                            view! { <Icon name="key"/> }.into_any()
-                        }}
+                        {spinner_or(move || creating.get(), "key")}
                         "Create key"
                     </button>
                 </Show>
@@ -281,17 +270,13 @@ fn CreateKeyDialog(open: RwSignal<bool>) -> impl IntoView {
                         on:submit=move |event| { event.prevent_default(); create(); }>
                         {move || error.get().map(|message| view! { <FormMessage kind="danger"><p>{message}</p></FormMessage> })}
                         <Field id="api-key-name" label="Name" error=name_error>
-                            <TextInput value=name node_ref=name_ref on_input=move |t: String| name.set(t)
+                            <TextInput value=name on_input=move |t: String| name.set(t)
                                 placeholder="e.g. soularr"/>
                         </Field>
                         <Field id="api-key-role" label="Role"
                             help="Read only reads; read & write also searches, downloads and chats; admin also reads logs.">
                             <Select value=role on_change=move |r: String| role.set(r)
-                                options=vec![
-                                    ("readonly".into(), "Read only".into()),
-                                    ("readwrite".into(), "Read & write".into()),
-                                    ("admin".into(), "Admin".into()),
-                                ]/>
+                                options=ROLES.iter().map(|(_, value, name, _)| (*value, *name)).collect()/>
                         </Field>
                         <Field id="api-key-allow" label="Allowed networks" error=allow_error
                             help="CIDR ranges that may use the key; none allows every address.">

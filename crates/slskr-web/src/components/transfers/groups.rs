@@ -8,11 +8,14 @@ use std::{
 };
 
 use jiff::Timestamp;
-use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
+use leptos::prelude::*;
 use slskr_types::transfers::{QueuePosition, Transfer, TransferDirection, TransferState as State};
 
 use crate::{
-    services::{api, util},
+    services::{
+        api,
+        util::{self, spawn_in},
+    },
     ui::{Badge, Button, DropdownMenu, Icon, Modal},
 };
 
@@ -340,7 +343,7 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
                         <th class="check-col">
                             <SelectAll ids selected label=format!("Select all transfers from {username}")/>
                         </th>
-                        <th class="transfer-table__name">"File"</th>
+                        <th>"File"</th>
                         <th class="num transfer-table__size">"Size"</th>
                         <th class="transfer-table__progress">"Progress"</th>
                         <th class="transfer-table__status">"Status"</th>
@@ -387,37 +390,25 @@ fn totals(user: &UserLayout) -> String {
 /// a count per unfinished, failed or cancelled state (succeeded files are then left out).
 fn folder_status(counts: Counts) -> impl IntoView + use<> {
     let states = [
-        (counts.active, "primary", "activity", "Active", "active"),
-        (counts.queued, "warning", "clock", "Queued", "queued"),
-        (
-            counts.retrying,
-            "purple",
-            "rotate-cw",
-            "Retrying",
-            "retrying",
-        ),
-        (counts.failed, "danger", "circle-alert", "Failed", "failed"),
-        (counts.cancelled, "outline", "ban", "Cancelled", "cancelled"),
-        (
-            counts.succeeded,
-            "success",
-            "circle-check",
-            "Succeeded",
-            "succeeded",
-        ),
+        (counts.active, "primary", "activity", "Active"),
+        (counts.queued, "warning", "clock", "Queued"),
+        (counts.retrying, "purple", "rotate-cw", "Retrying"),
+        (counts.failed, "danger", "circle-alert", "Failed"),
+        (counts.cancelled, "outline", "ban", "Cancelled"),
+        (counts.succeeded, "success", "circle-check", "Succeeded"),
     ];
     let present = states.iter().filter(|(count, ..)| *count > 0).count();
     let badges = states
         .into_iter()
-        .filter(|&(count, .., label)| count > 0 && (present == 1 || label != "succeeded"))
-        .map(|(count, variant, icon, title, label)| {
+        .filter(|&(count, .., label)| count > 0 && (present == 1 || label != "Succeeded"))
+        .map(|(count, variant, icon, label)| {
             // Several states share the narrow column on one line: icon and count, with
             // the words in the tooltip.
             if present == 1 {
-                view! { <Badge variant=variant icon=icon text=title.to_owned()/> }
+                view! { <Badge variant=variant icon=icon text=label.to_owned()/> }
             } else {
                 let count = util::group_digits(count);
-                let title = format!("{count} {label}");
+                let title = format!("{count} {}", label.to_lowercase());
                 view! { <Badge variant=variant icon=icon text=count title=title/> }
             }
         })
@@ -427,18 +418,16 @@ fn folder_status(counts: Counts) -> impl IntoView + use<> {
 
 fn group_badges(user: &UserLayout) -> impl IntoView + use<> {
     let counts = user.counts;
-    let mut badges = Vec::new();
-    for (count, variant, label) in [
+    [
         (counts.active, "primary", "active"),
         (counts.queued, "warning", "queued"),
         (counts.retrying, "purple", "retrying"),
         (counts.failed, "danger", "failed"),
-    ] {
-        if count > 0 {
-            badges.push(view! { <Badge variant=variant text=format!("{count} {label}")/> });
-        }
-    }
-    badges.collect_view()
+    ]
+    .into_iter()
+    .filter(|(count, ..)| *count > 0)
+    .map(|(count, variant, label)| view! { <Badge variant=variant text=format!("{count} {label}")/> })
+    .collect_view()
 }
 
 #[component]
@@ -631,16 +620,12 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
             "{}/position",
             id.with_value(|id| transfer_url(direction, id))
         );
-        owner.with_value(|owner| {
-            owner.with(|| {
-                spawn_local_scoped_with_cancellation(async move {
-                    match api::get::<QueuePosition>(&url).await {
-                        Ok(place) => position.set(Some(place.place_in_queue)),
-                        Err(err) => error.set(Some(err.to_string())),
-                    }
-                    refreshing.set(false);
-                });
-            });
+        spawn_in(owner, async move {
+            match api::get::<QueuePosition>(&url).await {
+                Ok(place) => position.set(Some(place.place_in_queue)),
+                Err(err) => error.set(Some(err.to_string())),
+            }
+            refreshing.set(false);
         });
     };
     let base = page.base();
@@ -693,8 +678,8 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
         }
         .into_any(),
         Phase::Finished => view! {
-            <span class="transfer-note text-xs" class:text-danger=move || state.get().is_failed() && state.get() != State::Cancelled
-                class:muted=move || !state.get().is_failed() || state.get() == State::Cancelled
+            <span class="transfer-note text-xs" class:text-danger=move || Category::of(state.get()) == Category::Failed
+                class:muted=move || Category::of(state.get()) != Category::Failed
                 title=move || file.with(finished_title)>
                 {move || file.with(|file| finished_note(file, now.get()))}
             </span>
@@ -717,7 +702,7 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
                         });
                     }/>
             </td>
-            <td class="transfer-table__name">
+            <td>
                 <div class="transfer-name">
                     <Icon name=icon class="transfer-name__icon"/>
                     <span class="truncate" title=path>{name.clone()}</span>

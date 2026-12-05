@@ -1,4 +1,4 @@
-//! System → Maintenance: clearing finished transfers from the lists (formerly "Data").
+//! System → Maintenance: clearing finished transfers from the lists.
 
 use leptos::prelude::*;
 

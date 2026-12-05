@@ -5,7 +5,11 @@ use leptos::prelude::*;
 use slskr_types::rooms::RoomInfo;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::ui::{Alert, Icon, Loading, Modal};
+use crate::{
+    components::chat::buffer::{join_room, room_sigil},
+    services::api,
+    ui::{Alert, Icon, Loading, Modal, form::focus_soon},
+};
 
 /// Rows shown at once; the server lists thousands of rooms.
 const SHOWN: usize = 150;
@@ -32,18 +36,9 @@ pub fn RoomJoin(
         error.set(None);
         joining.set(None);
         loading.set(true);
-        set_timeout(
-            || {
-                if let Some(el) = document().get_element_by_id("room-join-filter")
-                    && let Ok(el) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el)
-                {
-                    let _ = el.focus();
-                }
-            },
-            std::time::Duration::from_millis(50),
-        );
+        focus_soon("#room-join-filter");
         spawn_local(async move {
-            match crate::services::api::get::<Vec<RoomInfo>>("/rooms").await {
+            match api::get::<Vec<RoomInfo>>("/rooms").await {
                 Ok(value) => {
                     let _ = rooms.try_set(value);
                 }
@@ -67,7 +62,7 @@ pub fn RoomJoin(
         error.set(None);
         joining.set(Some(name.clone()));
         spawn_local(async move {
-            let result = crate::components::chat::buffer::join_room(&name).await;
+            let result = join_room(&name).await;
             let _ = joining.try_set(None);
             match result {
                 Ok(()) => {
@@ -142,7 +137,7 @@ pub fn RoomJoin(
                                                     disabled=move || joining.get().is_some()
                                                     on:click=move |_| join(target.clone())>
                                                     <span class="buffer-item__sigil" aria-hidden="true">
-                                                        {if room.is_private { view! { <Icon name="lock" size="xs"/> }.into_any() } else { "#".into_any() }}
+                                                        {room_sigil(room.is_private)}
                                                     </span>
                                                     <span class="room-join__name truncate">{name}</span>
                                                     {room.is_private.then(|| view! { <span class="badge badge--outline">"Private"</span> })}

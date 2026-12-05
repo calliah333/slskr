@@ -4,10 +4,12 @@ use leptos::prelude::*;
 use serde_json::Value;
 
 use super::model::{Form, Parse, field_id, text_of};
+use crate::components::setup::{MIN_PASSWORD_LENGTH, lock_reason};
+use crate::services::{api, util};
 use crate::ui::Icon;
 use crate::ui::form::{
     ChipInput, DurationInput, Field, NumberInput, PasswordInput, Select, TextArea, TextInput,
-    Toggle,
+    Toggle, focus_soon,
 };
 
 /// The control of a [`Setting`].
@@ -42,26 +44,29 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// A count from 0 with an optional unit.
-    pub const fn count(unit: Option<&'static str>) -> Self {
+    const fn up_from(
+        min: u64,
+        unit: Option<&'static str>,
+        zero: Option<&'static str>,
+        fallback: u64,
+    ) -> Self {
         Self::Number {
-            min: 0,
+            min,
             max: u32::MAX as u64,
             unit,
-            zero: None,
-            fallback: 1,
+            zero,
+            fallback,
         }
+    }
+
+    /// A count from 0 with an optional unit.
+    pub const fn count(unit: Option<&'static str>) -> Self {
+        Self::up_from(0, unit, None, 1)
     }
 
     /// A count where 0 means "Unlimited" (or another `zero` label).
     pub const fn zero_means(unit: Option<&'static str>, zero: &'static str, fallback: u64) -> Self {
-        Self::Number {
-            min: 0,
-            max: u32::MAX as u64,
-            unit,
-            zero: Some(zero),
-            fallback,
-        }
+        Self::up_from(0, unit, Some(zero), fallback)
     }
 
     pub const fn unlimited(unit: Option<&'static str>, fallback: u64) -> Self {
@@ -70,13 +75,7 @@ impl Kind {
 
     /// A count from 1.
     pub const fn at_least_one(unit: Option<&'static str>) -> Self {
-        Self::Number {
-            min: 1,
-            max: u32::MAX as u64,
-            unit,
-            zero: None,
-            fallback: 1,
-        }
+        Self::up_from(1, unit, None, 1)
     }
 
     /// Controls that need the full width go below the label.
@@ -89,27 +88,11 @@ pub fn use_form() -> Form {
     expect_context()
 }
 
-/// Minimum length of a web password set here (as in first-run setup).
-pub const MIN_PASSWORD_LENGTH: usize = 8;
-
-/// The environment variable that sets the dotted `key` (`web.listen` → `SLSKR_WEB_LISTEN`).
-pub fn env_var(key: &str) -> String {
-    format!("SLSKR_{}", key.replace('.', "_").to_ascii_uppercase())
-}
-
-/// Why a pinned key can not be changed here.
-pub fn lock_reason(pinned: &str) -> String {
-    format!("Set in slskr.toml or {} ({pinned})", env_var(pinned))
-}
-
 /// Deletes the stored value of `key` (back to its default).
-pub fn reset(form: Form, key: String) {
+fn reset(form: Form, key: String) {
     leptos::task::spawn_local(async move {
-        let path = format!(
-            "/settings/{}",
-            crate::services::util::encode_uri_component(&key)
-        );
-        match crate::services::api::delete::<slskr_types::settings::Settings>(&path).await {
+        let path = format!("/settings/{}", util::encode_uri_component(&key));
+        match api::delete::<slskr_types::settings::Settings>(&path).await {
             Ok(settings) => {
                 form.revert(&key);
                 form.load(settings);
@@ -224,8 +207,7 @@ pub fn Setting(
         }
         .into_any(),
         Kind::Select(options) => view! {
-            <Select value=text
-                options=options.into_iter().map(|(v, l)| (v.to_owned(), l.to_owned())).collect()
+            <Select value=text options=options
                 on_change=move |v: String| form.set(&k(), Value::String(v))/>
         }
         .into_any(),
@@ -243,12 +225,9 @@ pub fn Setting(
         .into_any(),
     };
     let (tag, tag_title) = if restart {
-        (
-            "Restart".to_owned(),
-            "Takes effect after slskr restarts".to_owned(),
-        )
+        ("Restart", "Takes effect after slskr restarts")
     } else {
-        (String::new(), String::new())
+        ("", "")
     };
     view! {
         <Field id=field_id(&key.get_value()) label=label help=help.unwrap_or_default() error=error
@@ -300,14 +279,7 @@ fn SecretControl(key: String, confirm: bool, editing: RwSignal<bool>) -> impl In
     let confirm_id = format!("{}-confirm", field_id(&k()));
     let open = move |_| {
         editing.set(true);
-        let id = field_id(&k());
-        request_animation_frame(move || {
-            if let Some(input) = document().get_element_by_id(&id)
-                && let Ok(input) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(input)
-            {
-                let _ = input.focus();
-            }
-        });
+        focus_soon(format!("#{}", field_id(&k())));
     };
     view! {
         <Show when=move || !editing.get()>

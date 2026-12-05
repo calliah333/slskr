@@ -46,14 +46,8 @@ impl ModalAction {
     }
 }
 
-impl From<&str> for ModalAction {
-    fn from(value: &str) -> Self {
-        ModalAction::new(value)
-    }
-}
-
 /// A modal dialog (`role="dialog"`, `aria-modal`): `.modal-backdrop > .modal` with a
-/// header (title, description, close button), a scrolling body and a footer.
+/// header (title, close button), a scrolling body and a footer.
 ///
 /// Open state is controlled by `open` when given, otherwise internal (opened by clicking
 /// `trigger`; closed by the close button, a backdrop click, Escape or an action). The body
@@ -65,11 +59,7 @@ pub fn Modal(
     #[prop(into, optional)] trigger: Option<ViewFn>,
     #[prop(into, optional)] on_close: Option<Callback<()>>,
     #[prop(into)] title: String,
-    #[prop(into, optional)] description: Option<String>,
     #[prop(optional)] size: Option<&'static str>,
-    /// Show the close (x) button in the header (default true).
-    #[prop(default = true)]
-    close_button: bool,
     #[prop(into, optional)] content: Option<String>,
     #[prop(optional)] actions: Vec<ModalAction>,
     #[prop(optional)] footer: Option<ViewFn>,
@@ -90,15 +80,7 @@ pub fn Modal(
                 internal.set(true)
             }))
     });
-    let parts = StoredValue::new((
-        title,
-        description,
-        content,
-        actions,
-        footer,
-        children,
-        class,
-    ));
+    let parts = StoredValue::new((title, content, actions, footer, children, class));
     let title_id = StoredValue::new(format!("modal-title-{}", next_modal_id()));
 
     let body = move || {
@@ -153,18 +135,7 @@ pub fn Modal(
                 close();
             }
         };
-        let (title, description, content, actions, footer, children, class) =
-            parts.with_value(|p| {
-                (
-                    p.0.clone(),
-                    p.1.clone(),
-                    p.2.clone(),
-                    p.3.clone(),
-                    p.4.clone(),
-                    p.5.clone(),
-                    p.6.clone(),
-                )
-            });
+        let (title, content, actions, footer, children, class) = parts.get_value();
         let classes = format!(
             "modal{}{}",
             size.map_or_default(|s| format!(" modal--{s}")),
@@ -196,22 +167,18 @@ pub fn Modal(
                 .collect_view();
             Some(view! { <div class="modal__footer">{buttons}</div> }.into_any())
         };
-        let (title_id, labelled_by) = (title_id.get_value(), title_id.get_value());
         view! {
             <div class="modal-backdrop" on:mousedown=on_mouse_down on:click=on_backdrop_click>
                 <div class=classes node_ref=modal_ref role="dialog" aria-modal="true"
-                    aria-labelledby=labelled_by tabindex="-1">
+                    aria-labelledby=title_id.get_value() tabindex="-1">
                     <div class="modal__header">
                         <div>
-                            <h2 class="modal__title" id=title_id>{title}</h2>
-                            {description.map(|d| view! { <p class="modal__description">{d}</p> })}
+                            <h2 class="modal__title" id=title_id.get_value()>{title}</h2>
                         </div>
-                        {close_button.then(|| view! {
-                            <button type="button" class="btn btn--ghost btn--icon btn--sm modal__close"
-                                aria-label="Close" title="Close" on:click=move |_| close()>
-                                <Icon name="x"/>
-                            </button>
-                        })}
+                        <button type="button" class="btn btn--ghost btn--icon btn--sm modal__close"
+                            aria-label="Close" title="Close" on:click=move |_| close()>
+                            <Icon name="x"/>
+                        </button>
                     </div>
                     <div class="modal__body">{body_view}</div>
                     {footer_view}

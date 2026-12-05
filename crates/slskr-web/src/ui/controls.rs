@@ -18,20 +18,12 @@ pub fn Switch(
     #[prop(into)] checked: Signal<bool>,
     #[prop(into)] on_change: Callback<bool>,
     #[prop(into, optional)] label: Option<Signal<String>>,
-    #[prop(into, optional)] aria_label: Option<String>,
-    #[prop(into, optional)] disabled: Signal<bool>,
-    #[prop(into, optional)] id: Option<String>,
-    #[prop(into, optional)] class: Signal<String>,
 ) -> impl IntoView {
-    let classes = move || join_classes(&["switch", &class.get()]);
     view! {
-        <label class=classes>
+        <label class="switch">
             <input
                 type="checkbox"
                 role="switch"
-                id=id
-                aria-label=aria_label
-                disabled=move || disabled.get()
                 prop:checked=move || checked.get()
                 on:change=move |ev| on_change.run(event_target_checked(&ev))
             />
@@ -109,10 +101,7 @@ fn move_tab_focus(ev: &KeyboardEvent) {
         "ArrowLeft" | "ArrowUp" => false,
         _ => return,
     };
-    let Some(current) = ev
-        .current_target()
-        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-    else {
+    let Some(current) = crate::services::util::current_element(ev) else {
         return;
     };
     let next = if forward {

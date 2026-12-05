@@ -1,16 +1,10 @@
 //! Chat rooms (`/rooms`), IRC style: the buffer list, the open room with its topic bar
 //! (ticker), line log and input line, and the nick list.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
-use leptos::prelude::*;
+use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use leptos_router::{
     NavigateOptions,
     components::A,
@@ -26,19 +20,21 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     components::chat::{
         buffer::{
-            self, BufferView, Command, Entry, Events, HELP, InputLine, OFFLINE_REASON, PollProblem,
-            Tone, announce_connection, merge, nick_color, parse_command, push_event,
-            set_if_changed, use_logged_in, use_own_nick,
+            self, BufferView, Command, Entry, Events, InputLine, PollProblem, Tone,
+            announce_connection, chat_path, fetch_conversations, merge, nick_color, parse_command,
+            push_event, replace_url, room_path, room_sigil, send_problem, set_if_changed,
+            show_help, use_logged_in, use_own_nick,
         },
         presence_dot,
-        sidebar::{BufferList, NewMessage, QueryRow, RoomRow},
+        sidebar::{BufferList, NewMessage, RoomRow, query_rows},
     },
     config,
     services::{
+        api,
         events::{Event as LiveEvent, Status as LiveStatus, Topic, use_events},
         util,
     },
-    ui::{Button, EmptyState, Icon, Loading, StatusDot},
+    ui::{Button, EmptyState, Icon, Loading, StatusDot, form::focus_soon},
 };
 
 mod join;
@@ -55,12 +51,7 @@ const ROOM_MESSAGE_LIMIT: usize = 25;
 /// More joins and parts than this between two polls are not listed (e.g. after a reconnect).
 const MAX_PRESENCE_LINES: usize = 8;
 
-fn stored_room() -> String {
-    web_sys::window()
-        .and_then(|window| window.session_storage().ok().flatten())
-        .and_then(|storage| storage.get_item("slskr.activeRoom").ok().flatten())
-        .unwrap_or_default()
-}
+const ACTIVE_ROOM_KEY: &str = "slskr.activeRoom";
 
 fn is_wide() -> bool {
     web_sys::window()
@@ -113,7 +104,10 @@ pub fn Rooms() -> impl IntoView {
     });
     // Phones show the buffer list first unless a room was linked.
     let show_buffer = RwSignal::new(room.is_some());
-    let active = RwSignal::new(room.unwrap_or_else(stored_room));
+    let active = RwSignal::new(
+        room.or_else(|| util::session_item(ACTIVE_ROOM_KEY))
+            .unwrap_or_default(),
+    );
     let navigate = StoredValue::new_local(use_navigate());
     let messages = RwSignal::new(Vec::<RoomMessage>::new());
     let users = RwSignal::new(Vec::<RoomUser>::new());
@@ -145,8 +139,6 @@ pub fn Rooms() -> impl IntoView {
     let own_nick = use_own_nick();
     let generation = RwSignal::new(0u64);
     let in_flight = RwSignal::new(false);
-    let alive = Arc::new(AtomicBool::new(true));
-    let poll_alive = Arc::clone(&alive);
     announce_connection(events, logged_in);
 
     // `background` also recounts the other rooms' unread messages and reloads the
@@ -164,7 +156,7 @@ pub fn Rooms() -> impl IntoView {
             }
         };
         spawn_local(async move {
-            let response = crate::services::api::get::<Vec<String>>("/rooms/joined").await;
+            let response = api::get::<Vec<String>>("/rooms/joined").await;
             let Some(active_name) = active.try_get_untracked().filter(|_| current()) else {
                 return;
             };
@@ -196,8 +188,7 @@ pub fn Rooms() -> impl IntoView {
                 // Responses for a room that is no longer active must not replace its view.
                 let still_active =
                     || current() && active.try_get_untracked().as_deref() == Some(&selected);
-                let value =
-                    crate::services::api::get::<Room>(&format!("/rooms/joined/{encoded}")).await;
+                let value = api::get::<Room>(&format!("/rooms/joined/{encoded}")).await;
                 if !still_active() {
                     finish();
                     return;
@@ -225,11 +216,9 @@ pub fn Rooms() -> impl IntoView {
                 if ticker_room.try_with_untracked(|room| room.as_deref() != Some(&selected))
                     == Some(true)
                 {
-                    let value = crate::services::api::get::<Ticker>(&format!(
-                        "/rooms/joined/{encoded}/ticker"
-                    ))
-                    .await
-                    .map(|value| value.ticker);
+                    let value = api::get::<Ticker>(&format!("/rooms/joined/{encoded}/ticker"))
+                        .await
+                        .map(|value| value.ticker);
                     if !still_active() {
                         finish();
                         return;
@@ -242,7 +231,7 @@ pub fn Rooms() -> impl IntoView {
             if background {
                 let mut counts = HashMap::new();
                 for room in rooms.iter().filter(|room| **room != selected) {
-                    let value = crate::services::api::get::<Vec<RoomMessage>>(&format!(
+                    let value = api::get::<Vec<RoomMessage>>(&format!(
                         "/rooms/joined/{}/messages",
                         util::encode_uri_component(room)
                     ))
@@ -268,12 +257,11 @@ pub fn Rooms() -> impl IntoView {
                     }
                 }
                 set_if_changed(unread, counts);
-                let list = crate::services::api::get::<Vec<Conversation>>("/conversations").await;
+                let list = fetch_conversations().await;
                 if !current() {
                     return;
                 }
-                if let Ok(mut list) = list {
-                    list.retain(|c| c.username != "..");
+                if let Ok(list) = list {
                     set_if_changed(conversations, list);
                 }
                 set_if_changed(queries_loaded, true);
@@ -295,9 +283,7 @@ pub fn Rooms() -> impl IntoView {
     };
     let load_queries = move || {
         spawn_local(async move {
-            let list = crate::services::api::get::<Vec<Conversation>>("/conversations").await;
-            if let Ok(mut list) = list {
-                list.retain(|c| c.username != "..");
+            if let Ok(list) = fetch_conversations().await {
                 set_if_changed(conversations, list);
                 set_if_changed(queries_loaded, true);
             }
@@ -370,16 +356,13 @@ pub fn Rooms() -> impl IntoView {
     let socket = live.status();
 
     Effect::new(move |_| refresh_with(true));
-    spawn_local(async move {
+    spawn_local_scoped_with_cancellation(async move {
         let mut ticks = 0_u32;
         let mut since_refresh = 0_u32;
-        while poll_alive.load(Ordering::Relaxed) {
-            crate::services::util::sleep(1_000).await;
+        loop {
+            util::sleep(1_000).await;
             // Skip ticks while a refresh is still outstanding so polls never overlap.
-            if !poll_alive.load(Ordering::Relaxed)
-                || document().hidden()
-                || in_flight.try_get_untracked() != Some(false)
-            {
+            if document().hidden() || in_flight.try_get_untracked() != Some(false) {
                 continue;
             }
             since_refresh += 1;
@@ -397,13 +380,12 @@ pub fn Rooms() -> impl IntoView {
             }
         }
     });
-    on_cleanup(move || alive.store(false, Ordering::Relaxed));
 
     // The server's room list gives member counts and privacy of the other joined rooms.
     Effect::new(move |_| {
         if logged_in.get() {
             spawn_local(async move {
-                if let Ok(value) = crate::services::api::get::<Vec<RoomInfo>>("/rooms").await {
+                if let Ok(value) = api::get::<Vec<RoomInfo>>("/rooms").await {
                     set_if_changed(room_list, value);
                 }
             });
@@ -426,46 +408,23 @@ pub fn Rooms() -> impl IntoView {
         }
         show_buffer.set(true);
         active.set(name.clone());
-        let encoded = util::encode_uri_component(&name);
-        if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
-            let _ = storage.set_item("slskr.activeRoom", &name);
-        }
-        navigate.with_value(|navigate| {
-            navigate(
-                &format!("/rooms?room={encoded}"),
-                NavigateOptions {
-                    replace: true,
-                    scroll: false,
-                    ..Default::default()
-                },
-            )
-        });
+        util::set_session_item(ACTIVE_ROOM_KEY, &name);
+        navigate.with_value(|navigate| replace_url(navigate, &room_path(&name)));
         refresh();
-        buffer::focus_later("room-message-input");
+        focus_soon("#room-message-input");
     });
     let error_line = move |room: String, text: String| {
         push_event(events, Some(room), Tone::Error, true, text);
     };
     let say = move |room: String, text: String| {
-        if room.is_empty() {
-            error_line(room, "Join a room first (/join room)".to_owned());
-            draft.set(text);
-            return;
-        }
-        if !logged_in.get_untracked() {
-            error_line(room, format!("Not sent: {OFFLINE_REASON}"));
+        let hint = "Join a room first (/join room)";
+        if let Some(problem) = send_problem(&room, logged_in.get_untracked(), hint) {
+            error_line(room, problem);
             draft.set(text);
             return;
         }
         spawn_local(async move {
-            let path = format!(
-                "/rooms/joined/{}/messages",
-                util::encode_uri_component(&room)
-            );
-            let body = slskr_types::conversations::SendMessage {
-                message: text.clone(),
-            };
-            if let Err(e) = crate::services::api::post_text(&path, &body).await {
+            if let Err(e) = buffer::send_to_room(&room, &text).await {
                 error_line(room.clone(), format!("Not sent: {e}"));
                 // Give the text back unless something new was typed meanwhile.
                 if draft.try_with_untracked(String::is_empty) == Some(true)
@@ -483,7 +442,7 @@ pub fn Rooms() -> impl IntoView {
     let start_ticker_edit = move || {
         ticker_draft.set(ticker.get_untracked());
         editing_ticker.set(true);
-        buffer::focus_later("room-ticker-input");
+        focus_soon("#room-ticker-input");
     };
     let save_ticker = move || {
         let room = active.get_untracked();
@@ -496,7 +455,7 @@ pub fn Rooms() -> impl IntoView {
             let body = Ticker {
                 ticker: text.clone(),
             };
-            match crate::services::api::put::<_, ()>(&path, &body).await {
+            match api::put::<_, ()>(&path, &body).await {
                 Ok(()) => {
                     let line = if text.is_empty() {
                         "You cleared your ticker".to_owned()
@@ -520,9 +479,7 @@ pub fn Rooms() -> impl IntoView {
         }
         spawn_local(async move {
             let path = format!("/rooms/joined/{}", util::encode_uri_component(&name));
-            match crate::services::api::request_text(gloo_net::http::Method::DELETE, &path, None)
-                .await
-            {
+            match api::request_text(gloo_net::http::Method::DELETE, &path, None).await {
                 Ok(_) => {
                     unread.try_update(|u| u.remove(&name));
                     if active.try_get_untracked().as_deref() == Some(&name) {
@@ -570,10 +527,7 @@ pub fn Rooms() -> impl IntoView {
                     leave_room();
                 }
             }
-            Command::Query(nick) => go(format!(
-                "/chat?username={}",
-                util::encode_uri_component(&nick)
-            )),
+            Command::Query(nick) => go(chat_path(&nick)),
             Command::Msg(nick, text) => spawn_local(async move {
                 match buffer::send_private(&nick, &text).await {
                     Ok(()) => push_event(
@@ -586,11 +540,7 @@ pub fn Rooms() -> impl IntoView {
                     Err(e) => error_line(here, format!("Not sent to {nick}: {e}")),
                 }
             }),
-            Command::Help => {
-                for line in HELP {
-                    push_event(events, Some(here.clone()), Tone::Info, true, line);
-                }
-            }
+            Command::Help => show_help(events, &here),
             Command::Invalid(problem) => error_line(here, problem),
         }
     });
@@ -626,8 +576,6 @@ pub fn Rooms() -> impl IntoView {
     let info =
         move |name: &str| room_list.with(|list| list.iter().find(|r| r.name == name).cloned());
     let active_private = Memo::new(move |_| active.with(|a| info(a).is_some_and(|r| r.is_private)));
-    let offline_reason =
-        Signal::derive(move || (!logged_in.get()).then(|| OFFLINE_REASON.to_owned()));
     let rooms = Memo::new(move |_| {
         let current = active.get();
         let mut rows: Vec<RoomRow> = joined.with(|joined| {
@@ -652,19 +600,8 @@ pub fn Rooms() -> impl IntoView {
         rows.sort_by_key(|r| r.name.to_lowercase());
         rows
     });
-    let queries = Memo::new(move |_| {
-        let mut rows: Vec<QueryRow> = conversations.with(|list| {
-            list.iter()
-                .map(|c| QueryRow {
-                    nick: c.username.clone(),
-                    unread: c.unacknowledged_count,
-                })
-                .collect()
-        });
-        rows.sort_by_key(|r| r.nick.to_lowercase());
-        rows
-    });
-    let base = StoredValue::new(config::url_base().trim_end_matches('/').to_owned());
+    let queries = Memo::new(move |_| conversations.with(|list| query_rows(list, None)));
+    let base = StoredValue::new(config::url_base());
     let has_room = Memo::new(move |_| !active.with(String::is_empty));
 
     view! {
@@ -675,7 +612,7 @@ pub fn Rooms() -> impl IntoView {
                 active_query=Signal::derive(|| None::<String>)
                 rooms_loaded=loaded queries_loaded=queries_loaded
                 on_room=select_room
-                on_query=Callback::new(move |nick: String| go(format!("/chat?username={}", util::encode_uri_component(&nick))))
+                on_query=Callback::new(move |nick: String| go(chat_path(&nick)))
                 on_join=Callback::new(move |()| join_open.set(true))
                 on_new=Callback::new(move |()| new_open.set(true))/>
 
@@ -688,7 +625,7 @@ pub fn Rooms() -> impl IntoView {
                     }>
                         <h2 class="topic__name">
                             <span class="topic__sigil" aria-hidden="true">
-                                {move || if active_private.get() { view! { <Icon name="lock" size="xs"/> }.into_any() } else { "#".into_any() }}
+                                {move || room_sigil(active_private.get())}
                             </span>
                             <span class="truncate">{move || active.get()}</span>
                             <span class="sr-only">{move || if active_private.get() { " (private)" } else { "" }}</span>
@@ -741,24 +678,20 @@ pub fn Rooms() -> impl IntoView {
                             empty=ViewFn::from(move || {
                                 if !has_room.get() {
                                     view! {
-                                        <div class="buffer__empty">
                                             <EmptyState icon="messages-square" title="Join a room to start chatting">
                                                 <Button variant="primary" size="sm" icon="plus" text="Join room"
                                                     on_click=Callback::new(move |_| join_open.set(true))/>
                                             </EmptyState>
-                                        </div>
                                     }.into_any()
                                 } else if room_loaded.get() {
                                     view! {
-                                        <div class="buffer__empty">
                                             <p class="buffer__hint">{format!("* Now talking in #{}. Messages sent while you are here show up below.", active.get_untracked())}</p>
-                                        </div>
                                     }.into_any()
                                 } else {
-                                    view! { <div class="buffer__empty"><Loading label="Loading messages"/></div> }.into_any()
+                                    view! { <Loading label="Loading messages"/> }.into_any()
                                 }
                             })/>
-                        <InputLine draft=draft on_submit=submit offline_reason=offline_reason nick=own_nick
+                        <InputLine draft=draft on_submit=submit logged_in=logged_in nick=own_nick
                             input_id="room-message-input"
                             placeholder=Signal::derive(move || {
                                 let room = active.get();
@@ -810,7 +743,7 @@ pub fn Rooms() -> impl IntoView {
         </div>
         <RoomJoin open=join_open rooms=room_list joined=Signal::from(joined) on_join=select_room/>
         <NewMessage open=new_open
-            on_start=Callback::new(move |nick: String| go(format!("/chat?username={}", util::encode_uri_component(&nick))))/>
+            on_start=Callback::new(move |nick: String| go(chat_path(&nick)))/>
     }
 }
 
@@ -832,32 +765,15 @@ fn announce_presence(
     }) else {
         return;
     };
+    let line = |text: String| push_event(events, Some(room.to_owned()), Tone::Info, false, text);
     if joined.len() + left.len() > MAX_PRESENCE_LINES {
-        push_event(
-            events,
-            Some(room.to_owned()),
-            Tone::Info,
-            false,
-            format!("{} joined, {} left", joined.len(), left.len()),
-        );
+        line(format!("{} joined, {} left", joined.len(), left.len()));
         return;
     }
     for nick in joined {
-        push_event(
-            events,
-            Some(room.to_owned()),
-            Tone::Info,
-            false,
-            format!("{nick} has joined #{room}"),
-        );
+        line(format!("{nick} has joined #{room}"));
     }
     for nick in left {
-        push_event(
-            events,
-            Some(room.to_owned()),
-            Tone::Info,
-            false,
-            format!("{nick} has left #{room}"),
-        );
+        line(format!("{nick} has left #{room}"));
     }
 }

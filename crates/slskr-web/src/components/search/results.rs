@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use leptos::{ev::MouseEvent, prelude::*, task::spawn_local_scoped_with_cancellation};
+use leptos::{ev::MouseEvent, prelude::*};
 use leptos_router::hooks::use_navigate;
 use slskr_types::{
     search::SearchResponse,
@@ -18,7 +18,10 @@ use slskr_types::{
 use wasm_bindgen::JsCast;
 
 use crate::{
-    services::{api, util},
+    services::{
+        api,
+        util::{self, current_element, detect_separator, spawn_in},
+    },
     ui::{
         Alert, Badge, Button, ContextMenu, ContextMenuState, DropdownMenu, EmptyState, Icon,
         ListAction, ListSelection, MenuEntry, StatusDot, Switch,
@@ -152,14 +155,6 @@ struct Folder {
 impl Folder {
     fn key(&self) -> String {
         format!("{}\u{1f}{}", self.username, self.directory)
-    }
-}
-
-fn separator_of(path: &str) -> char {
-    if path.contains('/') && !path.contains('\\') {
-        '/'
-    } else {
-        '\\'
     }
 }
 
@@ -359,22 +354,12 @@ pub(super) fn SearchResults(
                                 cards.extend(found.iter().cloned());
                             }
                         });
+                        // Cards come by user, then folder: a stable sort keeps that order
+                        // among equals.
                         if by_queue {
-                            cards.sort_by(|a, b| {
-                                (a.queue, &a.username, &a.directory).cmp(&(
-                                    b.queue,
-                                    &b.username,
-                                    &b.directory,
-                                ))
-                            });
+                            cards.sort_by_key(|card| card.queue);
                         } else {
-                            cards.sort_by(|a, b| {
-                                (Reverse(a.speed), &a.username, &a.directory).cmp(&(
-                                    Reverse(b.speed),
-                                    &b.username,
-                                    &b.directory,
-                                ))
-                            });
+                            cards.sort_by_key(|card| Reverse(card.speed));
                         }
                         (count, users, cards)
                     })
@@ -683,19 +668,14 @@ fn FolderCard(
         };
         pending.set(true);
         message.set(None);
-        card_owner.with_value(|owner| {
-            owner.with(|| {
-                spawn_local_scoped_with_cancellation(async move {
-                    let result =
-                        api::post::<_, EnqueuedDownloads>("/transfers/downloads", &request).await;
-                    let ok = matches!(&result, Ok(response) if response.failed.is_empty());
-                    message.set(Some(describe(result, &what)));
-                    if ok {
-                        selection.clear();
-                    }
-                    pending.set(false);
-                });
-            });
+        spawn_in(card_owner, async move {
+            let result = api::post::<_, EnqueuedDownloads>("/transfers/downloads", &request).await;
+            let ok = matches!(&result, Ok(response) if response.failed.is_empty());
+            message.set(Some(describe(result, &what)));
+            if ok {
+                selection.clear();
+            }
+            pending.set(false);
         });
     };
     let download_selected = move || {
@@ -720,14 +700,10 @@ fn FolderCard(
         } else {
             name.get_value()
         };
-        card_owner.with_value(|owner| {
-            owner.with(|| {
-                spawn_local_scoped_with_cancellation(async move {
-                    let result = api::download_folder(&user, &path, recursive).await;
-                    message.set(Some(describe(result, &what)));
-                    pending.set(false);
-                });
-            });
+        spawn_in(card_owner, async move {
+            let result = api::download_folder(&user, &path, recursive).await;
+            message.set(Some(describe(result, &what)));
+            pending.set(false);
         });
     };
     let show_all = move || {
@@ -737,46 +713,38 @@ fn FolderCard(
         looking_up.set(true);
         message.set(None);
         let path = directory.get_value();
-        let separator = separator_of(&path);
+        let separator = detect_separator([path.as_str()]);
         let endpoint = format!(
             "/users/{}/directory?path={}",
             username.with_value(|name| util::encode_uri_component(name)),
             util::encode_uri_component(&path)
         );
-        card_owner.with_value(|owner| {
-            owner.with(|| {
-                spawn_local_scoped_with_cancellation(async move {
-                    match api::get::<Vec<Directory>>(&endpoint).await {
-                        Ok(dirs) => {
-                            if let Some(root) = dirs.into_iter().find(|directory| {
-                                directory.name.trim_end_matches(['\\', '/'])
-                                    == path.trim_end_matches(['\\', '/'])
-                            }) {
-                                extra.set(
-                                    root.files
-                                        .into_iter()
-                                        .map(|file| {
-                                            let mut file = File::new(file, false);
-                                            file.filename = format!(
-                                                "{path}{separator}{}",
-                                                util::get_file_name(&file.filename)
-                                            );
-                                            file
-                                        })
-                                        .collect(),
-                                );
-                            } else {
-                                message.set(Some((
-                                    false,
-                                    "The user sent no files for this folder.".into(),
-                                )));
-                            }
-                        }
-                        Err(error) => message.set(Some((false, error.to_string()))),
-                    }
-                    looking_up.set(false);
-                });
+        spawn_in(card_owner, async move {
+            let folder = api::get::<Vec<Directory>>(&endpoint).await.map(|dirs| {
+                dirs.into_iter().find(|directory| {
+                    directory.name.trim_end_matches(['\\', '/'])
+                        == path.trim_end_matches(['\\', '/'])
+                })
             });
+            match folder {
+                Ok(Some(root)) => extra.set(
+                    root.files
+                        .into_iter()
+                        .map(|file| {
+                            let mut file = File::new(file, false);
+                            file.filename =
+                                format!("{path}{separator}{}", util::get_file_name(&file.filename));
+                            file
+                        })
+                        .collect(),
+                ),
+                Ok(None) => message.set(Some((
+                    false,
+                    "The user sent no files for this folder.".into(),
+                ))),
+                Err(error) => message.set(Some((false, error.to_string()))),
+            }
+            looking_up.set(false);
         });
     };
     let blocked =
@@ -855,10 +823,7 @@ fn FolderCard(
                 "Folder actions",
                 entries,
             )));
-        } else if let Some(element) = ev
-            .current_target()
-            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-        {
+        } else if let Some(element) = current_element(&ev) {
             menu.set(Some(ContextMenuState::below(
                 &element,
                 "Folder actions",

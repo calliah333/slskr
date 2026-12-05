@@ -5,7 +5,7 @@ use leptos::{ev::KeyboardEvent, prelude::*, task::spawn_local_scoped_with_cancel
 use slskr_types::setup::DirectoryListing;
 
 use crate::{
-    services::api,
+    services::{api, util},
     ui::{EmptyState, Icon, Modal, form::FieldContext, form::FormMessage},
 };
 
@@ -38,18 +38,16 @@ impl ShareEntry {
                 excluded: true,
             };
         }
-        if let Some(rest) = entry.strip_prefix('[')
-            && let Some((alias, path)) = rest.split_once(']')
+        let (alias, path) = match entry
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
         {
-            return Self {
-                alias: Some(alias.to_owned()).filter(|a| !a.is_empty()),
-                path: path.to_owned(),
-                excluded: false,
-            };
-        }
+            Some((alias, path)) => (Some(alias.to_owned()).filter(|a| !a.is_empty()), path),
+            None => (None, entry),
+        };
         Self {
-            alias: None,
-            path: entry.to_owned(),
+            alias,
+            path: path.to_owned(),
             excluded: false,
         }
     }
@@ -248,18 +246,14 @@ pub fn DirectoryPicker(open: RwSignal<bool>, on_pick: Callback<String>) -> impl 
         error.set(None);
         loading.set(true);
         spawn_local_scoped_with_cancellation(async move {
-            let url = match &requested {
-                Some(path) => format!(
-                    "/fs/dirs?path={}",
-                    crate::services::util::encode_uri_component(path)
-                ),
-                None => "/fs/dirs".to_owned(),
-            };
+            let url = requested.map_or_else(
+                || "/fs/dirs".to_owned(),
+                |path| format!("/fs/dirs?path={}", util::encode_uri_component(&path)),
+            );
             match api::get::<DirectoryListing>(&url).await {
                 Ok(result) => {
                     typed.set(result.path.clone());
                     listing.set(Some(result));
-                    error.set(None);
                 }
                 Err(failure) => error.set(Some(failure.message)),
             }
@@ -267,12 +261,8 @@ pub fn DirectoryPicker(open: RwSignal<bool>, on_pick: Callback<String>) -> impl 
         });
     });
 
-    let go = move |target: String| {
-        loading.set(true);
-        listing.set(None);
-        error.set(None);
-        path.set(Some(target));
-    };
+    // The effect above clears the listing and loads the new one.
+    let go = move |target: String| path.set(Some(target));
     let pick = move || {
         if !loading.get_untracked()
             && let Some(current) = listing.get_untracked()

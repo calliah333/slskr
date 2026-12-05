@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::{Timestamp, civil::Date};
 use leptos::{ev::KeyboardEvent, html, prelude::*};
+use leptos_router::NavigateOptions;
+use slskr_types::conversations::{Conversation, SendMessage};
 
 use crate::{
     components::app::AppContext,
@@ -22,25 +24,71 @@ pub(crate) fn set_if_changed<T: PartialEq + Send + Sync + 'static>(signal: RwSig
 
 /// Whether the Soulseek server session is logged in (sending and acknowledging need it).
 pub(crate) fn use_logged_in() -> Signal<bool> {
-    use_context::<AppContext>()
-        .map(|context| context.state)
-        .map(|state| Signal::derive(move || state.with(|s| s.server.state.is_logged_in())))
-        .unwrap_or_default()
+    let state = use_context::<AppContext>().map(|context| context.state);
+    Signal::derive(move || state.is_some_and(|state| state.with(|s| s.server.state.is_logged_in())))
 }
 
 /// Our Soulseek username, once known.
 pub(crate) fn use_own_nick() -> Signal<String> {
-    use_context::<AppContext>()
-        .map(|context| context.state)
-        .map(|state| {
-            Signal::derive(move || {
-                state.with(|s| s.user.username.clone().unwrap_or_else(|| "me".to_owned()))
-            })
-        })
-        .unwrap_or_else(|| Signal::derive(|| "me".to_owned()))
+    let state = use_context::<AppContext>().map(|context| context.state);
+    Signal::derive(move || {
+        state
+            .and_then(|state| state.with(|s| s.user.username.clone()))
+            .unwrap_or_else(|| "me".to_owned())
+    })
 }
 
-pub(crate) const OFFLINE_REASON: &str = "Not connected to the Soulseek server";
+const OFFLINE_REASON: &str = "Not connected to the Soulseek server";
+
+/// Why `text` cannot be sent to `buffer` (`""` when none is open; `hint` says how to open
+/// one), as an error line.
+pub(crate) fn send_problem(buffer: &str, logged_in: bool, hint: &str) -> Option<String> {
+    if buffer.is_empty() {
+        Some(hint.to_owned())
+    } else if !logged_in {
+        Some(format!("Not sent: {OFFLINE_REASON}"))
+    } else {
+        None
+    }
+}
+
+/// The app path of a private conversation (the router adds `web.url_base`).
+pub(crate) fn chat_path(nick: &str) -> String {
+    format!("/chat?username={}", util::encode_uri_component(nick))
+}
+
+/// The app path of a room.
+pub(crate) fn room_path(room: &str) -> String {
+    format!("/rooms?room={}", util::encode_uri_component(room))
+}
+
+/// Navigates to `path` in place: no history entry, no scrolling.
+pub(crate) fn replace_url(navigate: &impl Fn(&str, NavigateOptions), path: &str) {
+    navigate(
+        path,
+        NavigateOptions {
+            replace: true,
+            scroll: false,
+            ..Default::default()
+        },
+    );
+}
+
+/// `#`, or a lock for a private room.
+pub(crate) fn room_sigil(private: bool) -> AnyView {
+    if private {
+        view! { <Icon name="lock" size="xs"/> }.into_any()
+    } else {
+        "#".into_any()
+    }
+}
+
+/// The conversation list, without the server's `..` pseudo-user.
+pub(crate) async fn fetch_conversations() -> Result<Vec<Conversation>, api::ApiError> {
+    let mut list = api::get::<Vec<Conversation>>("/conversations").await?;
+    list.retain(|conversation| conversation.username != "..");
+    Ok(list)
+}
 
 /// `14:05` in local time.
 pub(crate) fn clock(at: &Timestamp) -> String {
@@ -205,7 +253,7 @@ pub(crate) fn BufferView(
     /// Accessible name of the log.
     #[prop(into)]
     label: Signal<String>,
-    /// Shown when the buffer has no lines.
+    /// Shown (centered) when the buffer has no lines.
     empty: ViewFn,
 ) -> impl IntoView {
     let rows = Memo::new(move |_| entries.with(|entries| rows(entries)));
@@ -268,7 +316,8 @@ pub(crate) fn BufferView(
         <div class="buffer-wrap">
             <div class="buffer" node_ref=scroller role="log" aria-label=move || label.get()
                 tabindex="0" on:scroll=on_scroll>
-                <Show when=move || !is_empty.get() fallback=move || empty.run()>
+                <Show when=move || !is_empty.get()
+                    fallback=move || view! { <div class="buffer__empty">{empty.run()}</div> }>
                     <For each=move || rows.get() key=Row::key children=move |row| match row {
                         Row::Day(day) => view! {
                             <div class="line line--day" role="separator">
@@ -362,9 +411,9 @@ pub(crate) fn InputLine(
     /// Gets the text (the draft is cleared first).
     #[prop(into)]
     on_submit: Callback<String>,
-    /// Shown as a hint (e.g. not logged in); the line stays usable for commands.
+    /// When not, a hint says so; the line stays usable for commands.
     #[prop(into)]
-    offline_reason: Signal<Option<String>>,
+    logged_in: Signal<bool>,
     #[prop(into)] placeholder: Signal<String>,
     #[prop(into)] nick: Signal<String>,
     /// The textarea's id (a hook for tests and for focusing it).
@@ -438,12 +487,9 @@ pub(crate) fn InputLine(
                 </button>
             </div>
             <p class="inputline__hint" id=hint_id>
-                {move || match offline_reason.get() {
-                    Some(reason) => view! {
-                        <span class="inputline__offline"><Icon name="wifi-off" size="xs"/>{reason}</span>
-                    }.into_any(),
-                    None => ().into_any(),
-                }}
+                {move || (!logged_in.get()).then(|| view! {
+                    <span class="inputline__offline"><Icon name="wifi-off" size="xs"/>{OFFLINE_REASON}</span>
+                })}
             </p>
         </form>
     }
@@ -463,7 +509,7 @@ pub(crate) enum Command {
     Invalid(String),
 }
 
-pub(crate) const HELP: [&str; 6] = [
+const HELP: [&str; 6] = [
     "Commands:",
     "/join <room>  join a room (a leading # is optional)",
     "/part  leave this room, or close this conversation",
@@ -513,17 +559,17 @@ pub(crate) fn parse_command(text: &str) -> Command {
     }
 }
 
+async fn post(path: &str, body: &impl serde::Serialize) -> Result<(), String> {
+    api::post_text(path, body)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Joins a room on the server.
 pub(crate) async fn join_room(name: &str) -> Result<(), String> {
-    api::post_text(
-        "/rooms/joined",
-        &slskr_types::rooms::JoinRoom {
-            name: name.to_owned(),
-        },
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    let name = name.to_owned();
+    post("/rooms/joined", &slskr_types::rooms::JoinRoom { name }).await
 }
 
 /// Sends a private message.
@@ -532,15 +578,35 @@ pub(crate) async fn send_private(nick: &str, text: &str) -> Result<(), String> {
         "/conversations/{}/messages",
         util::encode_uri_component(nick)
     );
-    api::post_text(
+    post(
         &path,
-        &slskr_types::conversations::SendMessage {
+        &SendMessage {
             message: text.to_owned(),
         },
     )
     .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+}
+
+/// Says `text` in a joined room.
+pub(crate) async fn send_to_room(room: &str, text: &str) -> Result<(), String> {
+    let path = format!(
+        "/rooms/joined/{}/messages",
+        util::encode_uri_component(room)
+    );
+    post(
+        &path,
+        &SendMessage {
+            message: text.to_owned(),
+        },
+    )
+    .await
+}
+
+/// Lists the slash commands in `buffer`.
+pub(crate) fn show_help(events: Events, buffer: &str) {
+    for line in HELP {
+        push_event(events, Some(buffer.to_owned()), Tone::Info, true, line);
+    }
 }
 
 /// Adds "Connected"/"Disconnected" lines to every buffer when the server session changes.
@@ -572,20 +638,6 @@ pub(crate) fn PollProblem(poll_error: RwSignal<Option<String>>) -> impl IntoView
             </div>
         })}
     }
-}
-
-/// Focuses an element by id once it is on screen.
-pub(crate) fn focus_later(id: &'static str) {
-    set_timeout(
-        move || {
-            if let Some(el) = document().get_element_by_id(id)
-                && let Ok(el) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el)
-            {
-                let _ = el.focus();
-            }
-        },
-        std::time::Duration::from_millis(50),
-    );
 }
 
 #[cfg(test)]

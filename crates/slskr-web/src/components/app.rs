@@ -6,7 +6,7 @@ use leptos_router::{
     path,
 };
 use slskr_types::{
-    application::State, config::Config, server::ConnectionState, telemetry::CurrentMetrics,
+    application::State, server::ConnectionState, telemetry::CurrentMetrics,
     transfers::TransferDirection,
 };
 
@@ -48,10 +48,6 @@ pub struct SessionControl {
 /// Session storage key of the page to open once first-run setup is complete.
 const SETUP_RETURN_KEY: &str = "slskr-setup-return";
 
-fn local_storage() -> Option<web_sys::Storage> {
-    window().local_storage().ok().flatten()
-}
-
 #[derive(Clone, PartialEq)]
 enum Session {
     Checking,
@@ -60,14 +56,16 @@ enum Session {
     SetupRequired,
     Authenticated {
         passthrough: bool,
-        admin: bool,
     },
     Error(String),
 }
 
-/// True while the session cookie (or passthrough) authenticates; false on 401.
-async fn check_token() -> Result<bool, api::ApiError> {
-    Ok(session_info().await?.is_some())
+/// Navigation that replaces the current history entry.
+fn replace() -> NavigateOptions {
+    NavigateOptions {
+        replace: true,
+        ..Default::default()
+    }
 }
 
 /// The signed-in session; `None` on 401.
@@ -86,10 +84,7 @@ async fn check_session() -> Result<Session, api::ApiError> {
     }
     let passthrough = !auth.enabled;
     Ok(match session_info().await? {
-        Some(session) => Session::Authenticated {
-            passthrough,
-            admin: passthrough || session.role == slskr_types::session::Role::Admin,
-        },
+        Some(_) => Session::Authenticated { passthrough },
         None => Session::Login,
     })
 }
@@ -159,7 +154,7 @@ fn session_storage() -> Option<web_sys::Storage> {
 fn SetupGate(on_done: Callback<()>) -> impl IntoView {
     let navigate = use_navigate();
     let location = use_location();
-    let base = config::url_base().trim_end_matches('/').to_owned();
+    let base = config::url_base();
     let path = location.pathname.get_untracked();
     let relative = path
         .strip_prefix(base.as_str())
@@ -171,20 +166,9 @@ fn SetupGate(on_done: Callback<()>) -> impl IntoView {
             && let Some(storage) = session_storage()
         {
             let target = format!("{relative}{}", location.search.get_untracked());
-            let target = if target.starts_with('?') {
-                format!("/{target}")
-            } else {
-                target
-            };
             let _ = storage.set_item(SETUP_RETURN_KEY, &target);
         }
-        navigate(
-            "/setup",
-            NavigateOptions {
-                replace: true,
-                ..Default::default()
-            },
-        );
+        navigate("/setup", replace());
     }
     let done = Callback::new(move |()| {
         let target = session_storage()
@@ -195,13 +179,7 @@ fn SetupGate(on_done: Callback<()>) -> impl IntoView {
             })
             .filter(|target| target.starts_with('/') && !target.starts_with("/setup"))
             .unwrap_or_else(|| "/overview".to_owned());
-        navigate(
-            &target,
-            NavigateOptions {
-                replace: true,
-                ..Default::default()
-            },
-        );
+        navigate(&target, replace());
         on_done.run(());
     });
     view! { <SetupWizard on_done=done/> }
@@ -236,24 +214,17 @@ fn SessionView() -> impl IntoView {
         Session::Login => view! { <LoginForm on_login=retry/> }.into_any(),
         Session::SetupRequired => view! { <SetupGate on_done=retry/> }.into_any(),
         Session::Error(message) => view! { <ConnectionError message retry/> }.into_any(),
-        Session::Authenticated { passthrough, admin } => view! {
-            <AuthenticatedApp passthrough=passthrough admin=admin logout=logout retry=retry/>
+        Session::Authenticated { passthrough } => view! {
+            <AuthenticatedApp passthrough=passthrough logout=logout retry=retry/>
         }
         .into_any(),
     }
 }
 
 #[component]
-fn AuthenticatedApp(
-    passthrough: bool,
-    admin: bool,
-    logout: Callback<()>,
-    retry: Callback<()>,
-) -> impl IntoView {
+fn AuthenticatedApp(passthrough: bool, logout: Callback<()>, retry: Callback<()>) -> impl IntoView {
     let state = RwSignal::new(State::default());
-    let options = RwSignal::new(Config::default());
     let metrics = RwSignal::new(CurrentMetrics::default());
-    // The live configuration gates readiness; the onboarding banner reads it.
     provide_context(AppContext { state, metrics });
     provide_context(super::dashboard::ReportCache::new());
 
@@ -263,7 +234,7 @@ fn AuthenticatedApp(
         RwSignal::new(false),
         RwSignal::new(false),
     ];
-    let [state_loaded, options_loaded, metrics_loaded] = loaded;
+    let [state_loaded, settings_loaded, metrics_loaded] = loaded;
     events.on(Topic::State, move |event| {
         if let Event::State(update) = event {
             state.try_set((**update).clone());
@@ -271,9 +242,8 @@ fn AuthenticatedApp(
         }
     });
     events.on(Topic::Settings, move |event| {
-        if let Event::Settings(update) = event {
-            options.try_set((**update).clone());
-            options_loaded.try_set(true);
+        if matches!(event, Event::Settings(_)) {
+            settings_loaded.try_set(true);
         }
     });
     events.on(Topic::Metrics, move |event| {
@@ -296,9 +266,9 @@ fn AuthenticatedApp(
         let connected = status.get() == Status::Open;
         if !passthrough && connected {
             spawn_local_scoped_with_cancellation(async move {
-                match check_token().await {
-                    Ok(false) => logout.run(()),
-                    Ok(true) => {}
+                match session_info().await {
+                    Ok(None) => logout.run(()),
+                    Ok(Some(_)) => {}
                     Err(error) => leptos::logging::warn!("Could not check session: {error}"),
                 }
             });
@@ -320,99 +290,26 @@ fn AuthenticatedApp(
             ().into_any()
         }}
         <Show when=move || ready.get()>
-            <AppShell options=options passthrough=passthrough admin=admin logout=logout/>
+            <AppShell passthrough=passthrough logout=logout/>
         </Show>
     }
-}
-
-const ONBOARDING_DISMISSED_KEY: &str = "slskr-dismiss-soulseek-onboarding";
-
-/// "Connect your Soulseek account" while no Soulseek credentials are set (and they are not
-/// pinned), until dismissed.
-#[component]
-fn SoulseekOnboarding(options: RwSignal<Config>) -> impl IntoView {
-    let dismissed = RwSignal::new(
-        local_storage()
-            .and_then(|storage| storage.get_item(ONBOARDING_DISMISSED_KEY).ok().flatten())
-            .is_some(),
-    );
-    let pinned = RwSignal::new(true);
-    spawn_local_scoped_with_cancellation(async move {
-        match api::get::<slskr_types::setup::SetupStatus>("/setup").await {
-            Ok(status) => pinned.set(status.soulseek_pinned),
-            Err(error) => leptos::logging::warn!("Could not read the setup status: {error}"),
-        }
-    });
-    // The live configuration has secrets masked, so a set password is non-empty.
-    let configured = Memo::new(move |_| {
-        options.with(|c| !c.soulseek.username.is_empty() && !c.soulseek.password.is_empty())
-    });
-    let dismiss = move |_| {
-        if let Some(storage) = local_storage() {
-            let _ = storage.set_item(ONBOARDING_DISMISSED_KEY, "1");
-        }
-        dismissed.set(true);
-    };
-    let base = config::url_base().trim_end_matches('/').to_owned();
-    view! {
-        <Show when=move || !dismissed.get() && !pinned.get() && !configured.get()>
-            <div class="alert alert--info onboarding-banner" role="region" aria-label="Soulseek account">
-                <Icon name="plug"/>
-                <div class="alert__body">
-                    <div class="alert__title">"Connect your Soulseek account"</div>
-                    <p>
-                        "slskr is not connected to the Soulseek network yet. "
-                        <A href=format!("{base}/system/settings?section=soulseek") attr:class="onboarding-link">
-                            "Add your Soulseek username and password in Settings"
-                        </A>
-                        "."
-                    </p>
-                </div>
-                <button type="button" class="btn btn--ghost btn--icon btn--sm alert__dismiss onboarding-dismiss"
-                    aria-label="Dismiss" title="Dismiss" on:click=dismiss>
-                    <Icon name="x"/>
-                </button>
-            </div>
-        </Show>
-    }
-}
-
-#[component]
-pub(super) fn RouteRedirect(#[prop(into)] path: String) -> impl IntoView {
-    let navigate = use_navigate();
-    // Route rendering can hold the URL read lock. Navigate after it returns.
-    Effect::new(move |_| {
-        navigate(
-            &path,
-            NavigateOptions {
-                replace: true,
-                ..Default::default()
-            },
-        );
-    });
 }
 
 #[component]
 fn HomeRedirect() -> impl IntoView {
-    view! { <RouteRedirect path="/overview"/> }
+    let navigate = use_navigate();
+    // Route rendering can hold the URL read lock. Navigate after it returns.
+    Effect::new(move |_| navigate("/overview", replace()));
 }
 
 #[component]
-fn AppShell(
-    options: RwSignal<Config>,
-    passthrough: bool,
-    admin: bool,
-    logout: Callback<()>,
-) -> impl IntoView {
+fn AppShell(passthrough: bool, logout: Callback<()>) -> impl IntoView {
     view! {
         <div class="app">
             <Navigation passthrough logout/>
             <main class="container app-main app-content">
-                {admin.then(|| view! { <SoulseekOnboarding options/> })}
                 <Routes fallback=HomeRedirect>
                     <Route path=path!("/overview") view=Dashboard/>
-                    // The page's former name.
-                    <Route path=path!("/dashboard") view=HomeRedirect/>
                     <Route path=path!("/searches/:id?") view=Searches/>
                     <Route path=path!("/downloads") view=|| view! {
                         <Transfers direction=TransferDirection::Download/>
@@ -425,12 +322,6 @@ fn AppShell(
                     <Route path=path!("/users") view=Users/>
                     <Route path=path!("/browse") view=Browse/>
                     <Route path=path!("/settings/:category?") view=SettingsPage/>
-                    // Settings used to be a System tab; keep `?section=` links working.
-                    <Route path=path!("/system/settings") view=|| {
-                        let search = use_location().search.get_untracked();
-                        let query = if search.is_empty() || search.starts_with('?') { search } else { format!("?{search}") };
-                        view! { <RouteRedirect path=format!("/settings{query}")/> }
-                    }/>
                     <Route path=path!("/system/files/:root") view=System/>
                     <Route path=path!("/system/:tab?") view=System/>
                 </Routes>
@@ -453,7 +344,7 @@ fn is_current(current: &str, base: &str, path: &str) -> bool {
 
 #[component]
 fn NavLink(path: &'static str, icon: &'static str, label: &'static str) -> impl IntoView {
-    let base = config::url_base().trim_end_matches('/').to_owned();
+    let base = config::url_base();
     let href = format!("{base}{path}");
     let location = use_location();
     let active = Memo::new(move |_| {
@@ -492,7 +383,7 @@ fn Navigation(passthrough: bool, logout: Callback<()>) -> impl IntoView {
             })
         })
     });
-    let base = config::url_base().trim_end_matches('/').to_owned();
+    let base = config::url_base();
     let location = use_location();
     let settings_active = {
         let base = base.clone();
@@ -598,16 +489,13 @@ fn ConnectButton(state: RwSignal<State>) -> impl IntoView {
         let connected = connected.get_untracked();
         spawn_local_scoped_with_cancellation(async move {
             let result = if connected {
-                api::post::<_, serde_json::Value>(
-                    "/server/disconnect",
-                    &serde_json::json!({"message": "client disconnected from web UI"}),
-                )
-                .await
+                let body = serde_json::json!({"message": "client disconnected from web UI"});
+                api::post::<_, serde_json::Value>("/server/disconnect", &body).await
             } else {
                 api::post_empty::<serde_json::Value>("/server/connect").await
             };
             if let Err(err) = result {
-                error.set(Some(err.to_string()));
+                error.set(Some(err.message));
             }
             pending.set(false);
         });
@@ -647,7 +535,7 @@ pub fn App() -> impl IntoView {
     let base = config::url_base();
     theme::install();
     view! {
-        <Router base=base.trim_end_matches('/').to_owned()>
+        <Router base=base>
             <SessionView/>
         </Router>
     }

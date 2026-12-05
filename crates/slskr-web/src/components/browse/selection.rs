@@ -5,12 +5,11 @@ use super::{
     tree::Shares,
 };
 use crate::{
-    services::util,
+    services::util::{self, current_element},
     ui::{Alert, Button, Icon, ListAction, ListSelection, MenuEntry},
 };
 use leptos::{ev::MouseEvent, prelude::*};
 use slskr_types::users::File;
-use wasm_bindgen::JsCast;
 
 const AUDIO: &[&str] = &[
     "aac", "aif", "aiff", "alac", "ape", "dsf", "flac", "m4a", "mp2", "mp3", "mpc", "ogg", "opus",
@@ -33,12 +32,6 @@ fn file_icon(file: &File) -> &'static str {
     } else {
         "file"
     }
-}
-
-fn element(event: &MouseEvent) -> Option<web_sys::Element> {
-    event
-        .current_target()
-        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
 }
 
 /// The selected folder: its path, folder downloads and its files, selected like in a file
@@ -161,20 +154,19 @@ pub fn Selection(
     } else {
         (own_count, own_size)
     };
-    let main_text = if recursive_main {
-        format!("Download all ({})", util::format_bytes(main_size as f64))
-    } else {
-        format!("Download folder ({})", util::format_bytes(main_size as f64))
-    };
-    let main_label = if recursive_main {
-        format!(
-            "Download this folder and its subfolders: {}",
-            util::plural(main_count, "file", "files")
+    let (bytes, files) = (
+        util::format_bytes(main_size as f64),
+        util::plural(main_count, "file", "files"),
+    );
+    let (main_text, main_label) = if recursive_main {
+        (
+            format!("Download all ({bytes})"),
+            format!("Download this folder and its subfolders: {files}"),
         )
     } else {
-        format!(
-            "Download the {} in this folder",
-            util::plural(main_count, "file", "files")
+        (
+            format!("Download folder ({bytes})"),
+            format!("Download the {files} in this folder"),
         )
     };
 
@@ -232,7 +224,7 @@ pub fn Selection(
                                 aria-label="File actions" title="File actions" aria-haspopup="menu"
                                 on:click=move |event: MouseEvent| {
                                     event.stop_propagation();
-                                    if let Some(button) = element(&event) {
+                                    if let Some(button) = current_element(&event) {
                                         file_menu(position, MenuAnchor::Below(button));
                                     }
                                 }>
@@ -250,14 +242,11 @@ pub fn Selection(
         if key == "ContextMenu" || (key == "F10" && event.shift_key()) {
             event.prevent_default();
             let focused = selection.focused();
-            let row = event
-                .current_target()
-                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
-                .and_then(|grid| {
-                    grid.query_selector(&format!("[data-index=\"{focused}\"]"))
-                        .ok()
-                        .flatten()
-                });
+            let row = current_element(&event).and_then(|grid| {
+                grid.query_selector(&format!("[data-index=\"{focused}\"]"))
+                    .ok()
+                    .flatten()
+            });
             if let Some(row) = row {
                 file_menu(focused, MenuAnchor::Below(row));
             }
@@ -292,7 +281,7 @@ pub fn Selection(
                         <Button variant="primary" icon="chevron-down" label="More download options"
                             disabled=locked
                             on_click=Callback::new(move |event: MouseEvent| {
-                                if let Some(button) = element(&event) {
+                                if let Some(button) = current_element(&event) {
                                     actions.open_folder_menu(index, MenuAnchor::Below(button));
                                 }
                             })/>

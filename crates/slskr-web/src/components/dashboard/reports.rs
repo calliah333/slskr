@@ -8,7 +8,7 @@ use crate::services::{api, util::encode_uri_component};
 use serde::de::DeserializeOwned;
 use std::{collections::HashMap, marker::PhantomData};
 
-fn query(pairs: &[(&str, String)]) -> String {
+fn query(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
         .map(|(key, value)| format!("{key}={}", encode_uri_component(value)))
@@ -21,7 +21,7 @@ pub fn summary(start: &str, end: &str) -> ReportRequest<TransferSummaryReport> {
 }
 
 pub fn histogram(start: &str, end: &str, buckets: usize) -> ReportRequest<TransferHistogram> {
-    ReportRequest::new("chart", start, end, &[("buckets", buckets.to_string())])
+    ReportRequest::new("chart", start, end, &[("buckets", &buckets.to_string())])
 }
 
 pub fn leaderboard(
@@ -30,21 +30,17 @@ pub fn leaderboard(
     direction: &str,
     sort: &str,
 ) -> ReportRequest<TransferLeaderboard> {
-    ReportRequest::new(
-        "leaderboard",
-        start,
-        end,
-        &[
-            ("direction", direction.to_owned()),
-            ("sort_by", sort.to_owned()),
-            ("sort_order", "desc".into()),
-            ("limit", "10".into()),
-        ],
-    )
+    let params = [
+        ("direction", direction),
+        ("sort_by", sort),
+        ("sort_order", "desc"),
+        ("limit", "10"),
+    ];
+    ReportRequest::new("leaderboard", start, end, &params)
 }
 
 pub fn directories(start: &str, end: &str) -> ReportRequest<Vec<TransferDirectorySummary>> {
-    ReportRequest::new("directories", start, end, &[("limit", "10".into())])
+    ReportRequest::new("directories", start, end, &[("limit", "10")])
 }
 
 pub fn error_types(
@@ -52,29 +48,22 @@ pub fn error_types(
     end: &str,
     direction: &str,
 ) -> ReportRequest<Vec<TransferErrorSummary>> {
-    ReportRequest::new(
-        "errors/pareto",
-        start,
-        end,
-        &[("direction", direction.to_owned()), ("limit", "10".into())],
-    )
+    let params = [("direction", direction), ("limit", "10")];
+    ReportRequest::new("errors/pareto", start, end, &params)
 }
 
 pub fn errors(start: &str, end: &str, direction: &str) -> ReportRequest<Vec<TransferErrorDetail>> {
-    ReportRequest::new(
-        "errors",
-        start,
-        end,
-        &[
-            ("direction", direction.to_owned()),
-            ("sort_order", "desc".into()),
-            ("limit", "10".into()),
-        ],
-    )
+    let params = [
+        ("direction", direction),
+        ("sort_order", "desc"),
+        ("limit", "10"),
+    ];
+    ReportRequest::new("errors", start, end, &params)
 }
 
 pub(super) struct ReportRequest<T> {
     path: String,
+    /// The report and its parameters other than the window: the cache key per period.
     kind: String,
     end: String,
     report: PhantomData<T>,
@@ -97,20 +86,18 @@ impl ReportCache {
 }
 
 impl<T: DeserializeOwned> ReportRequest<T> {
-    fn new(report: &str, start: &str, end: &str, params: &[(&str, String)]) -> Self {
-        let extra = query(params);
-        let kind = if extra.is_empty() {
-            report.to_owned()
+    fn new(report: &str, start: &str, end: &str, params: &[(&str, &str)]) -> Self {
+        let (window, extra) = (query(&[("start", start), ("end", end)]), query(params));
+        let (kind, path) = if extra.is_empty() {
+            (report.to_owned(), format!("{report}?{window}"))
         } else {
-            format!("{report}?{extra}")
+            (
+                format!("{report}?{extra}"),
+                format!("{report}?{window}&{extra}"),
+            )
         };
-        let mut query = query(&[("start", start.into()), ("end", end.into())]);
-        if !extra.is_empty() {
-            query.push('&');
-            query.push_str(&extra);
-        }
         Self {
-            path: format!("/reports/transfers/{report}?{query}"),
+            path: format!("/reports/transfers/{path}"),
             kind,
             end: end.to_owned(),
             report: PhantomData,

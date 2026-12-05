@@ -152,7 +152,7 @@ fn UserProfile(profile: Profile) -> impl IntoView {
         statistics,
         endpoint,
     } = profile;
-    let base = config::url_base().trim_end_matches('/').to_owned();
+    let base = config::url_base();
     let encoded = util::encode_uri_component(&username);
     let browse_href = format!("{base}/browse?username={encoded}");
     let chat_href = format!("{base}/chat?username={encoded}");

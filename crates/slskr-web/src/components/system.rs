@@ -10,10 +10,9 @@ pub mod maintenance;
 pub mod settings;
 pub mod shares;
 
-use super::app::RouteRedirect;
 use leptos::prelude::*;
 use leptos_router::components::A;
-use leptos_router::hooks::{use_location, use_params_map};
+use leptos_router::hooks::use_params_map;
 
 use crate::ui::{Icon, PageHeader};
 
@@ -30,7 +29,6 @@ const TABS: [(&str, &str, &str); 6] = [
 #[component]
 pub fn System() -> impl IntoView {
     let params = use_params_map();
-    let location = use_location();
     let tab = Memo::new(move |_| {
         params.with(|params| {
             if params.get("root").is_some() {
@@ -41,7 +39,6 @@ pub fn System() -> impl IntoView {
         })
     });
     let base = crate::config::url_base();
-    let base = base.trim_end_matches('/').to_owned();
     view! {
         <div class="system stack">
             <PageHeader title="System"/>
@@ -59,17 +56,6 @@ pub fn System() -> impl IntoView {
                 }).collect_view()}
             </nav>
             {move || match tab.read().as_str() {
-                // Settings moved to their own page; "options" is the tab's former name.
-                "settings" | "options" => {
-                    let search = location.search.get_untracked();
-                    let path = if search.is_empty() {
-                        "/settings".to_owned()
-                    } else {
-                        format!("/settings?{}", search.trim_start_matches('?'))
-                    };
-                    view! { <RouteRedirect path/> }.into_any()
-                }
-                "data" => view! { <RouteRedirect path="/system/maintenance"/> }.into_any(),
                 "shares" => view! { <shares::Shares/> }.into_any(),
                 "files" => view! { <files::Files/> }.into_any(),
                 "logs" => view! { <logs::Logs/> }.into_any(),

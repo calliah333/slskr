@@ -5,15 +5,15 @@ use serde_json::Value;
 use slskr_types::config::RESERVED_GROUPS;
 
 use super::{
-    fields::{Kind, Setting, lock_reason, row_actions, use_form},
+    fields::{Kind, Setting, row_actions, use_form},
     model::{self, field_id, text_of},
 };
 use crate::{
-    components::{app::AppContext, directory_picker::FolderList},
+    components::{app::AppContext, directory_picker::FolderList, setup::lock_reason},
     services::{api, util},
     ui::{
         Badge, Icon,
-        form::{Advanced, ChipInput, Field, Section, TextInput},
+        form::{Advanced, ChipInput, Field, Section, TextInput, focus_soon},
     },
 };
 
@@ -41,15 +41,9 @@ fn ScanStatus() -> impl IntoView {
                 (
                     "neutral",
                     format!(
-                        "{} {}, {} {}",
-                        util::group_digits(shares.directories),
-                        if shares.directories == 1 {
-                            "folder"
-                        } else {
-                            "folders"
-                        },
-                        util::group_digits(shares.files),
-                        if shares.files == 1 { "file" } else { "files" },
+                        "{}, {}",
+                        util::plural(shares.directories, "folder", "folders"),
+                        util::plural(shares.files, "file", "files"),
                     ),
                 )
             }
@@ -281,13 +275,7 @@ pub fn Groups() -> impl IntoView {
     };
     let open_add = move |_| {
         adding.set(true);
-        request_animation_frame(|| {
-            if let Some(input) = document().get_element_by_id("settings-new-group")
-                && let Ok(input) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(input)
-            {
-                let _ = input.focus();
-            }
-        });
+        focus_soon("#settings-new-group");
     };
     view! {
         <Section id="settings-groups" title="Groups"
