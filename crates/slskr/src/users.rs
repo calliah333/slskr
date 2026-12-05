@@ -26,14 +26,10 @@ use crate::{
     http::{ApiError, ApiResult, Json, Path, Query, Routes},
 };
 
-const DEFAULT: &str = "default";
-const PRIVILEGED: &str = "privileged";
-const LEECHERS: &str = "leechers";
-const BLACKLISTED: &str = "blacklisted";
-static DEFAULT_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| DEFAULT.into());
-static PRIVILEGED_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| PRIVILEGED.into());
-static LEECHERS_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| LEECHERS.into());
-static BLACKLISTED_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| BLACKLISTED.into());
+static DEFAULT_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| "default".into());
+static PRIVILEGED_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| "privileged".into());
+static LEECHERS_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| "leechers".into());
+static BLACKLISTED_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| "blacklisted".into());
 const BROWSE_RETENTION: Duration = Duration::from_secs(5);
 const INFO_RETENTION: Duration = Duration::from_secs(60);
 
@@ -60,12 +56,7 @@ impl Cache {
 
     fn expire(&mut self, now: Instant) {
         self.info.retain(|_, (expires, _)| now < *expires);
-        self.browses.retain(|_, browse| {
-            browse
-                .result
-                .as_ref()
-                .is_none_or(|(expires, _)| now < *expires)
-        });
+        self.browses.retain(|_, browse| browse.is_live(now));
     }
 }
 
@@ -73,6 +64,15 @@ struct Browse {
     id: u64,
     progress: BrowseStatus,
     result: Option<(Instant, Arc<BrowseResponse>)>,
+}
+
+impl Browse {
+    /// In progress, or finished with a result that has not expired.
+    fn is_live(&self, now: Instant) -> bool {
+        self.result
+            .as_ref()
+            .is_none_or(|(expires, _)| now < *expires)
+    }
 }
 
 struct ActiveBrowse<'a> {
@@ -155,12 +155,12 @@ pub struct UserService {
 }
 
 impl UserService {
-    pub fn new(core: &Core) -> anyhow::Result<Self> {
-        Ok(Self {
+    pub fn new(core: &Core) -> Self {
+        Self {
             core: core.clone(),
             cache: Arc::new(RwLock::new(Cache::default())),
             policy: Arc::new(RwLock::new(Arc::new(Policy::new(core.options.get())))),
-        })
+        }
     }
 
     /// The policy of the current configuration, compiled on first use after a change.
@@ -275,14 +275,21 @@ impl UserService {
         self.policy().is_blacklisted(username, ip)
     }
 
+    /// Applies `update` unless the server session changed since `session` was read.
+    fn cache_in(&self, session: u64, update: impl FnOnce(&mut Cache)) {
+        let mut cache = self.cache.writing();
+        if cache.session == session {
+            update(&mut cache);
+        }
+    }
+
     async fn status(&self, username: &str) -> soulseek::Result<Status> {
         let session = self.cache.reading().session;
         let remote = self.core.client.get_user_status(username).await?;
         let value = convert_status(&remote);
-        let mut cache = self.cache.writing();
-        if cache.session == session {
+        self.cache_in(session, |cache| {
             cache.status.insert(remote.username, value);
-        }
+        });
         Ok(value)
     }
 
@@ -290,10 +297,9 @@ impl UserService {
         let session = self.cache.reading().session;
         let remote = self.core.client.get_user_statistics(username).await?;
         let value = convert_statistics(&remote);
-        let mut cache = self.cache.writing();
-        if cache.session == session {
+        self.cache_in(session, |cache| {
             cache.statistics.insert(remote.username, value);
-        }
+        });
         Ok(value)
     }
 
@@ -321,13 +327,10 @@ impl UserService {
             queue_length: remote.queue_length,
             upload_slots: remote.upload_slots,
         });
-        let mut cache = self.cache.writing();
-        if cache.session == session {
-            cache.info.insert(
-                username.into(),
-                (Instant::now() + INFO_RETENTION, value.clone()),
-            );
-        }
+        let expires = Instant::now() + INFO_RETENTION;
+        self.cache_in(session, |cache| {
+            cache.info.insert(username.into(), (expires, value.clone()));
+        });
         Ok(value)
     }
 
@@ -412,12 +415,7 @@ impl UserService {
             .reading()
             .browses
             .get(username)
-            .filter(|browse| {
-                browse
-                    .result
-                    .as_ref()
-                    .is_none_or(|(expires, _)| Instant::now() < *expires)
-            })
+            .filter(|browse| browse.is_live(Instant::now()))
             .map(|browse| browse.progress.clone())
     }
 }
@@ -425,11 +423,15 @@ impl UserService {
 fn convert_status(remote: &soulseek::UserStatus) -> Status {
     Status {
         is_privileged: remote.is_privileged,
-        presence: match remote.presence {
-            soulseek::UserPresence::Offline => UserPresence::Offline,
-            soulseek::UserPresence::Away => UserPresence::Away,
-            soulseek::UserPresence::Online => UserPresence::Online,
-        },
+        presence: convert_presence(remote.presence),
+    }
+}
+
+pub(crate) fn convert_presence(presence: soulseek::UserPresence) -> UserPresence {
+    match presence {
+        soulseek::UserPresence::Offline => UserPresence::Offline,
+        soulseek::UserPresence::Away => UserPresence::Away,
+        soulseek::UserPresence::Online => UserPresence::Online,
     }
 }
 

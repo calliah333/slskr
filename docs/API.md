@@ -140,7 +140,6 @@ purpose, so keep administrator access to trusted people.
 | GET | `/api/logs/files/{name}` | admin | | the log file, `text/plain` |
 | GET | `/api/metrics` | readonly | | `CurrentMetrics` |
 | GET | `/api/reports/transfers/summary` | readonly | `?start&end&direction&username` | `TransferSummaryReport` |
-| GET | `/api/reports/transfers/histogram` | readonly | `?start&end&direction&username&buckets=100` | `TransferHistogram` |
 | GET | `/api/reports/transfers/chart` | readonly | `?start&end&buckets=100` | `TransferHistogram` with bytes and counts only, with hour-aligned buckets |
 | GET | `/api/reports/transfers/leaderboard` | readonly | `?direction&start&end&sort_by&sort_order&limit&offset` | `[TransferSummary]` |
 | GET | `/api/reports/transfers/errors` | readonly | `?direction&start&end&username&sort_order&limit&offset` | `[TransferErrorDetail]` |
@@ -199,7 +198,6 @@ purpose, so keep administrator access to trusted people.
 | GET | `/api/shares` | readonly | | `[Share]` |
 | POST | `/api/shares/scan` | readwrite | | 202; 409 while a scan runs |
 | DELETE | `/api/shares/scan` | readwrite | | 204; 404 when no scan runs |
-| GET | `/api/shares/{id}` | readonly | | `Share` |
 | GET | `/api/shares/{id}/contents` | readonly | | `[Directory]`, as peers see them |
 | GET | `/api/files/{root}` | readonly | `?path=&recursive=false` | `FilesystemDirectory`; `{root}` is `downloads` or `incomplete` |
 | DELETE | `/api/files/{root}` | readwrite | `?path=` | 204; deletes a file or a directory tree below the root |

@@ -16,7 +16,6 @@ use slskr_types::{
     events::EventData,
     realtime::{Event as LiveEvent, Topic},
     rooms::{AddMember, JoinRoom, Room, RoomInfo, RoomMessage, RoomUser, Ticker},
-    users::UserPresence,
 };
 use soulseek::{Event as ClientEvent, RoomData, RoomList, RoomTicker, SoulseekClient};
 use tokio::{
@@ -49,14 +48,14 @@ struct Inner {
 }
 
 impl RoomService {
-    pub fn new(core: &Core) -> anyhow::Result<Self> {
-        Ok(Self(Arc::new(Inner {
+    pub fn new(core: &Core) -> Self {
+        Self(Arc::new(Inner {
             client: core.client.clone(),
             rooms: RwLock::default(),
             bus: core.bus.clone(),
             commands: OnceLock::new(),
             list_request: Mutex::default(),
-        })))
+        }))
     }
 
     /// Every joined room for the `rooms` topic snapshot, with the bus sequence number it
@@ -81,16 +80,7 @@ impl RoomService {
             return;
         }
         let events = self.0.client.subscribe();
-        let session = Session {
-            app,
-            service: self.clone(),
-            last_username: None,
-            logged_in: false,
-            rejoin: BTreeSet::new(),
-            pending: BTreeMap::new(),
-            operations: JoinSet::new(),
-        };
-        tokio::spawn(session.run(events, commands));
+        tokio::spawn(Session::new(app, self.clone()).run(events, commands));
     }
 
     fn names(&self) -> Vec<String> {
@@ -192,11 +182,7 @@ fn user_response(user: &soulseek::UserData, username: Option<&str>) -> RoomUser 
         file_count: user.file_count,
         slots_free: user.slots_free,
         upload_count: user.upload_count,
-        status: match user.status {
-            soulseek::UserPresence::Offline => UserPresence::Offline,
-            soulseek::UserPresence::Away => UserPresence::Away,
-            soulseek::UserPresence::Online => UserPresence::Online,
-        },
+        status: crate::users::convert_presence(user.status),
     }
 }
 
@@ -354,6 +340,18 @@ struct Session {
 }
 
 impl Session {
+    fn new(app: AppState, service: RoomService) -> Self {
+        Self {
+            app,
+            service,
+            last_username: None,
+            logged_in: false,
+            rejoin: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            operations: JoinSet::new(),
+        }
+    }
+
     async fn run(
         mut self,
         mut events: tokio::sync::broadcast::Receiver<ClientEvent>,
@@ -692,20 +690,17 @@ impl Session {
 
     fn remove_joined(&mut self, name: &str) {
         self.rejoin.remove(name);
-        let removed = {
+        {
             let mut rooms = self.service.0.rooms.writing();
-            let removed = rooms.remove(name).is_some();
-            if removed {
-                self.service
-                    .0
-                    .bus
-                    .publish_with(Topic::Rooms, || LiveEvent::RoomLeft { room: name.into() });
+            if rooms.remove(name).is_none() {
+                return;
             }
-            removed
-        };
-        if removed {
-            self.publish_rooms();
+            self.service
+                .0
+                .bus
+                .publish_with(Topic::Rooms, || LiveEvent::RoomLeft { room: name.into() });
         }
+        self.publish_rooms();
     }
 
     fn publish_rooms(&self) {
@@ -943,13 +938,9 @@ mod tests {
             .unwrap();
         let service = app.services.messaging.rooms.clone();
         let mut session = Session {
-            app: app.clone(),
-            service: service.clone(),
             last_username: Some("me".into()),
             logged_in: true,
-            rejoin: BTreeSet::new(),
-            pending: BTreeMap::new(),
-            operations: JoinSet::new(),
+            ..Session::new(app.clone(), service.clone())
         };
         let mut connection = app.bus.connection();
         connection.subscribe(Topic::Rooms);

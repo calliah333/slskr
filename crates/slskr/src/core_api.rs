@@ -13,7 +13,7 @@ use slskr_types::{
     config::Config,
     server::ServerState,
     session::{AuthInfo, LoginRequest, Session},
-    settings::{ApiKeyInfo, CreateApiKey, Settings},
+    settings::{ApiKeyInfo, CreateApiKey, CreatedApiKey, Settings},
 };
 
 use crate::{
@@ -175,10 +175,10 @@ async fn get_settings(_: RequireAdminSession, State(app): State<AppState>) -> Js
 
 /// Applies a settings change at once, so a credential change signs sessions out before the
 /// response (the options watcher applies it again, as a no-op).
-fn applied(app: &AppState, result: Result<Settings, SettingsError>) -> ApiResult<Json<Settings>> {
-    let settings = result.map_err(settings_error)?;
+pub(crate) fn applied<T>(app: &AppState, result: Result<T, SettingsError>) -> ApiResult<T> {
+    let value = result.map_err(settings_error)?;
     app.auth.update(&config::auth_config(&app.options.get()));
-    Ok(Json(settings))
+    Ok(value)
 }
 
 async fn patch_settings(
@@ -189,8 +189,7 @@ async fn patch_settings(
 ) -> ApiResult<Json<Settings>> {
     let patch = optional_json::<Value>(&headers, &body)?
         .ok_or_else(|| ApiError::bad_request("No settings provided"))?;
-    let result = app.options.patch(patch).await;
-    applied(&app, result)
+    applied(&app, app.options.patch(patch).await).map(Json)
 }
 
 async fn reset_setting(
@@ -198,8 +197,7 @@ async fn reset_setting(
     State(app): State<AppState>,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Settings>> {
-    let result = app.options.reset(&key).await;
-    applied(&app, result)
+    applied(&app, app.options.reset(&key).await).map(Json)
 }
 
 async fn list_api_keys(
@@ -213,14 +211,9 @@ async fn create_api_key(
     _: RequireAdminSession,
     State(app): State<AppState>,
     Json(request): Json<CreateApiKey>,
-) -> ApiResult<Response> {
-    let created = app
-        .options
-        .create_api_key(request)
-        .await
-        .map_err(settings_error)?;
-    app.auth.update(&config::auth_config(&app.options.get()));
-    Ok((StatusCode::CREATED, Json(created)).into_response())
+) -> ApiResult<(StatusCode, Json<CreatedApiKey>)> {
+    let created = applied(&app, app.options.create_api_key(request).await)?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn delete_api_key(
@@ -228,11 +221,7 @@ async fn delete_api_key(
     State(app): State<AppState>,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
-    app.options
-        .delete_api_key(&name)
-        .await
-        .map_err(settings_error)?;
-    app.auth.update(&config::auth_config(&app.options.get()));
+    applied(&app, app.options.delete_api_key(&name).await)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

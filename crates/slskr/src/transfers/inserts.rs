@@ -87,16 +87,15 @@ impl TransferService {
 
 #[cfg(test)]
 mod tests {
-    use crate::transfers::new_transfer;
+    use crate::transfers::{
+        new_transfer,
+        tests::{OFFLINE, test_service},
+    };
     use slskr_types::transfers::TransferDirection;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_uploads_are_stored_in_few_transactions() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = crate::bootstrap::test_app(dir.path(), "[soulseek]\nconnect = false\n", &[])
-            .await
-            .unwrap();
-        let service = app.services.transfers.clone();
+        let (service, _app, _dir) = test_service(OFFLINE).await;
         let stores: tokio::task::JoinSet<_> = (0..300)
             .map(|n| {
                 let service = service.clone();

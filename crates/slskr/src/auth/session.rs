@@ -97,10 +97,6 @@ fn timestamp(time: Timestamp) -> String {
     format!("{time:.3}")
 }
 
-fn parse_timestamp(text: &str) -> Option<Timestamp> {
-    text.parse().ok()
-}
-
 fn delta(duration: Duration) -> SignedDuration {
     SignedDuration::try_from(duration).unwrap_or(SignedDuration::MAX)
 }
@@ -287,9 +283,9 @@ impl SessionStore {
                             Some(SessionRecord {
                                 username,
                                 role: role.parse().ok()?,
-                                created_at: parse_timestamp(&created)?,
-                                expires_at: parse_timestamp(&expires)?,
-                                last_seen_at: parse_timestamp(&seen)?,
+                                created_at: created.parse().ok()?,
+                                expires_at: expires.parse().ok()?,
+                                last_seen_at: seen.parse().ok()?,
                             })
                         })();
                         if let (Ok(hash), Some(record)) = (TokenHash::try_from(hash), record) {
@@ -466,13 +462,9 @@ impl SessionStore {
         removed
     }
 
-    /// Number of live sessions in memory (including not yet pruned expired ones).
-    pub fn len(&self) -> usize {
-        self.sessions().len()
-    }
-
+    /// True when no session is in memory (not even an expired one not pruned yet).
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.sessions().is_empty()
     }
 
     /// Moves a session's timestamps `by` into the past.
@@ -496,15 +488,10 @@ impl SessionStore {
         let store = self.clone();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(PRUNE_INTERVAL);
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = timer.tick() => {
-                        let removed = store.prune();
-                        if removed > 0 {
-                            tracing::debug!(removed, "pruned expired sessions");
-                        }
-                    }
+            while shutdown.run_until_cancelled(timer.tick()).await.is_some() {
+                let removed = store.prune();
+                if removed > 0 {
+                    tracing::debug!(removed, "pruned expired sessions");
                 }
             }
         });

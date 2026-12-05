@@ -97,6 +97,13 @@ impl Inner {
     fn publish(&self, event: impl FnOnce() -> Event) {
         self.bus.publish_with(Topic::Searches, event);
     }
+
+    fn publish_delete(&self, Entry { search, cancel }: Entry) {
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+        self.publish(|| Event::SearchDeleted { id: search.id });
+    }
 }
 
 impl SearchService {
@@ -203,17 +210,11 @@ impl SearchService {
             )));
         }
 
-        let search = Search {
-            id: id.to_string(),
-            query: query.search_text.clone(),
-            state: SearchState::Requested,
-            token: self.0.client.get_next_token(),
-            started_at: Timestamp::now(),
-            ended_at: None,
-            response_count: 0,
-            file_count: 0,
-            locked_file_count: 0,
-        };
+        let search = requested(
+            id.to_string(),
+            query.search_text.clone(),
+            self.0.client.get_next_token(),
+        );
         let service = self.clone();
         let runtime = tokio::runtime::Handle::current();
         self.0
@@ -494,20 +495,7 @@ impl SearchService {
                 Ok(true)
             })
             .await?;
-        if removed {
-            Ok(())
-        } else {
-            Err(ApiError::not_found())
-        }
-    }
-}
-
-impl Inner {
-    fn publish_delete(&self, Entry { search, cancel }: Entry) {
-        if let Some(cancel) = cancel {
-            cancel.cancel();
-        }
-        self.publish(|| Event::SearchDeleted { id: search.id });
+        removed.then_some(()).ok_or_else(ApiError::not_found)
     }
 }
 
@@ -585,6 +573,21 @@ fn validate(
     Ok((id, query, options))
 }
 
+/// A new search, before it is sent.
+fn requested(id: String, query: String, token: u32) -> Search {
+    Search {
+        id,
+        query,
+        state: SearchState::Requested,
+        token,
+        started_at: Timestamp::now(),
+        ended_at: None,
+        response_count: 0,
+        file_count: 0,
+        locked_file_count: 0,
+    }
+}
+
 fn count(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -632,9 +635,11 @@ fn search_state(state: soulseek::SearchState) -> SearchState {
     }
 }
 
-/// Search ids are UUIDs; anything else names no search.
-fn search_id(id: &str) -> ApiResult<Uuid> {
-    Uuid::parse_str(id).map_err(|_| ApiError::not_found())
+/// Search ids are UUIDs, stored in their canonical form; anything else names no search.
+fn search_id(id: &str) -> ApiResult<String> {
+    Uuid::parse_str(id)
+        .map(|id| id.to_string())
+        .map_err(|_| ApiError::not_found())
 }
 
 pub fn routes() -> Routes {
@@ -665,8 +670,7 @@ async fn get_one(
     State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Search>> {
-    let id = search_id(&id)?;
-    search.get(&id.to_string()).await.map(Json)
+    search.get(&search_id(&id)?).await.map(Json)
 }
 
 async fn responses(
@@ -674,8 +678,7 @@ async fn responses(
     State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    let id = search_id(&id)?;
-    let json = search.responses_json(&id.to_string()).await?;
+    let json = search.responses_json(&search_id(&id)?).await?;
     Ok((
         [(
             header::CONTENT_TYPE,
@@ -690,8 +693,7 @@ async fn cancel(
     State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let id = search_id(&id)?;
-    search.cancel(&id.to_string())?;
+    search.cancel(&search_id(&id)?)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -700,8 +702,7 @@ async fn remove(
     State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let id = search_id(&id)?;
-    search.remove(id.to_string()).await?;
+    search.remove(search_id(&id)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -782,20 +783,6 @@ mod tests {
         }
     }
 
-    fn sample_search(id: &str, token: u32) -> Search {
-        Search {
-            id: id.into(),
-            query: "example".into(),
-            state: SearchState::Requested,
-            token,
-            started_at: Timestamp::now(),
-            ended_at: None,
-            response_count: 0,
-            file_count: 0,
-            locked_file_count: 0,
-        }
-    }
-
     fn memory_service() -> SearchService {
         SearchService(Arc::new(Inner {
             db: Database::open(Path::new(":memory:"), store::MIGRATIONS).unwrap(),
@@ -857,7 +844,7 @@ mod tests {
     async fn late_response_and_completion_cannot_resurrect_or_modify_a_reused_id() {
         let service = memory_service();
         let id = Uuid::new_v4().to_string();
-        let sample = sample_search(&id, 7);
+        let sample = requested(id.clone(), "example".into(), 7);
         let first = insert_active(&service, sample.clone()).await;
         assert!(
             !service
@@ -937,7 +924,7 @@ mod tests {
     async fn a_batch_of_responses_is_stored_in_order_with_its_counts() {
         let service = memory_service();
         let id = Uuid::new_v4().to_string();
-        let active = insert_active(&service, sample_search(&id, 9)).await;
+        let active = insert_active(&service, requested(id.clone(), "example".into(), 9)).await;
         assert_eq!(service.responses_json(&id).await.unwrap(), "[]");
         assert_matches!(
             service.responses_json(&Uuid::new_v4().to_string()).await,
@@ -986,9 +973,10 @@ mod tests {
     #[tokio::test]
     async fn retention_removes_expired_results_but_keeps_active_and_recent_searches() {
         let service = memory_service();
-        let expired = insert_active(&service, sample_search(&Uuid::new_v4().to_string(), 1)).await;
-        let current = insert_active(&service, sample_search(&Uuid::new_v4().to_string(), 2)).await;
-        let active = insert_active(&service, sample_search(&Uuid::new_v4().to_string(), 3)).await;
+        let fresh = |token| requested(Uuid::new_v4().to_string(), "example".into(), token);
+        let expired = insert_active(&service, fresh(1)).await;
+        let current = insert_active(&service, fresh(2)).await;
+        let active = insert_active(&service, fresh(3)).await;
         assert!(
             !service
                 .append_responses(&expired, vec![one_response(expired.token)])

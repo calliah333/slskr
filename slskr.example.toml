@@ -7,7 +7,8 @@
 #
 # Copy this file to <data_dir>/slskr.toml (default ~/.local/share/slskr) and uncomment
 # what you need. Unknown keys are errors. Relative paths resolve against the data
-# directory. Keys marked "restart" apply on the next start; the rest apply on save.
+# directory. slskr reads this file at startup: restart it to apply changes here. Keys
+# marked "restart" also need a restart when changed from the UI.
 
 [web]
 # Address of the web UI and API (restart).

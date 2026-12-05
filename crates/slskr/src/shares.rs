@@ -52,6 +52,14 @@ impl ScanOptions {
     fn matches(&self, options: &Config) -> bool {
         self.directories == options.shares.directories && self.filters == options.shares.exclude
     }
+
+    #[cfg(test)]
+    fn shared(directories: Vec<String>) -> Self {
+        Self {
+            directories,
+            filters: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -592,30 +600,25 @@ impl ShareService {
     /// Returns at most `limit` shared files matching `query`, in share order.
     /// Candidates come from the snapshot's word index and collection stops
     /// once the limit is reached, so broad queries stay bounded.
-    pub fn search(
-        &self,
-        query: &soulseek::SearchQuery,
-        limit: usize,
-    ) -> Result<Vec<soulseek::File>> {
-        let mut collect = SearchMatches {
-            matcher: query.matcher(),
-            limit,
-            filename: String::new(),
-            matches: Vec::new(),
-        };
-        if collect.is_full() || collect.matcher.is_empty() {
-            return Ok(collect.matches);
+    pub fn search(&self, query: &soulseek::SearchQuery, limit: usize) -> Vec<soulseek::File> {
+        match (SearchMatches::new(query, limit), self.snapshot()) {
+            (Some(mut collect), Some(snapshot)) => {
+                snapshot.search(&mut collect);
+                collect.matches
+            }
+            _ => Vec::new(),
         }
-        if let Some(snapshot) = &self.snapshot() {
-            snapshot.search(&mut collect);
-        }
-        Ok(collect.matches)
     }
 
     pub fn shares(&self) -> Vec<Share> {
         let options = self.0.core.options.get();
         let snapshot = self.snapshot_for(&options);
-        local_shares(&options, snapshot.as_deref())
+        let mut specs: Vec<_> = scan::specs(&options.shares.directories).collect();
+        specs.sort_by_key(|spec| std::cmp::Reverse(spec.local.as_os_str().len()));
+        specs
+            .into_iter()
+            .map(|spec| share_model(spec, snapshot.as_deref()))
+            .collect()
     }
 }
 
@@ -627,6 +630,17 @@ struct SearchMatches {
 }
 
 impl SearchMatches {
+    /// `None` when the query can match nothing.
+    fn new(query: &soulseek::SearchQuery, limit: usize) -> Option<Self> {
+        let matcher = query.matcher();
+        (limit > 0 && !matcher.is_empty()).then(|| Self {
+            matcher,
+            limit,
+            filename: String::new(),
+            matches: Vec::new(),
+        })
+    }
+
     fn is_full(&self) -> bool {
         self.matches.len() >= self.limit
     }
@@ -674,15 +688,6 @@ fn snapshot_has_configured_roots(snapshot: &Snapshot) -> bool {
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
-fn local_shares(options: &Config, snapshot: Option<&Snapshot>) -> Vec<Share> {
-    let mut specs: Vec<_> = scan::specs(&options.shares.directories).collect();
-    specs.sort_by_key(|spec| std::cmp::Reverse(spec.local.as_os_str().len()));
-    specs
-        .into_iter()
-        .map(|spec| share_model(spec, snapshot))
-        .collect()
-}
-
 fn share_model(spec: ShareSpec<'_>, snapshot: Option<&Snapshot>) -> Share {
     let totals = snapshot.map(|snapshot| {
         snapshot
@@ -773,7 +778,6 @@ pub fn routes() -> Routes {
         .get("/api/shares", shares)
         .post("/api/shares/scan", start_scan)
         .delete("/api/shares/scan", cancel_scan)
-        .get("/api/shares/{id}", share)
         .get("/api/shares/{id}/contents", share_contents)
 }
 
@@ -781,20 +785,10 @@ async fn shares(_: Authenticated, State(s): State<AppState>) -> Json<Vec<Share>>
     Json(s.services.shares.shares())
 }
 
-async fn share(
-    _: Authenticated,
-    State(s): State<AppState>,
-    RoutePath(id): RoutePath<String>,
-) -> ApiResult<Json<Share>> {
-    let service = &s.services.shares;
-    let options = s.core.options.get();
-    let spec = scan::specs(&options.shares.directories)
+fn find_spec<'a>(options: &'a Config, id: &str) -> ApiResult<ShareSpec<'a>> {
+    scan::specs(&options.shares.directories)
         .find(|spec| spec.id() == id)
-        .ok_or_else(ApiError::not_found)?;
-    Ok(Json(share_model(
-        spec,
-        service.snapshot_for(&options).as_deref(),
-    )))
+        .ok_or_else(ApiError::not_found)
 }
 
 async fn share_contents(
@@ -803,9 +797,7 @@ async fn share_contents(
     RoutePath(id): RoutePath<String>,
 ) -> ApiResult<Json<Vec<slskr_types::users::Directory>>> {
     let options = s.core.options.get();
-    let spec = scan::specs(&options.shares.directories)
-        .find(|spec| spec.id() == id)
-        .ok_or_else(ApiError::not_found)?;
+    let spec = find_spec(&options, &id)?;
     let snapshot = s.services.shares.snapshot_for(&options);
     let directories = snapshot
         .as_ref()
@@ -844,17 +836,14 @@ async fn cancel_scan(_: RequireReadWrite, State(s): State<AppState>) -> ApiResul
 mod tests {
     use super::*;
     #[test]
-    fn remote_paths_reject_traversal_and_normalize_separators() {
-        assert!(normalize_remote("music\\..\\secret.mp3").is_err());
+    fn remote_paths_normalize_separators_and_reject_traversal_and_ambiguity() {
         assert_eq!(
             normalize_remote("music/album/song.mp3").unwrap(),
             "music\\album\\song.mp3"
         );
-        assert!(normalize_remote("C:\\outside.mp3").is_err());
-    }
-    #[test]
-    fn remote_paths_reject_absolute_and_ambiguous_components() {
         for path in [
+            "music\\..\\secret.mp3",
+            "C:\\outside.mp3",
             "",
             "\\\\server\\share",
             "/absolute",
@@ -869,49 +858,19 @@ mod tests {
 
     #[tokio::test]
     async fn local_shares_browse_and_search_within_limits() {
-        use crate::{
-            app::Paths,
-            auth::{Auth, AuthConfig, SessionStore},
-            config::{ConfigStore, Overrides, Sources},
-            state::StateStore,
-        };
-
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("shared");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("first.txt"), b"local").unwrap();
         fs::write(root.join("second.txt"), b"other").unwrap();
-        let config_file = temp.path().join("slskr.toml");
-        let mut config = slskr_types::config::Config::default();
-        config.shares.directories = vec![format!("[music]{}", root.display())];
-        let sources = Sources::new(temp.path().into(), Vec::new(), Overrides::default()).unwrap();
-        let options = ConfigStore::from_config(config_file.clone(), sources, config);
-        let core = Core {
-            paths: Paths {
-                data_dir: temp.path().into(),
-                db_dir: temp.path().join("db"),
-                config_file,
-                logs_dir: temp.path().join("logs"),
-                web_dir: None,
-            },
-            options,
-            state: StateStore::default(),
-            client: soulseek::SoulseekClient::new(
-                Default::default(),
-                Arc::new(soulseek::resolvers::DefaultResolvers),
-            ),
-            bus: Default::default(),
-            auth: Auth::new(
-                AuthConfig {
-                    disabled: true,
-                    ..AuthConfig::default()
-                },
-                SessionStore::memory(std::time::Duration::from_hours(1)),
-            ),
-            logs: Default::default(),
-            shutdown: CancellationToken::new(),
-        };
-        let shares = ShareService::new(&core).unwrap();
+        let config = format!(
+            "[soulseek]\nconnect = false\n[shares]\ndirectories = [{:?}]\n",
+            format!("[music]{}", root.display())
+        );
+        let app = crate::bootstrap::test_app(temp.path(), &config, &[])
+            .await
+            .unwrap();
+        let shares = &app.services.shares;
         shares.scan(CancellationToken::new()).await.unwrap();
         assert_eq!(shares.shares()[0].alias.as_deref(), Some("music"));
         let frame = shares.browse_frame();
@@ -927,17 +886,15 @@ mod tests {
         };
         assert_eq!(browse.directories.len(), 1);
         assert_eq!(shares.list_directory("music").unwrap()[0].files[0].size, 5);
-        let found = shares
-            .search(&soulseek::SearchQuery::parse("second"), usize::MAX)
-            .unwrap();
+        let found = shares.search(&soulseek::SearchQuery::parse("second"), usize::MAX);
         assert_eq!(found[0].filename, "music\\second.txt");
         // The response limit caps collection.
         let txt = soulseek::SearchQuery::parse("txt");
-        assert_eq!(shares.search(&txt, usize::MAX).unwrap().len(), 2);
-        let capped = shares.search(&txt, 1).unwrap();
+        assert_eq!(shares.search(&txt, usize::MAX).len(), 2);
+        let capped = shares.search(&txt, 1);
         assert_eq!(capped.len(), 1);
         assert_eq!(capped[0].filename, "music\\first.txt");
-        assert!(shares.search(&txt, 0).unwrap().is_empty());
+        assert!(shares.search(&txt, 0).is_empty());
         shares.scan(CancellationToken::new()).await.unwrap();
         assert_eq!(
             frame.as_ptr(),
@@ -1011,6 +968,17 @@ mod tests {
         text
     }
 
+    fn mp3(name: String) -> ShareFile {
+        ShareFile {
+            name,
+            modified: None,
+            size: 1,
+            extension: "mp3".into(),
+            attributes: Vec::new(),
+            unreadable: false,
+        }
+    }
+
     /// Each file name also gets one of `rare` generated words (`w0`, `w1`, ...).
     fn synthetic_snapshot(
         seed: u64,
@@ -1023,10 +991,7 @@ mod tests {
         let rng = &mut rand::rngs::StdRng::seed_from_u64(seed);
         let separators = [" ", " - ", "_", ".", ""];
         let mut snapshot = Snapshot {
-            options: ScanOptions {
-                directories: Vec::new(),
-                filters: Vec::new(),
-            },
+            options: ScanOptions::shared(Vec::new()),
             scanned_at: Timestamp::now(),
             shares: BTreeMap::new(),
             index: OnceLock::new(),
@@ -1048,17 +1013,12 @@ mod tests {
                 }
                 let count = rng.random_range(0..=files);
                 let mut entries: Vec<ShareFile> = (0..count)
-                    .map(|_| ShareFile {
-                        name: format!(
+                    .map(|_| {
+                        mp3(format!(
                             "{} w{}.mp3",
                             phrase(rng, 1..5, &separators),
                             rng.random_range(0..rare.max(1))
-                        ),
-                        modified: None,
-                        size: 1,
-                        extension: "mp3".into(),
-                        attributes: Vec::new(),
-                        unreadable: false,
+                        ))
                     })
                     .collect();
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1085,18 +1045,13 @@ mod tests {
         limit: usize,
         linear: bool,
     ) -> Vec<String> {
-        let mut collect = SearchMatches {
-            matcher: query.matcher(),
-            limit,
-            filename: String::new(),
-            matches: Vec::new(),
+        let Some(mut collect) = SearchMatches::new(query, limit) else {
+            return Vec::new();
         };
-        if !collect.is_full() && !collect.matcher.is_empty() {
-            if linear {
-                snapshot.search_linear(&mut collect);
-            } else {
-                snapshot.search(&mut collect);
-            }
+        if linear {
+            snapshot.search_linear(&mut collect);
+        } else {
+            snapshot.search(&mut collect);
         }
         collect
             .matches
@@ -1194,14 +1149,7 @@ mod tests {
         let mut snapshot = synthetic_snapshot(1, 1, 0, 0, 0);
         let share = snapshot.shares.values_mut().next().unwrap();
         let alias = share.directories.keys().next().unwrap().clone();
-        let file = |name: &str| ShareFile {
-            name: name.into(),
-            modified: None,
-            size: 1,
-            extension: String::new(),
-            attributes: Vec::new(),
-            unreadable: false,
-        };
+        let file = |name: &str| mp3(name.into());
         share.directories.insert(
             format!("{alias}\\Pink Pink"),
             vec![file("floyd pink.mp3"), file("other.mp3"), file("pink.mp3")],
@@ -1214,9 +1162,6 @@ mod tests {
         assert_eq!(found, run_search(&snapshot, &pink, usize::MAX, true));
         assert_eq!(found.len(), 4);
     }
-
-    /// Times 1000 searches over ~100k files:
-    /// `cargo test --release -p slskr search_benchmark -- --ignored --nocapture`
 
     #[test]
     #[ignore = "benchmark"]
@@ -1238,6 +1183,9 @@ mod tests {
             100.0 * (1.0 - best.len() as f64 / default.len() as f64)
         );
     }
+
+    /// Times 1000 searches over ~100k files:
+    /// `cargo test --release -p slskr search_benchmark -- --ignored --nocapture`
     #[test]
     #[ignore = "benchmark"]
     fn search_benchmark() {
@@ -1310,10 +1258,7 @@ mod tests {
         let outside = temp.path().join("outside.flac");
         fs::write(&outside, b"private").unwrap();
         let snapshot = scan::scan_roots(
-            ScanOptions {
-                directories: vec![format!("[music]{}", root.display())],
-                filters: Vec::new(),
-            },
+            ScanOptions::shared(vec![format!("[music]{}", root.display())]),
             None,
             &CancellationToken::new(),
             |_| {},

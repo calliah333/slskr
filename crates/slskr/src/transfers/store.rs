@@ -219,7 +219,8 @@ macro_rules! select {
 
 /// Which transfers a list returns: every active one, and the completed ones `completed`
 /// selects (all of them in list order, or a page of the newest with `recent_completed`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct ListFilter {
     pub(crate) username: Option<String>,
     pub(crate) include_removed: bool,
@@ -466,43 +467,8 @@ pub(super) async fn insert(db: &Database, transfers: Vec<Transfer>) -> anyhow::R
     }).await
 }
 
-pub(super) struct Snapshot {
-    id: String,
-    size: u64,
-    state: TransferState,
-    enqueued: Option<Timestamp>,
-    started: Option<Timestamp>,
-    ended: Option<Timestamp>,
-    bytes: u64,
-    speed: f64,
-    error: Option<String>,
-    attempts: u32,
-    next_attempt: Option<Timestamp>,
-    removed: bool,
-    position: Option<u32>,
-}
-
-impl Snapshot {
-    pub(super) fn new(t: &Transfer) -> Self {
-        Self {
-            id: t.id.clone(),
-            size: t.size,
-            state: t.state,
-            enqueued: t.enqueued_at,
-            started: t.started_at,
-            ended: t.ended_at,
-            bytes: t.bytes_transferred,
-            speed: t.average_speed,
-            error: t.error.clone(),
-            attempts: t.attempts,
-            next_attempt: t.next_attempt_at,
-            removed: t.removed,
-            position: t.place_in_queue,
-        }
-    }
-}
-
-pub(super) async fn save(db: &Database, snapshots: Vec<Snapshot>) -> anyhow::Result<()> {
+/// Stores the progress and outcome of unfinished transfers.
+pub(super) async fn save(db: &Database, transfers: Vec<Transfer>) -> anyhow::Result<()> {
     db.call(move |db| {
         let tx = db.transaction()?;
         {
@@ -510,11 +476,11 @@ pub(super) async fn save(db: &Database, snapshots: Vec<Snapshot>) -> anyhow::Res
                 started_at = ?5, ended_at = ?6, bytes_transferred = ?7, average_speed = ?8, error_id = ?9,
                 attempts = ?10, next_attempt_at = ?11, removed = MAX(removed, ?12), place_in_queue = ?13
                 WHERE id = ?1 AND (state & 16) = 0 AND attempts <= ?10")?;
-            for t in snapshots {
+            for t in transfers {
                 let error = error_id(&tx, t.error.as_deref())?;
-                stmt.execute(params![key(&t.id), t.size, state_to_bits(t.state), t.enqueued.map(timestamp),
-                    t.started.map(timestamp), t.ended.map(timestamp), t.bytes, t.speed.max(0.0),
-                    error, t.attempts, t.next_attempt.map(timestamp), t.removed, t.position])?;
+                stmt.execute(params![key(&t.id), t.size, state_to_bits(t.state), t.enqueued_at.map(timestamp),
+                    t.started_at.map(timestamp), t.ended_at.map(timestamp), t.bytes_transferred, t.average_speed.max(0.0),
+                    error, t.attempts, t.next_attempt_at.map(timestamp), t.removed, t.place_in_queue])?;
             }
         }
         tx.commit()
@@ -752,14 +718,19 @@ mod tests {
     use super::*;
     use crate::transfers::new_transfer;
 
+    fn download(file: &str, size: u64) -> Transfer {
+        new_transfer(TransferDirection::Download, "peer", file.into(), size, None)
+    }
+
+    fn upload(user: &str, file: &str, size: u64) -> Transfer {
+        new_transfer(TransferDirection::Upload, user, file.into(), size, None)
+    }
+
     #[tokio::test]
     async fn text_times_become_nanoseconds_keeping_rows_order_and_chart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("transfers.db");
-        let integer_times = MIGRATIONS
-            .iter()
-            .position(|sql| *sql == include_str!("migrations/integer_times.sql"))
-            .unwrap();
+        let integer_times = position(include_str!("migrations/integer_times.sql"));
         drop(Database::open(&path, &MIGRATIONS[..integer_times]).unwrap());
         let connection = Connection::open(&path).unwrap();
         connection
@@ -843,17 +814,12 @@ mod tests {
         db.call(|db| db.execute("DELETE FROM transfers WHERE id = 'b'", []))
             .await
             .unwrap();
-        assert_eq!(
-            db.call(
-                |db| db.query_row("SELECT count(*) FROM transfer_chart_hours", [], |row| row
-                    .get::<_, i64>(
-                    0
-                ))
-            )
-            .await
-            .unwrap(),
-            0
-        );
+        let hours = db.call(|db| {
+            db.query_row("SELECT count(*) FROM transfer_chart_hours", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        });
+        assert_eq!(hours.await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -861,27 +827,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("transfers.db");
         let db = Database::open(&path, MIGRATIONS).unwrap();
-        let mut retry = new_transfer(
-            TransferDirection::Download,
-            "peer",
-            "album\\retry".into(),
-            5,
-            None,
-        );
-        let mut live = new_transfer(
-            TransferDirection::Download,
-            "peer",
-            "album\\live".into(),
-            7,
-            None,
-        );
-        let mut upload = new_transfer(
-            TransferDirection::Upload,
-            "peer",
-            "album\\upload".into(),
-            9,
-            None,
-        );
+        let mut retry = download("album\\retry", 5);
+        let mut live = download("album\\live", 7);
+        let mut upload = upload("peer", "album\\upload", 9);
         insert(&db, vec![retry.clone(), live.clone(), upload.clone()])
             .await
             .unwrap();
@@ -893,15 +841,7 @@ mod tests {
         live.state = TransferState::InProgress;
         upload.started_at = Some(Timestamp::now());
         upload.state = TransferState::InProgress;
-        save(
-            &db,
-            [&retry, &live, &upload]
-                .into_iter()
-                .map(Snapshot::new)
-                .collect(),
-        )
-        .await
-        .unwrap();
+        save(&db, vec![retry, live, upload.clone()]).await.unwrap();
         drop(db);
 
         let db = Database::open(&path, MIGRATIONS).unwrap();
@@ -930,15 +870,7 @@ mod tests {
     #[tokio::test]
     async fn requeues_uploads_in_order_and_aborts_removed_ones() {
         let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
-        let upload = |name: &str| {
-            new_transfer(
-                TransferDirection::Upload,
-                "peer",
-                format!("album\\{name}"),
-                9,
-                None,
-            )
-        };
+        let upload = |name: &str| upload("peer", &format!("album\\{name}"), 9);
         let (first, second, removed, done) =
             (upload("one"), upload("two"), upload("gone"), upload("done"));
         insert(
@@ -968,14 +900,9 @@ mod tests {
         let ids: Vec<_> = recovered.uploads.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, [first.id.as_str(), second.id.as_str()]);
         assert_eq!(recovered.history.len(), 1);
-        assert_eq!(
-            (
-                recovered.history[0].username.as_str(),
-                recovered.history[0].size
-            ),
-            ("peer", 9)
-        );
-        assert!(recovered.history[0].succeeded);
+        let started = &recovered.history[0];
+        assert_eq!((started.username.as_str(), started.size), ("peer", 9));
+        assert!(started.succeeded);
         let gone = find(&db, TransferDirection::Upload, removed.id)
             .await
             .unwrap()
@@ -1007,7 +934,7 @@ mod tests {
         insert(&db, vec![t.clone()]).await.unwrap();
         t.state = TransferState::Succeeded;
         t.bytes_transferred = t.size;
-        save(&db, vec![Snapshot::new(&t)]).await.unwrap();
+        save(&db, vec![t.clone()]).await.unwrap();
         remove(&db, TransferDirection::Download, None)
             .await
             .unwrap();
@@ -1043,18 +970,12 @@ mod tests {
         drop(db);
 
         let db = Database::open(&path, MIGRATIONS).unwrap();
-        let mut t = new_transfer(
-            TransferDirection::Download,
-            "peer",
-            r"@@music\Album\CD1\01.flac".into(),
-            5,
-            None,
-        );
+        let mut t = download(r"@@music\Album\CD1\01.flac", 5);
         t.root = Some(r"@@music\Album".into());
         insert(&db, vec![t.clone()]).await.unwrap();
         t.attempts = 1;
         t.state = TransferState::InProgress;
-        save(&db, vec![Snapshot::new(&t)]).await.unwrap();
+        save(&db, vec![t.clone()]).await.unwrap();
         drop(db);
 
         let db = Database::open(&path, MIGRATIONS).unwrap();
@@ -1084,13 +1005,8 @@ mod tests {
         let start = Timestamp::now();
         let mut rows = Vec::new();
         for i in 0..6_i64 {
-            let mut t = new_transfer(
-                TransferDirection::Upload,
-                if i % 2 == 0 { "alice" } else { "Bob" },
-                format!("music\\Album {i}\\track.flac"),
-                10,
-                None,
-            );
+            let user = if i % 2 == 0 { "alice" } else { "Bob" };
+            let mut t = upload(user, &format!("music\\Album {i}\\track.flac"), 10);
             insert(&db, vec![t.clone()]).await.unwrap();
             if i < 5 {
                 t.state = if i == 4 {
@@ -1099,7 +1015,7 @@ mod tests {
                     TransferState::Succeeded
                 };
                 t.ended_at = Some(start + jiff::SignedDuration::from_secs(i));
-                save(&db, vec![Snapshot::new(&t)]).await.unwrap();
+                save(&db, vec![t.clone()]).await.unwrap();
             }
             rows.push(t);
         }
@@ -1121,44 +1037,21 @@ mod tests {
                 },
             )
         };
-        // The active one, then two completed ones per page, newest first.
-        assert_eq!(
-            names(page(0, CompletedFilter::All, None).await.unwrap()),
-            "543"
-        );
-        assert_eq!(
-            names(page(2, CompletedFilter::All, None).await.unwrap()),
-            "521"
-        );
-        assert_eq!(
-            names(page(4, CompletedFilter::All, None).await.unwrap()),
-            "50"
-        );
-        assert_eq!(
-            names(page(0, CompletedFilter::Succeeded, None).await.unwrap()),
-            "532"
-        );
-        assert_eq!(
-            names(page(0, CompletedFilter::Failed, None).await.unwrap()),
-            "54"
-        );
-        assert_eq!(
-            names(page(0, CompletedFilter::None, None).await.unwrap()),
-            "5"
-        );
-        // Text matches the user or the file name, either case (the API lowers it).
-        assert_eq!(
-            names(page(0, CompletedFilter::All, Some("bob")).await.unwrap()),
-            "531"
-        );
-        assert_eq!(
-            names(
-                page(0, CompletedFilter::All, Some("album 2"))
-                    .await
-                    .unwrap()
-            ),
-            "2"
-        );
+        for (offset, completed, query, expected) in [
+            // The active one, then two completed ones per page, newest first.
+            (0, CompletedFilter::All, None, "543"),
+            (2, CompletedFilter::All, None, "521"),
+            (4, CompletedFilter::All, None, "50"),
+            (0, CompletedFilter::Succeeded, None, "532"),
+            (0, CompletedFilter::Failed, None, "54"),
+            (0, CompletedFilter::None, None, "5"),
+            // Text matches the user or the file name, either case (the API lowers it).
+            (0, CompletedFilter::All, Some("bob"), "531"),
+            (0, CompletedFilter::All, Some("album 2"), "2"),
+        ] {
+            let listed = page(offset, completed, query).await.unwrap();
+            assert_eq!(names(listed), expected, "{offset} {completed:?} {query:?}");
+        }
 
         let summary = |query: Option<&str>, include_removed| {
             summary(
@@ -1207,9 +1100,7 @@ mod tests {
     #[tokio::test]
     async fn lists_filter_by_user_and_removals_report_their_ids() {
         let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
-        let upload = |user: &str, file: &str| {
-            new_transfer(TransferDirection::Upload, user, file.into(), 1, None)
-        };
+        let upload = |user, file| upload(user, file, 1);
         let mut done = upload("alice", "a\\1");
         let live = upload("alice", "a\\2");
         let other = upload("bob", "b\\1");
@@ -1221,7 +1112,7 @@ mod tests {
         );
         done.state = TransferState::Succeeded;
         done.ended_at = Some(Timestamp::now());
-        save(&db, vec![Snapshot::new(&done)]).await.unwrap();
+        save(&db, vec![done.clone()]).await.unwrap();
 
         let ids = |list: Vec<Transfer>| list.into_iter().map(|t| t.id).collect::<Vec<_>>();
         let list = |user: Option<&str>, recent: Option<u32>| {
@@ -1311,15 +1202,8 @@ mod tests {
     #[tokio::test]
     async fn purge_deletes_old_removed_rows_but_keeps_their_report_hours() {
         let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
-        let rows = ["old-removed", "old-listed", "new-removed"].map(|file| {
-            new_transfer(
-                TransferDirection::Upload,
-                "peer",
-                format!("music\\{file}"),
-                10,
-                None,
-            )
-        });
+        let rows = ["old-removed", "old-listed", "new-removed"]
+            .map(|file| upload("peer", &format!("music\\{file}"), 10));
         insert(&db, rows.to_vec()).await.unwrap();
         let ended = rows.clone().map(|mut t| {
             let age_days = if t.filename.contains("old") { 40 } else { 1 };
@@ -1329,9 +1213,7 @@ mod tests {
             t.removed = t.filename.contains("removed");
             t
         });
-        save(&db, ended.iter().map(Snapshot::new).collect())
-            .await
-            .unwrap();
+        save(&db, ended.to_vec()).await.unwrap();
         let rollups = |db: &Database| {
             db.call(|db| {
                 db.query_row(
@@ -1363,24 +1245,23 @@ mod tests {
         assert_eq!(purge(&db).await.unwrap(), 0);
     }
 
-    #[tokio::test]
-    async fn offline_errors_no_longer_name_the_user() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("transfers.db");
-        let before = MIGRATIONS
-            .iter()
-            .position(|sql| *sql == include_str!("migrations/offline_errors.sql"))
-            .unwrap();
-        let failures = [
-            ("alice", "User alice appears to be offline"),
-            ("alice", "User alice appears to be offline"),
-            ("bob", "User bob appears to be offline"),
-            ("bob", "refused"),
-        ];
-        let rows: Vec<_> = failures
-            .iter()
-            .enumerate()
-            .map(|(i, (user, _))| {
+    /// The index in [`MIGRATIONS`] of a migration.
+    fn position(migration: &str) -> usize {
+        MIGRATIONS.iter().position(|sql| *sql == migration).unwrap()
+    }
+
+    /// A database at the schema before `migration`, holding one upload per `(user, error)`
+    /// that failed with that error. Returns its path, the open database and the uploads.
+    async fn failed_before(
+        dir: &Path,
+        migration: &str,
+        failures: &[(&str, &str)],
+    ) -> (std::path::PathBuf, Database, Vec<Transfer>) {
+        let path = dir.join("transfers.db");
+        let old = Database::open(&path, &MIGRATIONS[..position(migration)]).unwrap();
+        let mut rows: Vec<_> = (0..failures.len())
+            .map(|i| {
+                let user = failures[i].0;
                 new_transfer(
                     TransferDirection::Upload,
                     user,
@@ -1390,17 +1271,47 @@ mod tests {
                 )
             })
             .collect();
-        let failed: Vec<_> = rows
-            .iter()
-            .zip(failures)
-            .map(|(t, (_, error))| {
-                let mut t = t.clone();
-                t.state = TransferState::Errored;
-                t.error = Some(error.into());
-                t.ended_at = Some(Timestamp::now());
-                t
+        insert(&old, rows.clone()).await.unwrap();
+        for (t, (_, error)) in rows.iter_mut().zip(failures) {
+            t.state = TransferState::Errored;
+            t.error = Some((*error).into());
+            t.ended_at = Some(Timestamp::now());
+        }
+        save(&old, rows.clone()).await.unwrap();
+        (path, old, rows)
+    }
+
+    /// The stored error texts, then the error each of `rows` reads back with.
+    async fn errors(db: &Database, rows: &[Transfer]) -> (Vec<String>, Vec<String>) {
+        let stored = db
+            .call(|db| {
+                let mut stmt = db.prepare("SELECT exception FROM transfer_errors ORDER BY 1")?;
+                stmt.query_map([], |row| row.get(0))?.collect()
             })
-            .collect();
+            .await
+            .unwrap();
+        let mut read = Vec::new();
+        for row in rows {
+            let found = find(db, TransferDirection::Upload, row.id.clone());
+            read.push(found.await.unwrap().unwrap().error.unwrap());
+        }
+        (stored, read)
+    }
+
+    #[tokio::test]
+    async fn offline_errors_no_longer_name_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, old, rows) = failed_before(
+            dir.path(),
+            include_str!("migrations/offline_errors.sql"),
+            &[
+                ("alice", "User alice appears to be offline"),
+                ("alice", "User alice appears to be offline"),
+                ("bob", "User bob appears to be offline"),
+                ("bob", "refused"),
+            ],
+        )
+        .await;
         let rollups = |db: &Database| {
             db.call(|db| {
                 let mut stmt = db.prepare(
@@ -1411,11 +1322,6 @@ mod tests {
                     .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()
             })
         };
-        let old = Database::open(&path, &MIGRATIONS[..before]).unwrap();
-        insert(&old, rows.clone()).await.unwrap();
-        save(&old, failed.iter().map(Snapshot::new).collect())
-            .await
-            .unwrap();
         // A purged transfer's count, which has no row left to move.
         old.call(|db| {
             db.execute(
@@ -1428,28 +1334,11 @@ mod tests {
         drop(old);
 
         let db = Database::open(&path, MIGRATIONS).unwrap();
-        let stored = db
-            .call(|db| {
-                let mut stmt = db.prepare("SELECT exception FROM transfer_errors ORDER BY 1")?;
-                stmt.query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .await
-            .unwrap();
-        assert_eq!(stored, ["User was offline", "refused"]);
-        for (row, error) in rows.iter().zip([
-            "User was offline",
-            "User was offline",
-            "User was offline",
-            "refused",
-        ]) {
-            let found = find(&db, TransferDirection::Upload, row.id.clone())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(found.error.as_deref(), Some(error));
-        }
-        let offline = |user: &str, files| ("User was offline".to_owned(), user.to_owned(), files);
+        let (stored, read) = errors(&db, &rows).await;
+        let offline = "User was offline";
+        assert_eq!(stored, [offline, "refused"]);
+        assert_eq!(read, [offline, offline, offline, "refused"]);
+        let offline = |user: &str, files| (offline.to_owned(), user.to_owned(), files);
         assert_eq!(
             rollups(&db).await.unwrap(),
             [
@@ -1469,40 +1358,16 @@ mod tests {
     #[tokio::test]
     async fn exception_names_are_dropped_and_their_errors_merged() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("transfers.db");
-        let before = MIGRATIONS
-            .iter()
-            .position(|sql| *sql == include_str!("migrations/error_messages.sql"))
-            .unwrap();
-        let errors = [
+        let failures = [
             "TimeoutException: no answer",
             "System.TimeoutException: no answer",
             "ConnectionException: A: b",
             "A: b",
             "no name",
-        ];
-        let rows: Vec<_> = (0..errors.len())
-            .map(|i| {
-                new_transfer(
-                    TransferDirection::Upload,
-                    "peer",
-                    format!("music\\{i}.flac"),
-                    10,
-                    None,
-                )
-            })
-            .collect();
-        let failed: Vec<_> = rows
-            .iter()
-            .zip(errors)
-            .map(|(t, error)| {
-                let mut t = t.clone();
-                t.state = TransferState::Errored;
-                t.error = Some(error.into());
-                t.ended_at = Some(Timestamp::now());
-                t
-            })
-            .collect();
+        ]
+        .map(|error| ("peer", error));
+        let migration = include_str!("migrations/error_messages.sql");
+        let (path, old, rows) = failed_before(dir.path(), migration, &failures).await;
         let rollups = |db: &Database| {
             db.call(|db| {
                 let mut stmt = db.prepare(
@@ -1512,11 +1377,6 @@ mod tests {
                     .collect::<rusqlite::Result<Vec<(String, i64)>>>()
             })
         };
-        let old = Database::open(&path, &MIGRATIONS[..before]).unwrap();
-        insert(&old, rows.clone()).await.unwrap();
-        save(&old, failed.iter().map(Snapshot::new).collect())
-            .await
-            .unwrap();
         let rolled_up = rollups(&old).await.unwrap();
         assert_eq!(
             rolled_up,
@@ -1530,25 +1390,9 @@ mod tests {
         drop(old);
 
         let db = Database::open(&path, MIGRATIONS).unwrap();
-        let stored = db
-            .call(|db| {
-                let mut stmt = db.prepare("SELECT exception FROM transfer_errors ORDER BY 1")?;
-                stmt.query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-            .await
-            .unwrap();
+        let (stored, read) = errors(&db, &rows).await;
         assert_eq!(stored, ["A: b", "b", "no answer", "no name"]);
-        for (row, error) in rows
-            .iter()
-            .zip(["no answer", "no answer", "A: b", "b", "no name"])
-        {
-            let found = find(&db, TransferDirection::Upload, row.id.clone())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(found.error.as_deref(), Some(error));
-        }
+        assert_eq!(read, ["no answer", "no answer", "A: b", "b", "no name"]);
         // The rollups are unchanged, and the recreated delete trigger finds each row's key.
         assert_eq!(rollups(&db).await.unwrap(), rolled_up);
         db.call(|db| db.execute("DELETE FROM transfers", []))

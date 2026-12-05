@@ -3,6 +3,7 @@ use std::io::Cursor;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Buf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -144,11 +145,11 @@ impl Drop for TempPath {
 }
 
 #[tokio::test]
-async fn queued_download_resumes_a_file_and_limits_output_to_the_reported_size() {
+async fn queued_download_resumes_and_limits_output_to_the_reported_size() {
     with_peer(|client, peer, reverse| async move {
         let enqueued = Notify::new();
         let output = TempPath(std::env::temp_dir().join(format!("soulseek-transfer-{:016x}", rand::random::<u64>())));
-        tokio::fs::write(&output.0, b"hello obsolete").await.unwrap();
+        tokio::fs::write(&output.0, b"hello ").await.unwrap();
         let reports = Arc::new(Mutex::new(Vec::new()));
         let downloader = async {
             let options = TransferOptions {
@@ -159,8 +160,12 @@ async fn queued_download_resumes_a_file_and_limits_output_to_the_reported_size()
                 })),
                 ..TransferOptions::default()
             };
+            let path = output.0.clone();
+            let file: OutputFactory = Box::new(|| Box::pin(async move {
+                Ok(Box::new(tokio::fs::OpenOptions::new().write(true).open(path).await?) as Box<dyn crate::client::TransferOutput>)
+            }));
             let handle = client.enqueue_download(
-                PEER, FILE, DownloadOutput::File(output.0.clone()), None, 6, Some(100), options, CancellationToken::new(),
+                PEER, FILE, file, None, 6, Some(100), options, CancellationToken::new(),
             ).await.unwrap();
             enqueued.notify_one();
             let transfer = handle.wait().await.unwrap();
@@ -207,7 +212,7 @@ async fn upload_enqueues_and_honors_a_full_width_resume_offset_without_seeking()
     with_peer(|client, peer, _| async move {
         let offset = u64::from(u32::MAX) + 7;
         let uploader = async {
-            let source = UploadInput::Stream {
+            let source = UploadInput {
                 size: offset + 3,
                 factory: Box::new(move |requested| {
                     Box::pin(async move {
@@ -267,7 +272,7 @@ async fn upload_enqueues_and_honors_a_full_width_resume_offset_without_seeking()
 async fn upload_reports_when_the_peer_closes_before_sending_the_resume_offset() {
     with_peer(|client, peer, _| async move {
         let uploader = async {
-            let input = UploadInput::Stream {
+            let input = UploadInput {
                 size: 3,
                 factory: Box::new(|_| Box::pin(async { panic!("peer never requested an offset") })),
             };
@@ -295,9 +300,9 @@ async fn upload_reports_when_the_peer_closes_before_sending_the_resume_offset() 
 async fn download_reports_eof_instead_of_succeeding_with_partial_data() {
     with_peer(|client, peer, _| async move {
         let downloader = async {
-            let output = DownloadOutput::Stream(Box::new(|| Box::pin(async {
+            let output: OutputFactory = Box::new(|| Box::pin(async {
                 Ok(Box::new(Cursor::new(Vec::<u8>::new())) as Box<dyn crate::client::TransferOutput>)
-            })));
+            }));
             let handle = client.enqueue_download(PEER, FILE, output, Some(3), 0, None, TransferOptions::default(), CancellationToken::new()).await.unwrap();
             assert_matches!(handle.wait().await, Err(Error::Connection(message)) if message.contains("after 2 of 3 bytes"));
         };
@@ -319,7 +324,7 @@ async fn download_reports_eof_instead_of_succeeding_with_partial_data() {
 async fn upload_seeks_before_reporting_an_early_end_of_source() {
     with_peer(|client, peer, _| async move {
         let uploader = async {
-            let source = UploadInput::Stream {
+            let source = UploadInput {
                 size: 6,
                 factory: Box::new(|offset| Box::pin(async move {
                     assert_eq!(offset, 3);
@@ -358,12 +363,12 @@ async fn stalled_download_uses_the_transfer_socket_idle_timeout() {
             .inactivity_timeout = Some(Duration::from_millis(100));
         let timed_out = Notify::new();
         let downloader = async {
-            let output = DownloadOutput::Stream(Box::new(|| {
+            let output: OutputFactory = Box::new(|| {
                 Box::pin(async {
                     Ok(Box::new(Cursor::new(Vec::<u8>::new()))
                         as Box<dyn crate::client::TransferOutput>)
                 })
-            }));
+            });
             let handle = client
                 .enqueue_download(
                     PEER,
@@ -403,12 +408,12 @@ async fn re_offer_for_an_active_download_is_not_rejected() {
     with_peer(|client, peer, reverse| async move {
         let enqueued = Notify::new();
         let downloader = async {
-            let output = DownloadOutput::Stream(Box::new(|| {
+            let output: OutputFactory = Box::new(|| {
                 Box::pin(async {
                     Ok(Box::new(Cursor::new(Vec::<u8>::new()))
                         as Box<dyn crate::client::TransferOutput>)
                 })
-            }));
+            });
             let handle = client
                 .enqueue_download(
                     PEER,
@@ -484,13 +489,13 @@ async fn download_slot_is_held_from_before_the_request() {
             .write()
             .unwrap()
             .maximum_concurrent_downloads = 1;
-        let output = || {
-            DownloadOutput::Stream(Box::new(|| {
+        let output = || -> OutputFactory {
+            Box::new(|| {
                 Box::pin(async {
                     Ok(Box::new(Cursor::new(Vec::<u8>::new()))
                         as Box<dyn crate::client::TransferOutput>)
                 })
-            }))
+            })
         };
         let first = client.enqueue_download(
             PEER,

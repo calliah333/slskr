@@ -51,6 +51,18 @@ pub struct Paths {
     pub web_dir: Option<PathBuf>,
 }
 
+impl Paths {
+    pub fn new(data_dir: PathBuf, config_file: PathBuf, web_dir: Option<PathBuf>) -> Self {
+        Self {
+            config_file,
+            db_dir: data_dir.join("db"),
+            logs_dir: data_dir.join("logs"),
+            web_dir,
+            data_dir,
+        }
+    }
+}
+
 /// Core handles every service may use. Cheap to clone.
 #[derive(Clone)]
 pub struct Core {
@@ -154,17 +166,16 @@ impl Deref for AppInner {
 
 impl AppState {
     /// Starts the watchdog, or resets its delay if it is already enabled.
-    pub async fn connect(&self) -> Result<bool> {
+    pub async fn connect(&self) -> Result<()> {
         ensure!(
             !self.shutdown.is_cancelled(),
             "application is shutting down"
         );
-        let was_enabled = self.set_connection(true);
+        self.set_connection(true);
         let waiting = self.client.state() == ClientState::DISCONNECTED;
         self.state
             .update(|state| state.connection_watchdog.is_enabled = waiting);
-        let was_enabled = was_enabled && waiting;
-        Ok(was_enabled)
+        Ok(())
     }
 
     /// Stops retries and cancels any in-flight connection.
@@ -175,14 +186,11 @@ impl AppState {
         self.client.disconnect(message, None).await;
     }
 
-    fn set_connection(&self, enabled: bool) -> bool {
-        let mut was_enabled = false;
+    fn set_connection(&self, enabled: bool) {
         self.connection.send_modify(|request| {
-            was_enabled = request.enabled;
             request.enabled = enabled;
             request.revision = request.revision.wrapping_add(1);
         });
-        was_enabled
     }
 
     fn stop_retrying(&self, attempted: ConnectionDirective) {
@@ -221,7 +229,6 @@ impl AppState {
         self.services.shares.start();
         self.services.transfers.start(self.clone());
         self.services.telemetry.start(&self.core);
-        crate::profiling::start(self.shutdown.clone());
         self.services.search.start(self.clone());
         self.services.messaging.start(self.clone());
 
@@ -229,7 +236,6 @@ impl AppState {
         let watchdog_events = self.client.subscribe();
         let connection = self.connection.subscribe();
         let options = self.options.subscribe();
-        self.options.watch_file(self.shutdown.clone());
         tokio::spawn(self.clone().watch_options(options));
         tokio::spawn(self.clone().watch_connection(connection, watchdog_events));
         tokio::spawn(self.clone().watch_client(events, client_events_done))
@@ -370,16 +376,6 @@ impl AppState {
                             error: error.map(|error| error.to_string()),
                         }));
                 }
-                Ok(ClientEvent::DiagnosticGenerated { level, message }) => {
-                    use soulseek::DiagnosticLevel::{Debug, Info, None, Trace, Warning};
-                    match level {
-                        None => {}
-                        Warning => tracing::warn!(target: "soulseek", "{message}"),
-                        Info => tracing::info!(target: "soulseek", "{message}"),
-                        Debug => tracing::debug!(target: "soulseek", "{message}"),
-                        Trace => tracing::trace!(target: "soulseek", "{message}"),
-                    }
-                }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     self.update_server(self.client.state());
                     self.update_distributed(self.client.distributed_network());
@@ -392,19 +388,13 @@ impl AppState {
 
     fn update_server(&self, current: ClientState) {
         let disconnected = current == ClientState::DISCONNECTED;
+        let connected = !disconnected;
         let server = ServerState {
-            address: if disconnected {
-                None
-            } else {
-                self.client.address()
-            },
-            endpoint: if disconnected {
-                None
-            } else {
-                self.client
-                    .ip_endpoint()
-                    .map(|endpoint| endpoint.to_string())
-            },
+            address: connected.then(|| self.client.address()).flatten(),
+            endpoint: connected
+                .then(|| self.client.ip_endpoint())
+                .flatten()
+                .map(|endpoint| endpoint.to_string()),
             state: connection_state(current),
         };
         self.state.update(|state| {

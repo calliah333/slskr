@@ -1,20 +1,24 @@
 //! Server messages (client <-> Soulseek server).
 
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use md5::{Digest, Md5};
 
 use crate::model::{
-    PrivateMessage, PrivilegeNotification, RoomData, RoomInfo, RoomList, RoomMessage, RoomTicker,
-    UserData, UserPresence, UserStatistics, UserStatus,
+    PrivateMessage, RoomData, RoomInfo, RoomList, RoomMessage, RoomTicker, UserData, UserPresence,
+    UserStatistics, UserStatus,
 };
 use crate::protocol::codec::{MessageBuilder, MessageReader, ProtocolError};
 use crate::protocol::codes::ServerCode;
+use crate::protocol::distributed::EmbeddedMessage;
 
 /// Protocol major version sent at login.
 pub const MAJOR_VERSION: u32 = 170;
+/// Minor version sent at login; it identifies slskr, the major version stays the protocol
+/// version.
+pub const MINOR_VERSION: u32 = 8_291_371;
 
 /// Username of the server administrator for private messages.
 pub const SERVER_USERNAME: &str = "server";
@@ -83,13 +87,6 @@ fn read_strings(r: &mut MessageReader) -> Result<Vec<String>, ProtocolError> {
         v.push(r.string()?);
     }
     Ok(v)
-}
-
-fn write_strings(b: &mut MessageBuilder, v: &[String]) {
-    b.u32(v.len() as u32);
-    for s in v {
-        b.string(s);
-    }
 }
 
 fn read_port(r: &mut MessageReader) -> Result<u16, ProtocolError> {
@@ -220,10 +217,6 @@ message! {
     SetOnlineStatusCommand = SetOnlineStatus { status: UserPresence }
 }
 message! {
-    /// Keepalive ping (code 32), both directions.
-    ServerPing = Ping {}
-}
-message! {
     /// Reports shared directory and file counts (code 35).
     SetSharedCountsCommand = SharedFoldersAndFiles { directory_count: u32, file_count: u32 }
 }
@@ -262,54 +255,6 @@ impl UserAddressResponse {
             username,
             ip_address,
             port,
-        })
-    }
-}
-
-message! {
-    /// Starts watching a user (code 5).
-    WatchUserRequest = WatchUser { username: String }
-}
-
-/// Watch user response (code 5).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WatchUserResponse {
-    pub username: String,
-    pub exists: bool,
-    pub user_data: Option<UserData>,
-}
-
-impl WatchUserResponse {
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let username = r.string()?;
-        let exists = r.u8()? > 0;
-        let mut user_data = None;
-        if exists {
-            let status = UserPresence::get(r)?;
-            let average_speed = r.u32()?;
-            let upload_count = r.u64()?;
-            let file_count = r.u32()?;
-            let directory_count = r.u32()?;
-            let country_code = if r.has_remaining() {
-                Some(r.string()?)
-            } else {
-                None
-            };
-            user_data = Some(UserData {
-                username: username.clone(),
-                status,
-                average_speed,
-                upload_count,
-                file_count,
-                directory_count,
-                country_code,
-                slots_free: None,
-            });
-        }
-        Ok(Self {
-            username,
-            exists,
-            user_data,
         })
     }
 }
@@ -469,22 +414,6 @@ impl PrivateMessage {
             replayed,
         })
     }
-
-    /// Encodes as the server would send it (for tests/tools).
-    pub fn to_bytes(&self) -> Bytes {
-        let secs = self
-            .timestamp
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(0);
-        let mut b = builder(ServerCode::PrivateMessage);
-        b.u32(self.id)
-            .u32(secs)
-            .string(&self.username)
-            .string(&self.message)
-            .u8(u8::from(!self.replayed));
-        b.build()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -581,40 +510,6 @@ impl RoomData {
             operators,
         })
     }
-
-    /// Encodes as the server would send it (for tests/tools).
-    pub fn to_bytes(&self) -> Bytes {
-        let mut b = builder(ServerCode::JoinRoom);
-        b.string(&self.name);
-        b.u32(self.users.len() as u32);
-        for u in &self.users {
-            b.string(&u.username);
-        }
-        b.u32(self.users.len() as u32);
-        for u in &self.users {
-            b.u32(u.status.as_u32());
-        }
-        b.u32(self.users.len() as u32);
-        for u in &self.users {
-            b.u32(u.average_speed)
-                .u64(u.upload_count)
-                .u32(u.file_count)
-                .u32(u.directory_count);
-        }
-        b.u32(self.users.len() as u32);
-        for u in &self.users {
-            b.u32(u.slots_free.unwrap_or(0));
-        }
-        b.u32(self.users.len() as u32);
-        for u in &self.users {
-            b.string(u.country_code.as_deref().unwrap_or(""));
-        }
-        if let Some(owner) = &self.owner {
-            b.string(owner);
-            write_strings(&mut b, &self.operators);
-        }
-        b.build()
-    }
 }
 
 message! {
@@ -687,17 +582,6 @@ fn read_room_info_list(r: &mut MessageReader) -> Result<Vec<RoomInfo>, ProtocolE
         .collect())
 }
 
-fn write_room_info_list(b: &mut MessageBuilder, rooms: &[RoomInfo]) {
-    b.u32(rooms.len() as u32);
-    for room in rooms {
-        b.string(&room.name);
-    }
-    b.u32(rooms.len() as u32);
-    for room in rooms {
-        b.u32(room.user_count);
-    }
-}
-
 impl RoomList {
     /// Decodes a RoomList (64) response.
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
@@ -726,19 +610,6 @@ impl RoomList {
             owned,
             moderated_rooms,
         })
-    }
-
-    /// Encodes as the server would send it (for tests/tools).
-    pub fn to_bytes(&self) -> Bytes {
-        let mut b = builder(ServerCode::RoomList);
-        write_room_info_list(&mut b, &self.public);
-        write_room_info_list(&mut b, &self.owned);
-        write_room_info_list(&mut b, &self.private);
-        b.u32(self.moderated_rooms.len() as u32);
-        for room in &self.moderated_rooms {
-            b.string(&room.name);
-        }
-        b.build()
     }
 }
 
@@ -803,15 +674,6 @@ message! {
     CannotJoinRoomNotification = CannotJoinRoom { room_name: String }
 }
 
-impl RoomInfo {
-    /// Decodes PrivateRoomUsers (133) or PrivateRoomOwned (148): name + user list.
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let name = r.string()?;
-        let users = read_strings(r)?;
-        Ok(Self::with_users(name, users))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Searches
 // ---------------------------------------------------------------------------
@@ -837,15 +699,6 @@ message! {
     RoomSearchRequest = RoomSearch { room_name: String, token: u32, search_text: String }
 }
 
-/// Phrases excluded from search results (code 160).
-pub fn decode_excluded_search_phrases(r: &mut MessageReader) -> Result<Vec<String>, ProtocolError> {
-    read_strings(r)
-}
-
-// ---------------------------------------------------------------------------
-// Interests & recommendations
-// ---------------------------------------------------------------------------
-
 // ---------------------------------------------------------------------------
 // Privileges
 // ---------------------------------------------------------------------------
@@ -857,18 +710,6 @@ message! {
 message! {
     /// Acknowledges a privilege notification (code 125).
     AcknowledgePrivilegeNotificationCommand = AcknowledgeNotifyPrivileges { id: u32 }
-}
-
-impl PrivilegeNotification {
-    /// Decodes a NotifyPrivileges (124) message.
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let id = r.u32()?;
-        let username = r.string()?;
-        Ok(Self {
-            id: Some(id),
-            username,
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -948,59 +789,6 @@ impl NetInfoNotification {
         }
         Ok(Self { parents })
     }
-
-    /// Encodes as the server would send it (for tests/tools).
-    pub fn to_bytes(&self) -> Bytes {
-        let mut b = builder(ServerCode::NetInfo);
-        b.u32(self.parents.len() as u32);
-        for p in &self.parents {
-            b.string(&p.username)
-                .ip(p.ip_address)
-                .u32(u32::from(p.port));
-        }
-        b.build()
-    }
-}
-
-/// A distributed message embedded in a server message (code 93).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddedMessage {
-    pub distributed_code: u8,
-    /// Distributed message body after its code.
-    pub payload: Bytes,
-}
-
-impl EmbeddedMessage {
-    pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let distributed_code = r.u8()?;
-        let len = r.remaining();
-        let payload = r.bytes(len)?;
-        Ok(Self {
-            distributed_code,
-            payload,
-        })
-    }
-
-    /// Distributed message body (u8 code + payload, no length prefix).
-    pub fn distributed_body(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(1 + self.payload.len());
-        buf.put_u8(self.distributed_code);
-        buf.put_slice(&self.payload);
-        buf.freeze()
-    }
-
-    /// Length-prefixed distributed frame, ready to forward to children.
-    pub fn distributed_frame(&self) -> Bytes {
-        let mut b = MessageBuilder::new();
-        b.code_u8(self.distributed_code).bytes(&self.payload);
-        b.build()
-    }
-
-    pub fn to_bytes(&self) -> Bytes {
-        let mut b = builder(ServerCode::EmbeddedMessage);
-        b.u8(self.distributed_code).bytes(&self.payload);
-        b.build()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,7 +800,6 @@ impl EmbeddedMessage {
 pub enum ServerIncoming {
     Login(LoginResponse),
     PeerAddress(UserAddressResponse),
-    WatchUser(WatchUserResponse),
     UserStatus(UserStatus),
     RoomMessage(RoomMessage),
     JoinRoom(RoomData),
@@ -1027,22 +814,17 @@ pub enum ServerIncoming {
     KickedFromServer,
     RoomList(RoomList),
     PrivilegedUsers(Vec<String>),
-    ParentMinSpeed(u32),
-    ParentSpeedRatio(u32),
     ParentInactivityTimeout(u32),
-    SearchInactivityTimeout(u32),
-    MinimumParentsInCache(u32),
     DistributedAliveInterval(u32),
     /// Remaining privilege time in seconds.
     CheckPrivileges(u32),
     EmbeddedMessage(EmbeddedMessage),
     NetInfo(NetInfoNotification),
-    /// Wishlist search interval in seconds.
-    WishlistInterval(u32),
     RoomTickers(RoomTickerListNotification),
     RoomTickerAdd(RoomTickerAddedNotification),
     RoomTickerRemove(RoomTickerRemovedNotification),
-    NotifyPrivileges(PrivilegeNotification),
+    /// Privileges were given to a user; carries the notification id to acknowledge.
+    NotifyPrivileges(u32),
     DistributedReset,
     PrivateRoomAddUser(PrivateRoomAddUser),
     /// We were made operator of the named private room.
@@ -1068,7 +850,6 @@ impl ServerIncoming {
         Ok(match ServerCode::try_from(code) {
             Ok(S::Login) => Self::Login(LoginResponse::decode(r)?),
             Ok(S::GetPeerAddress) => Self::PeerAddress(UserAddressResponse::decode(r)?),
-            Ok(S::WatchUser) => Self::WatchUser(WatchUserResponse::decode(r)?),
             Ok(S::GetStatus) => Self::UserStatus(UserStatus::decode(r)?),
             Ok(S::SayInChatRoom) => Self::RoomMessage(RoomMessage::decode(r)?),
             Ok(S::JoinRoom) => Self::JoinRoom(RoomData::decode(r)?),
@@ -1083,29 +864,28 @@ impl ServerIncoming {
             Ok(S::KickedFromServer) => Self::KickedFromServer,
             Ok(S::RoomList) => Self::RoomList(RoomList::decode(r)?),
             Ok(S::PrivilegedUsers) => Self::PrivilegedUsers(read_strings(r)?),
-            Ok(S::ParentMinSpeed) => Self::ParentMinSpeed(r.u32()?),
-            Ok(S::ParentSpeedRatio) => Self::ParentSpeedRatio(r.u32()?),
             Ok(S::ParentInactivityTimeout) => Self::ParentInactivityTimeout(r.u32()?),
-            Ok(S::SearchInactivityTimeout) => Self::SearchInactivityTimeout(r.u32()?),
-            Ok(S::MinimumParentsInCache) => Self::MinimumParentsInCache(r.u32()?),
             Ok(S::DistributedAliveInterval) => Self::DistributedAliveInterval(r.u32()?),
             Ok(S::CheckPrivileges) => Self::CheckPrivileges(r.u32()?),
-            Ok(S::EmbeddedMessage) => Self::EmbeddedMessage(EmbeddedMessage::decode(r)?),
+            Ok(S::EmbeddedMessage) => {
+                Self::EmbeddedMessage(EmbeddedMessage::decode_after_server_code(r)?)
+            }
             Ok(S::NetInfo) => Self::NetInfo(NetInfoNotification::decode(r)?),
-            Ok(S::WishlistInterval) => Self::WishlistInterval(r.u32()?),
             Ok(S::RoomTickers) => Self::RoomTickers(RoomTickerListNotification::decode(r)?),
             Ok(S::RoomTickerAdd) => Self::RoomTickerAdd(RoomTickerAddedNotification::decode(r)?),
             Ok(S::RoomTickerRemove) => {
                 Self::RoomTickerRemove(RoomTickerRemovedNotification::decode(r)?)
             }
-            Ok(S::NotifyPrivileges) => Self::NotifyPrivileges(PrivilegeNotification::decode(r)?),
+            Ok(S::NotifyPrivileges) => {
+                let id = r.u32()?;
+                r.string()?;
+                Self::NotifyPrivileges(id)
+            }
             Ok(S::DistributedReset) => Self::DistributedReset,
             Ok(S::PrivateRoomAddUser) => Self::PrivateRoomAddUser(PrivateRoomAddUser::decode(r)?),
             Ok(S::PrivateRoomOperatorAdded) => Self::PrivateRoomOperatorAdded(r.string()?),
             Ok(S::PrivateRoomOperatorRemoved) => Self::PrivateRoomOperatorRemoved(r.string()?),
-            Ok(S::ExcludedSearchPhrases) => {
-                Self::ExcludedSearchPhrases(decode_excluded_search_phrases(r)?)
-            }
+            Ok(S::ExcludedSearchPhrases) => Self::ExcludedSearchPhrases(read_strings(r)?),
             Ok(S::CannotConnect) => Self::CannotConnect(CannotConnect::decode(r)?),
             Ok(S::CannotJoinRoom) => Self::CannotJoinRoom(CannotJoinRoomNotification::decode(r)?),
             _ => {
@@ -1117,19 +897,6 @@ impl ServerIncoming {
             }
         })
     }
-
-    /// Wishlist interval as a duration, if this is a `WishlistInterval` message.
-    pub fn wishlist_interval(&self) -> Option<Duration> {
-        match self {
-            Self::WishlistInterval(s) => Some(Duration::from_secs(u64::from(*s))),
-            _ => None,
-        }
-    }
-}
-
-/// Converts a server UNIX timestamp (seconds) to `SystemTime`.
-pub fn timestamp_from_secs(secs: u32) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(u64::from(secs))
 }
 
 #[cfg(test)]
@@ -1253,13 +1020,6 @@ mod tests {
                 W::code(ServerCode::GetPeerAddress).s("u").frame(),
             ),
             (
-                WatchUserRequest {
-                    username: "u".into(),
-                }
-                .to_bytes(),
-                W::code(ServerCode::WatchUser).s("u").frame(),
-            ),
-            (
                 UserStatusRequest {
                     username: "u".into(),
                 }
@@ -1331,7 +1091,6 @@ mod tests {
                 .to_bytes(),
                 W::code(ServerCode::SetOnlineStatus).u32(1).frame(),
             ),
-            (ServerPing {}.to_bytes(), W::code(ServerCode::Ping).frame()),
             (
                 SetSharedCountsCommand {
                     directory_count: 3,
@@ -1480,10 +1239,7 @@ mod tests {
             m.to_bytes(),
             W::code(ServerCode::PrivateRoomToggle).u8(1).frame()
         );
-        assert_eq!(
-            ServerIncoming::decode(ServerPing {}.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::Ping
-        );
+        assert_eq!(incoming(&W::code(ServerCode::Ping)), ServerIncoming::Ping);
         let m = CannotConnect {
             token: 1,
             username: Some("u".into()),
@@ -1531,45 +1287,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_user_status_stats() {
-        let mut w = W::code(ServerCode::WatchUser);
-        w.s("bob")
-            .u8(1)
-            .u32(2)
-            .u32(100)
-            .u64(5)
-            .u32(6)
-            .u32(7)
-            .s("US");
-        match incoming(&w) {
-            ServerIncoming::WatchUser(r) => {
-                assert!(r.exists);
-                let d = r.user_data.unwrap();
-                assert_eq!(d.status, UserPresence::Online);
-                assert_eq!(
-                    (
-                        d.average_speed,
-                        d.upload_count,
-                        d.file_count,
-                        d.directory_count
-                    ),
-                    (100, 5, 6, 7)
-                );
-                assert_eq!(d.country_code.as_deref(), Some("US"));
-            }
-            other => panic!("{other:?}"),
-        }
-        let mut w = W::code(ServerCode::WatchUser);
-        w.s("bob").u8(0);
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::WatchUser(WatchUserResponse {
-                username: "bob".into(),
-                exists: false,
-                user_data: None
-            })
-        );
-
+    fn user_status_and_stats() {
         let mut w = W::code(ServerCode::GetStatus);
         w.s("bob").u32(1).u8(1);
         assert_eq!(
@@ -1602,11 +1320,13 @@ mod tests {
         match incoming(&w) {
             ServerIncoming::PrivateMessage(pm) => {
                 assert_eq!(pm.id, 5);
-                assert_eq!(pm.timestamp, timestamp_from_secs(1_600_000_000));
+                assert_eq!(
+                    pm.timestamp,
+                    UNIX_EPOCH + Duration::from_secs(1_600_000_000)
+                );
                 assert!(pm.is_admin);
                 assert!(pm.replayed);
                 assert_eq!(pm.message, "hello");
-                assert_eq!(pm.to_bytes(), w.frame());
             }
             other => panic!("{other:?}"),
         }
@@ -1642,19 +1362,32 @@ mod tests {
             owner: Some("a".into()),
             operators: vec!["b".into()],
         };
+        let mut w = W::code(ServerCode::JoinRoom);
+        w.s("room").u32(2).s("a").s("b");
+        w.u32(2)
+            .u32(UserPresence::Online.as_u32())
+            .u32(UserPresence::Away.as_u32());
+        w.u32(2)
+            .u32(1)
+            .u64(2)
+            .u32(3)
+            .u32(4)
+            .u32(5)
+            .u64(6)
+            .u32(7)
+            .u32(8);
+        w.u32(2).u32(1).u32(0).u32(2).s("US").s("DE");
+        let public = w.body();
+        w.s("a").u32(1).s("b");
+        assert_eq!(incoming(&w), ServerIncoming::JoinRoom(room.clone()));
         assert_eq!(
-            ServerIncoming::decode(room.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::JoinRoom(room.clone())
-        );
-        let public = RoomData {
-            is_private: false,
-            owner: None,
-            operators: vec![],
-            ..room
-        };
-        assert_eq!(
-            ServerIncoming::decode(public.to_bytes().slice(4..)).unwrap(),
-            ServerIncoming::JoinRoom(public)
+            ServerIncoming::decode(public).unwrap(),
+            ServerIncoming::JoinRoom(RoomData {
+                is_private: false,
+                owner: None,
+                operators: vec![],
+                ..room
+            })
         );
 
         let mut w = W::code(ServerCode::UserJoinedRoom);
@@ -1734,7 +1467,6 @@ mod tests {
             moderated_rooms: vec![RoomInfo::with_count("m", 0)],
         };
         assert_eq!(incoming(&w), ServerIncoming::RoomList(expected.clone()));
-        assert_eq!(expected.to_bytes(), w.frame());
     }
 
     #[test]
@@ -1798,58 +1530,29 @@ mod tests {
     #[test]
     fn integer_messages() {
         type Decoded = fn(u32) -> ServerIncoming;
-        let cases: [(ServerCode, Decoded); 8] = [
-            (ServerCode::ParentMinSpeed, ServerIncoming::ParentMinSpeed),
-            (
-                ServerCode::ParentSpeedRatio,
-                ServerIncoming::ParentSpeedRatio,
-            ),
+        let cases: [(ServerCode, Decoded); 3] = [
             (
                 ServerCode::ParentInactivityTimeout,
                 ServerIncoming::ParentInactivityTimeout,
-            ),
-            (
-                ServerCode::SearchInactivityTimeout,
-                ServerIncoming::SearchInactivityTimeout,
-            ),
-            (
-                ServerCode::MinimumParentsInCache,
-                ServerIncoming::MinimumParentsInCache,
             ),
             (
                 ServerCode::DistributedAliveInterval,
                 ServerIncoming::DistributedAliveInterval,
             ),
             (ServerCode::CheckPrivileges, ServerIncoming::CheckPrivileges),
-            (
-                ServerCode::WishlistInterval,
-                ServerIncoming::WishlistInterval,
-            ),
         ];
         for (code, make) in cases {
             let mut w = W::code(code);
             w.u32(720);
             assert_eq!(incoming(&w), make(720));
         }
-        let mut w = W::code(ServerCode::WishlistInterval);
-        w.u32(720);
-        assert_eq!(
-            incoming(&w).wishlist_interval(),
-            Some(Duration::from_secs(720))
-        );
     }
 
     #[test]
     fn privileges_and_lists() {
         let mut w = W::code(ServerCode::NotifyPrivileges);
         w.u32(3).s("u");
-        assert_eq!(
-            incoming(&w),
-            ServerIncoming::NotifyPrivileges(PrivilegeNotification {
-                id: Some(3),
-                username: "u".into()
-            })
-        );
+        assert_eq!(incoming(&w), ServerIncoming::NotifyPrivileges(3));
         let mut w = W::code(ServerCode::PrivilegedUsers);
         w.u32(2).s("a").s("b");
         assert_eq!(
@@ -1877,7 +1580,6 @@ mod tests {
             }],
         };
         assert_eq!(incoming(&w), ServerIncoming::NetInfo(expected.clone()));
-        assert_eq!(expected.to_bytes(), w.frame());
 
         let mut w = W::code(ServerCode::EmbeddedMessage);
         w.u8(3).s("user").u32(9).s("query");
@@ -1886,9 +1588,7 @@ mod tests {
                 assert_eq!(e.distributed_code, 3);
                 let mut inner = W::default();
                 inner.u8(3).s("user").u32(9).s("query");
-                assert_eq!(e.distributed_body(), inner.body());
                 assert_eq!(e.distributed_frame(), inner.frame());
-                assert_eq!(e.to_bytes(), w.frame());
             }
             other => panic!("{other:?}"),
         }

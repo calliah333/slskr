@@ -706,8 +706,8 @@ mod tests {
         let PeerIncoming::BrowseResponse(m) = decode(f) else {
             panic!()
         };
-        assert_eq!(m.directory_count(), 1);
-        assert_eq!(m.locked_directory_count(), 0);
+        assert_eq!(m.directories.len(), 1);
+        assert!(m.locked_directories.is_empty());
     }
 
     #[test]

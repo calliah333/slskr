@@ -1,8 +1,5 @@
 //! Transfer reports backed by the transfers database.
 
-mod cache;
-pub(crate) use cache::cache_response;
-
 use crate::http::{ApiError, ApiResult, Json, Path, Query, Routes};
 use crate::transfers::{direction_name, parse_direction, state_from_bits};
 use crate::{auth::Authenticated, db::Database};
@@ -30,21 +27,9 @@ macro_rules! completed_states {
 const GENESIS: Timestamp = utc(1_609_309_320, 0);
 const MIN_TIME: Timestamp = utc(-62_135_596_800, 0);
 const MAX_TIME: Timestamp = Timestamp::MAX;
-/// Upper bound on histogram buckets, a guard for the bucket width computed from
-/// `buckets` (at most 1000) and the window.
-const MAX_HISTOGRAM_BUCKETS: i64 = 10_000;
-
 /// First bucket start, snapped to the Unix epoch like the SQL bucket formula.
 fn histogram_begin(start: Timestamp, seconds: i64) -> i64 {
     floor_second(start) / seconds * seconds
-}
-
-/// Number of `seconds`-wide buckets that start before `end`.
-fn histogram_bucket_count(start: Timestamp, end: Timestamp, seconds: i64) -> i64 {
-    let seconds = seconds.max(1);
-    let end = floor_second(end) + i64::from(end.subsec_nanosecond() != 0);
-    let span = (end - histogram_begin(start, seconds)).max(0);
-    (span + seconds - 1) / seconds
 }
 
 fn empty_histogram(start: Timestamp, end: Timestamp, seconds: i64) -> TransferHistogram {
@@ -140,19 +125,6 @@ fn user_rows() -> String {
     )
 }
 
-/// [`user_rows`] with the hour first.
-fn user_hour_rows() -> String {
-    windowed(
-        "SELECT hour, direction, state, username, files, bytes, wait, waits, duration, durations
-         FROM transfer_user_hours",
-        "SELECT ended_at / 3600000000000 * 3600, direction, state, username, 1, size,
-            started_at - enqueued_at + 0.0, started_at - enqueued_at IS NOT NULL,
-            ended_at - started_at + 0.0, ended_at - started_at IS NOT NULL",
-        "transfers",
-        concat!("state IN (", completed_states!(), ")"),
-    )
-}
-
 /// The averages over [`user_rows`]: speed, then wait and duration in seconds.
 const USER_AVERAGES: &str = "SUM(speed) / SUM(files),
     SUM(wait) / NULLIF(SUM(waits), 0) / 1e9, SUM(duration) / NULLIF(SUM(durations), 0) / 1e9";
@@ -177,31 +149,11 @@ impl Page {
 #[derive(Clone)]
 pub struct ReportsService {
     database: Database,
-    cache: cache::ReportCache,
 }
 
 impl ReportsService {
     pub fn new(database: Database) -> Self {
-        Self {
-            database,
-            cache: cache::ReportCache::default(),
-        }
-    }
-
-    async fn oldest_requested(&self) -> anyhow::Result<Option<Timestamp>> {
-        self.database
-            .call(|db| {
-                // The first stored transfer, or the first rollup hour: removed rows
-                // are deleted after a while, but their hours stay.
-                db.query_row(
-                    "SELECT min(coalesce(first, hour), coalesce(hour, first)) FROM
-                        (SELECT (SELECT requested_at FROM transfers ORDER BY rowid LIMIT 1) AS first,
-                            (SELECT MIN(hour) * 1000000000 FROM transfer_chart_hours) AS hour)",
-                    [],
-                    |row| datetime(row, 0),
-                )
-            })
-            .await
+        Self { database }
     }
 
     pub async fn summary(
@@ -225,96 +177,11 @@ impl ReportsService {
             let mut rows = stmt.query(rusqlite::params![a, b, c, d, e, f, direction, username])?;
             let mut report = empty_summary();
             while let Some(row) = rows.next()? {
-                let direction = parse_direction(&row.get::<_, String>(0)?);
-                let state = state_from_bits(row.get(1)?);
-                let record = TransferSummary {
-                    total_bytes: row.get(2)?, count: row.get(3)?, distinct_users: row.get(4)?,
-                    average_speed: row.get::<_, Option<f64>>(5)?.unwrap_or_default(),
-                    average_wait_ms: ms(row.get(6)?),
-                    average_duration_ms: ms(row.get(7)?),
-                    ..Default::default()
-                };
+                let (direction, state, record) = summary_row(row, 0)?;
                 report.entry(direction).or_default().insert(state, record);
             }
             Ok(report)
         }).await
-    }
-
-    pub async fn histogram(
-        &self,
-        start: Timestamp,
-        end: Timestamp,
-        interval_seconds: i64,
-        direction: Option<&str>,
-        username: Option<&str>,
-    ) -> anyhow::Result<TransferHistogram> {
-        anyhow::ensure!(start < end, "End time must be later than start time");
-        let seconds = interval_seconds.max(1);
-        anyhow::ensure!(
-            histogram_bucket_count(start, end, seconds) <= MAX_HISTOGRAM_BUCKETS,
-            "Histogram would exceed {MAX_HISTOGRAM_BUCKETS} buckets"
-        );
-        let split = Split::new(start, end);
-        let direction = direction.map(str::to_owned);
-        let username = username.map(str::to_owned);
-        let mut histogram = empty_histogram(start, end, seconds);
-        self.database
-            .call(move |db| {
-                // Whole-hour buckets read the hourly rollups, like the chart; others the
-                // transfers, which only short windows use.
-                let (rows, bucket) = if seconds % Split::HOUR == 0 {
-                    (user_hour_rows(), "hour")
-                } else {
-                    (
-                        format!(
-                            "SELECT ended_at / 1000000000 AS second, direction, state, username, 1 AS files,
-                                size AS bytes, started_at - enqueued_at + 0.0 AS wait,
-                                started_at - enqueued_at IS NOT NULL AS waits,
-                                ended_at - started_at + 0.0 AS duration,
-                                ended_at - started_at IS NOT NULL AS durations
-                             FROM transfers WHERE ended_at BETWEEN ?3 AND ?6 AND state IN ({})",
-                            completed_states!()
-                        ),
-                        "second",
-                    )
-                };
-                let mut stmt = db.prepare_cached(&format!(
-                    "SELECT {bucket} / ?7 * ?7, direction, state, SUM(bytes), SUM(files),
-                        COUNT(DISTINCT username), CAST(SUM(bytes) AS REAL) / (NULLIF(SUM(duration), 0) / 1e9),
-                        SUM(wait) / NULLIF(SUM(waits), 0) / 1e9,
-                        SUM(duration) / NULLIF(SUM(durations), 0) / 1e9
-                     FROM ({rows}) WHERE (?8 IS NULL OR direction = ?8) AND (?9 IS NULL OR username = ?9)
-                     GROUP BY 1, 2, 3"
-                ))?;
-                let [a, b, c, d, e, f] = split.params();
-                let mut rows = stmt.query(rusqlite::params![
-                    a, b, c, d, e, f, seconds, direction, username
-                ])?;
-                while let Some(row) = rows.next()? {
-                    let Some(summary) = Timestamp::from_second(row.get(0)?).ok()
-                        .and_then(|at| histogram.get_mut(&at))
-                    else {
-                        continue;
-                    };
-                    summary
-                        .entry(parse_direction(&row.get::<_, String>(1)?))
-                        .or_default()
-                        .insert(
-                            state_from_bits(row.get(2)?),
-                            TransferSummary {
-                                total_bytes: row.get(3)?,
-                                count: row.get(4)?,
-                                distinct_users: row.get(5)?,
-                                average_speed: row.get::<_, Option<f64>>(6)?.unwrap_or_default(),
-                                average_wait_ms: ms(row.get(7)?),
-                                average_duration_ms: ms(row.get(8)?),
-                                ..Default::default()
-                            },
-                        );
-                }
-                Ok(histogram)
-            })
-            .await
     }
 
     /// Fast chart totals from completed hours, with the raw rows at the two edges.
@@ -329,8 +196,9 @@ impl ReportsService {
             .call(move |db| {
                 let mut histogram = empty_histogram(start, end, seconds);
                 let mut stmt = db.prepare_cached(&format!(
-                    "SELECT hour / ?7 * ?7, direction, state, SUM(bytes), SUM(files) FROM ({})
-                     GROUP BY 1, 2, 3",
+                    "SELECT hour / ?7 * ?7, direction, state, SUM(bytes), SUM(files), 0, NULL,
+                        NULL, NULL
+                     FROM ({}) GROUP BY 1, 2, 3",
                     windowed(
                         "SELECT hour, direction, state, bytes, files FROM transfer_chart_hours",
                         "SELECT ended_at / 3600000000000 * 3600, direction, state, size, 1",
@@ -339,26 +207,10 @@ impl ReportsService {
                     )
                 ))?;
                 let [a, b, c, d, e, f] = split.params();
-                let mut rows = stmt.query(rusqlite::params![a, b, c, d, e, f, seconds])?;
-                while let Some(row) = rows.next()? {
-                    let Some(summary) = Timestamp::from_second(row.get(0)?)
-                        .ok()
-                        .and_then(|at| histogram.get_mut(&at))
-                    else {
-                        continue;
-                    };
-                    summary
-                        .entry(parse_direction(&row.get::<_, String>(1)?))
-                        .or_default()
-                        .insert(
-                            state_from_bits(row.get(2)?),
-                            TransferSummary {
-                                total_bytes: row.get(3)?,
-                                count: row.get(4)?,
-                                ..Default::default()
-                            },
-                        );
-                }
+                fill(
+                    &mut histogram,
+                    stmt.query(rusqlite::params![a, b, c, d, e, f, seconds])?,
+                )?;
                 Ok(histogram)
             })
             .await
@@ -381,11 +233,7 @@ impl ReportsService {
             LeaderboardSortBy::TotalBytes => "total_bytes",
             LeaderboardSortBy::AverageSpeed => "average_speed",
         };
-        let ordering = if order == SortOrder::Asc {
-            "ASC"
-        } else {
-            "DESC"
-        };
+        let ordering = sql_order(order);
         self.database
             .call(move |db| {
                 let sql = format!(
@@ -435,7 +283,7 @@ impl ReportsService {
             username.map(str::to_owned),
         );
         self.database.call(move |db| {
-            let sql = format!("SELECT id, username, direction, filename, size, state, requested_at, enqueued_at, started_at, ended_at, bytes_transferred, average_speed, exception FROM transfer_details WHERE (state & ~48) != 0 AND direction=?1 AND ended_at IS NOT NULL AND ended_at >= ?2 AND ended_at <= ?3 AND (?4 IS NULL OR username=?4) ORDER BY ended_at {} LIMIT ?5 OFFSET ?6", if order == SortOrder::Asc { "ASC" } else { "DESC" });
+            let sql = format!("SELECT id, username, direction, filename, size, state, requested_at, enqueued_at, started_at, ended_at, bytes_transferred, average_speed, exception FROM transfer_details WHERE (state & ~48) != 0 AND direction=?1 AND ended_at IS NOT NULL AND ended_at >= ?2 AND ended_at <= ?3 AND (?4 IS NULL OR username=?4) ORDER BY ended_at {} LIMIT ?5 OFFSET ?6", sql_order(order));
             let mut stmt = db.prepare_cached(&sql)?;
             let mut rows = stmt.query(rusqlite::params![direction, start, end, username, limit, offset])?;
             let mut out = Vec::new();
@@ -581,6 +429,49 @@ impl ReportsService {
     }
 }
 
+/// A summary from the columns from `i` on: direction, state, bytes, files, users, then the
+/// average speed, wait and duration (in seconds).
+fn summary_row(
+    row: &rusqlite::Row<'_>,
+    i: usize,
+) -> rusqlite::Result<(TransferDirection, TransferState, TransferSummary)> {
+    Ok((
+        parse_direction(&row.get::<_, String>(i)?),
+        state_from_bits(row.get(i + 1)?),
+        TransferSummary {
+            total_bytes: row.get(i + 2)?,
+            count: row.get(i + 3)?,
+            distinct_users: row.get(i + 4)?,
+            average_speed: row.get::<_, Option<f64>>(i + 5)?.unwrap_or_default(),
+            average_wait_ms: ms(row.get(i + 6)?),
+            average_duration_ms: ms(row.get(i + 7)?),
+            ..Default::default()
+        },
+    ))
+}
+
+/// Adds rows of a bucket's epoch second and then a [`summary_row`] to `histogram`; rows
+/// outside its buckets are skipped.
+fn fill(histogram: &mut TransferHistogram, mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<()> {
+    while let Some(row) = rows.next()? {
+        let bucket = Timestamp::from_second(row.get(0)?).ok();
+        if let Some(summary) = bucket.and_then(|at| histogram.get_mut(&at)) {
+            let (direction, state, record) = summary_row(row, 1)?;
+            summary.entry(direction).or_default().insert(state, record);
+        }
+    }
+    Ok(())
+}
+
+/// `ASC` or `DESC`.
+fn sql_order(order: SortOrder) -> &'static str {
+    if order == SortOrder::Asc {
+        "ASC"
+    } else {
+        "DESC"
+    }
+}
+
 fn empty_summary() -> TransferSummaryReport {
     [TransferDirection::Download, TransferDirection::Upload]
         .into_iter()
@@ -620,6 +511,17 @@ impl Window {
     fn recent_bounds(&self) -> ApiResult<(Timestamp, Timestamp)> {
         let now = Timestamp::now();
         self.bounds(now - SignedDuration::from_hours(24 * 7), now)
+    }
+
+    /// [`Self::recent_bounds`], which must not end before [`GENESIS`].
+    fn charted_bounds(&self) -> ApiResult<(Timestamp, Timestamp)> {
+        let (start, end) = self.recent_bounds()?;
+        if end < GENESIS {
+            return Err(ApiError::bad_request(
+                "end is earlier than 2020-12-30 06:22 UTC",
+            ));
+        }
+        Ok((start, end))
     }
 
     fn direction(&self) -> Option<&'static str> {
@@ -671,44 +573,12 @@ async fn summary(
     ))
 }
 
-async fn histogram(
-    _: Authenticated,
-    State(reports): State<ReportsService>,
-    Query(q): Query<Window>,
-) -> ApiResult<Json<TransferHistogram>> {
-    let (mut start, end) = q.recent_bounds()?;
-    if end < GENESIS {
-        return Err(ApiError::bad_request(
-            "end is earlier than 2020-12-30 06:22 UTC",
-        ));
-    }
-    if start < GENESIS {
-        start = reports.oldest_requested().await?.unwrap_or(GENESIS);
-    }
-    let seconds = q.histogram_seconds(start, end)?;
-    if histogram_bucket_count(start, end, seconds) > MAX_HISTOGRAM_BUCKETS {
-        return Err(ApiError::bad_request(format!(
-            "Histogram would exceed {MAX_HISTOGRAM_BUCKETS} buckets; use fewer buckets or a shorter window"
-        )));
-    }
-    Ok(Json(
-        reports
-            .histogram(start, end, seconds, q.direction(), q.username())
-            .await?,
-    ))
-}
-
 async fn chart(
     _: Authenticated,
     State(reports): State<ReportsService>,
     Query(q): Query<Window>,
 ) -> ApiResult<Json<TransferHistogram>> {
-    let (mut start, end) = q.recent_bounds()?;
-    if end < GENESIS {
-        return Err(ApiError::bad_request(
-            "end is earlier than 2020-12-30 06:22 UTC",
-        ));
-    }
+    let (mut start, end) = q.charted_bounds()?;
     if start < GENESIS {
         start = reports
             .database
@@ -814,7 +684,6 @@ async fn directories(
 pub fn routes() -> Routes {
     Routes::new()
         .get("/api/reports/transfers/summary", summary)
-        .get("/api/reports/transfers/histogram", histogram)
         .get("/api/reports/transfers/chart", chart)
         .get("/api/reports/transfers/leaderboard", leaderboard)
         .get("/api/reports/transfers/errors", errors)
@@ -863,31 +732,6 @@ mod tests {
             ..Window::default()
         };
         assert!(query.histogram_seconds(START, END).is_err());
-    }
-
-    #[tokio::test]
-    async fn histogram_rejects_unbounded_bucket_counts() {
-        assert_eq!(histogram_bucket_count(START, END, 120), 2);
-        assert_eq!(
-            histogram_bucket_count(START, START + SignedDuration::from_mins(4), 120),
-            2
-        );
-        let end = utc(253_402_128_000, 0);
-        assert!(histogram_bucket_count(GENESIS, end, 120) > MAX_HISTOGRAM_BUCKETS);
-        assert!(
-            fixture()
-                .0
-                .histogram(GENESIS, end, 120, None, None)
-                .await
-                .is_err()
-        );
-        // Bucket counts stay within the cap even across the widest window.
-        let query = Window {
-            buckets: Some(1000),
-            ..Window::default()
-        };
-        let seconds = query.histogram_seconds(MIN_TIME, MAX_TIME).unwrap();
-        assert!(histogram_bucket_count(MIN_TIME, MAX_TIME, seconds) <= MAX_HISTOGRAM_BUCKETS);
     }
 
     /// Report data written by the text-timestamp schema, then converted by the
@@ -964,30 +808,17 @@ mod tests {
         let (reports, _directory) = fixture();
         let start = START - SignedDuration::from_mins(5);
         let end = START + SignedDuration::from_hours(2) + SignedDuration::from_mins(2);
-        let chart = |histogram: &TransferHistogram, hour, direction, state| {
-            let summary = &histogram[&hour][&direction][&state];
+        let (download, upload) = (TransferDirection::Download, TransferDirection::Upload);
+        let hour = |hours| START + SignedDuration::from_hours(hours);
+        // Succeeded transfers and their bytes in an hour.
+        let chart = |histogram: &TransferHistogram, hour, direction| {
+            let summary = &histogram[&hour][&direction][&TransferState::Succeeded];
             (summary.count, summary.total_bytes)
         };
         let first = reports.chart(start, END, 3600).await.unwrap();
-        assert_eq!(
-            chart(
-                &first,
-                START,
-                TransferDirection::Download,
-                TransferState::Succeeded
-            ),
-            (2, 720)
-        );
+        assert_eq!(chart(&first, START, download), (2, 720));
         let first = reports.chart(start, end, 3600).await.unwrap();
-        assert_eq!(
-            chart(
-                &first,
-                START,
-                TransferDirection::Download,
-                TransferState::Succeeded
-            ),
-            (3, 1620)
-        );
+        assert_eq!(chart(&first, START, download), (3, 1620));
 
         let changes = format!(
             "DELETE FROM transfers WHERE id = 'd2';
@@ -1007,46 +838,14 @@ mod tests {
             .await
             .unwrap();
         let updated = reports.chart(start, end, 3600).await.unwrap();
-        assert_eq!(
-            chart(
-                &updated,
-                START,
-                TransferDirection::Download,
-                TransferState::Succeeded
-            ),
-            (1, 900)
-        );
-        assert_eq!(
-            chart(
-                &updated,
-                START,
-                TransferDirection::Upload,
-                TransferState::Succeeded
-            ),
-            (3, 160)
-        );
-        assert_eq!(
-            chart(
-                &updated,
-                START + SignedDuration::from_hours(1),
-                TransferDirection::Download,
-                TransferState::Succeeded
-            ),
-            (1, 7)
-        );
-        assert_eq!(
-            chart(
-                &updated,
-                START + SignedDuration::from_hours(2),
-                TransferDirection::Download,
-                TransferState::Succeeded
-            ),
-            (1, 90)
-        );
+        assert_eq!(chart(&updated, START, download), (1, 900));
+        assert_eq!(chart(&updated, START, upload), (3, 160));
+        assert_eq!(chart(&updated, hour(1), download), (1, 7));
+        assert_eq!(chart(&updated, hour(2), download), (1, 90));
     }
 
     #[tokio::test]
-    async fn summary_and_histogram_match_direction_state_and_window() {
+    async fn summary_matches_direction_state_and_window() {
         let (reports, _directory) = fixture();
         let summary = reports
             .summary(START, END, Some("Download"), None)
@@ -1068,48 +867,25 @@ mod tests {
             1
         );
         assert!(summary[&TransferDirection::Upload].is_empty());
-
-        let histogram = reports
-            .histogram(START, END, 120, Some("Download"), None)
-            .await
-            .unwrap();
-        assert_eq!(histogram.len(), 2);
-        let final_bucket = &histogram[&(START + SignedDuration::from_mins(2))];
-        // d2 alone: 600 bytes over the exact 2.25 s (whole seconds once made it 2 s).
-        assert_eq!(
-            final_bucket[&TransferDirection::Download][&TransferState::Succeeded].average_speed,
-            600.0 / 2.25
-        );
-        assert!(final_bucket[&TransferDirection::Upload].is_empty());
     }
 
     #[tokio::test]
     async fn dashboard_lists_and_user_details_use_transfer_history() {
         let (reports, _directory) = fixture();
-        let top = reports
-            .leaderboard(
+        for (sort, user) in [
+            (LeaderboardSortBy::TotalBytes, "bob"),
+            (LeaderboardSortBy::AverageSpeed, "alice"),
+        ] {
+            let top = reports.leaderboard(
                 "Download",
                 START,
                 END,
-                LeaderboardSortBy::TotalBytes,
+                sort,
                 SortOrder::Desc,
                 Page::first(1),
-            )
-            .await
-            .unwrap();
-        assert_eq!(top[0].username.as_deref(), Some("bob"));
-        let top = reports
-            .leaderboard(
-                "Download",
-                START,
-                END,
-                LeaderboardSortBy::AverageSpeed,
-                SortOrder::Desc,
-                Page::first(1),
-            )
-            .await
-            .unwrap();
-        assert_eq!(top[0].username.as_deref(), Some("alice"));
+            );
+            assert_eq!(top.await.unwrap()[0].username.as_deref(), Some(user));
+        }
 
         let details = reports
             .errors(

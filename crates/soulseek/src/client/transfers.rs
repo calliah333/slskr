@@ -3,21 +3,21 @@
 use crate::sync::{Locked as _, Shared as _};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::SystemTime;
 
 use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::{DownloadOutput, SoulseekClient, TransferHandle, UploadInput, require_non_blank};
+use super::{OutputFactory, SoulseekClient, TransferHandle, UploadInput, require_non_blank};
 use crate::error::{Error, Result};
 use crate::events::Event;
 use crate::model::{Transfer, TransferDirection as Direction, TransferState as State};
 use crate::net::connection::Connection;
 use crate::net::message_connection::MessageConnection;
 use crate::net::waiter::WaitKey;
-use crate::options::TransferOptions;
+use crate::options::{MESSAGE_TIMEOUT, TransferOptions};
 use crate::protocol::peer::{
     PeerIncoming, PlaceInQueueRequest, PlaceInQueueResponse, TransferRequest, TransferResponse,
     UploadDenied, UploadFailed,
@@ -135,6 +135,13 @@ impl TransferManager {
 
     pub(crate) fn on_disconnected(&self) {
         std::mem::take(&mut self.registry().session).cancel();
+    }
+
+    /// Whether a download from `username` is active, so a solicited F connection is expected.
+    pub(crate) fn has_download_from(&self, username: &str) -> bool {
+        self.registry()
+            .user(username)
+            .any(|entry| entry.direction == Direction::Download && !entry.session.is_cancelled())
     }
 
     /// Handles both a direct F PeerInit and the reverse socket after PierceFirewall.
@@ -494,25 +501,13 @@ impl ActiveTransfer {
                 incoming: None,
             },
         );
-        let active = Self {
+        Ok(Self {
             client: client.clone(),
             snapshot,
             options,
             session,
             started: None,
-        };
-        active
-            .snapshots()
-            .writing()
-            .insert(active.snapshot.token, active.snapshot.clone());
-        Ok(active)
-    }
-
-    fn snapshots(&self) -> &RwLock<HashMap<u32, Transfer>> {
-        match self.snapshot.direction {
-            Direction::Download => &self.client.inner.downloads,
-            Direction::Upload => &self.client.inner.uploads,
-        }
+        })
     }
 
     fn state(&mut self, state: State) {
@@ -524,9 +519,6 @@ impl ActiveTransfer {
         if state.is_completed() {
             self.snapshot.end_time = Some(SystemTime::now());
         }
-        self.snapshots()
-            .writing()
-            .insert(self.snapshot.token, self.snapshot.clone());
         if let Some(callback) = &self.options.state_changed {
             callback(previous, &self.snapshot);
         }
@@ -543,10 +535,6 @@ impl ActiveTransfer {
             .map_or(0.0, |start| start.elapsed().as_secs_f64());
         if elapsed > 0.0 {
             self.snapshot.average_speed = (bytes - self.snapshot.start_offset) as f64 / elapsed;
-        }
-        if let Some(snapshot) = self.snapshots().writing().get_mut(&self.snapshot.token) {
-            snapshot.bytes_transferred = bytes;
-            snapshot.average_speed = self.snapshot.average_speed;
         }
         if let Some(callback) = &self.options.progress_updated {
             callback(previous_bytes, &self.snapshot);
@@ -610,10 +598,6 @@ impl ActiveTransfer {
         Ok(conn)
     }
 
-    fn message_timeout(&self) -> Duration {
-        self.client.inner.options.reading().message_timeout
-    }
-
     fn resolve_size(&mut self, expected: Option<u64>, reported: Option<u64>) -> Result<()> {
         let Some(remote_size) = reported else {
             return expected
@@ -646,7 +630,7 @@ impl ActiveTransfer {
 
     async fn download(
         &mut self,
-        output: DownloadOutput,
+        output: OutputFactory,
         expected: Option<u64>,
         accepted: oneshot::Sender<()>,
         cancel: &CancellationToken,
@@ -723,7 +707,7 @@ impl ActiveTransfer {
                 .connect_timeout;
             let response =
                 TransferResponse::allowed(offer.token, Some(self.snapshot.size)).to_bytes();
-            timeout(self.message_timeout(), peer.send(response)).await??;
+            timeout(MESSAGE_TIMEOUT, peer.send(response)).await??;
             match timeout(limit, receive(incoming)).await {
                 Ok(result) => result?,
                 Err(_) => {
@@ -752,7 +736,7 @@ impl ActiveTransfer {
             options
                 .peer_connection_options
                 .inactivity_timeout
-                .unwrap_or(options.message_timeout)
+                .unwrap_or(MESSAGE_TIMEOUT)
         };
         timeout(limit, async {
             peer.send(request.to_bytes()).await?;
@@ -822,7 +806,7 @@ impl ActiveTransfer {
         let client = self.client.clone();
         let username = self.snapshot.username.clone();
         let session = self.session.clone();
-        let limit = self.message_timeout();
+        let limit = MESSAGE_TIMEOUT;
         tokio::spawn(async move {
             let send = async {
                 if let Some(peer) = peer.filter(|peer| !peer.is_closed()) {
@@ -847,7 +831,6 @@ impl ActiveTransfer {
 impl Drop for ActiveTransfer {
     fn drop(&mut self) {
         let mut registry = self.client.inner.transfers.registry();
-        self.snapshots().writing().remove(&self.snapshot.token);
         registry.remove(self.snapshot.token);
     }
 }
@@ -903,7 +886,7 @@ impl SoulseekClient {
                 "A download of {filename} from user {username} is not active"
             ))
         })?;
-        let limit = self.inner.options.reading().message_timeout;
+        let limit = MESSAGE_TIMEOUT;
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -924,9 +907,8 @@ impl SoulseekClient {
     /// * `size`: expected size; `None` accepts the size reported by the peer.
     ///   A differing remote size aborts with [`Error::TransferSizeMismatch`], unless the
     ///   peer reports 0 for a file of 2 GiB or more (a 32-bit overflow).
-    /// * `start_offset`: resume offset (must be ≤ size). A file download preserves
-    ///   the existing prefix and overwrites data starting at the offset. A custom
-    ///   output stream is seeked when [`TransferOptions::seek_output_stream_automatically`].
+    /// * `start_offset`: resume offset (must be ≤ size). The output stream is seeked when
+    ///   [`TransferOptions::seek_output_stream_automatically`].
     /// * `token`: unique local token, generated when `None`
     ///   ([`Error::DuplicateToken`]); an active download of the same file from the
     ///   same user → [`Error::DuplicateTransfer`].
@@ -946,7 +928,7 @@ impl SoulseekClient {
         &self,
         username: &str,
         filename: &str,
-        output: DownloadOutput,
+        output: OutputFactory,
         size: Option<u64>,
         start_offset: u64,
         token: Option<u32>,
@@ -958,13 +940,6 @@ impl SoulseekClient {
         if size.is_some_and(|size| start_offset > size) {
             return Err(Error::Argument(
                 "The start offset must be less than or equal to the size".into(),
-            ));
-        }
-        if let DownloadOutput::File(path) = &output
-            && path.as_os_str().is_empty()
-        {
-            return Err(Error::Argument(
-                "The local filename must not be empty".into(),
             ));
         }
         self.inner.ensure_logged_in("download files")?;
@@ -1036,29 +1011,14 @@ impl SoulseekClient {
     ) -> Result<TransferHandle> {
         require_non_blank(username, "username")?;
         require_non_blank(filename, "remote filename")?;
-        if let UploadInput::File(path) = &input
-            && path.as_os_str().is_empty()
-        {
-            return Err(Error::Argument(
-                "The local filename must not be empty".into(),
-            ));
-        }
         self.inner.ensure_logged_in("upload files")?;
-        let session = self.inner.transfers.registry().session.clone();
-        let (size, input) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            _ = session.cancelled() => return Err(disconnected()),
-            input = async move {
-                match input {
-                    UploadInput::File(path) => {
-                        let size = tokio::fs::metadata(&path).await?.len();
-                        Ok::<_, Error>((size, UploadInput::File(path)))
-                    }
-                    UploadInput::Stream { size, factory } => Ok((size, UploadInput::Stream { size, factory })),
-                }
-            } => input?,
-        };
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self.inner.transfers.registry().session.is_cancelled() {
+            return Err(disconnected());
+        }
+        let size = input.size;
         let token = token.unwrap_or_else(|| self.get_next_token());
         let snapshot = Transfer::new(
             Direction::Upload,

@@ -543,6 +543,14 @@ fn unlink_partial(path: &Path) -> io::Result<()> {
 /// does not follow symlinks), then the source is renamed over our own
 /// placeholder. Fails with `AlreadyExists` when `to` is taken.
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    drop(create_private(to)?);
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
+}
+
+/// Creates `path` for writing, readable by its owner only; fails if it exists.
+fn create_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -550,10 +558,7 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    drop(options.open(to)?);
-    fs::rename(from, to).inspect_err(|_| {
-        let _ = fs::remove_file(to);
-    })
+    options.open(path)
 }
 
 fn set_file_mode(file: &File, mode: Option<u32>) -> io::Result<()> {
@@ -571,14 +576,7 @@ struct Staged(PathBuf);
 impl Staged {
     fn copy(input: &mut File, dir: &Path, mode: Option<u32>) -> io::Result<Self> {
         let path = dir.join(format!(".slskr-{}.tmp", Uuid::new_v4()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut output = options.open(&path)?;
+        let mut output = create_private(&path)?;
         let staged = Self(path);
         io::copy(input, &mut output)?;
         set_file_mode(&output, mode.or(Some(input_mode(input)?)))?;
@@ -615,10 +613,11 @@ fn set_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn mode(value: Option<&str>) -> io::Result<Option<u32>> {
-    let Some(value) = value.filter(|s| !s.is_empty()) else {
+/// Parses a `downloads.file_mode` value (octal or `rwxr-xr-x`); empty is `None`.
+pub(crate) fn mode(value: &str) -> io::Result<Option<u32>> {
+    if value.is_empty() {
         return Ok(None);
-    };
+    }
     if let Ok(octal) = u32::from_str_radix(value, 8)
         && octal <= 0o7777
     {

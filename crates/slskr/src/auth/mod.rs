@@ -11,7 +11,6 @@ pub mod limit;
 pub mod session;
 
 use crate::sync::Shared as _;
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -22,7 +21,6 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::warn;
 
 pub use ip::{IpRange, parse_ranges};
@@ -71,12 +69,6 @@ impl Role {
     }
 }
 
-impl fmt::Display for Role {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 impl FromStr for Role {
     type Err = String;
 
@@ -92,19 +84,6 @@ impl FromStr for Role {
     }
 }
 
-impl Serialize for Role {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for Role {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
-    }
-}
-
 /// Which authentication schemes an endpoint accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -114,25 +93,6 @@ pub enum Policy {
     Any = 0,
     /// Interactive sign-in only: API keys are refused.
     SessionOnly = 1,
-    ApiKeyOnly = 2,
-}
-
-impl Policy {
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::SessionOnly,
-            2 => Self::ApiKeyOnly,
-            _ => Self::Any,
-        }
-    }
-
-    fn allows_session(self) -> bool {
-        matches!(self, Self::Any | Self::SessionOnly)
-    }
-
-    fn allows_api_key(self) -> bool {
-        matches!(self, Self::Any | Self::ApiKeyOnly)
-    }
 }
 
 /// The secret of an API key: plaintext from `slskr.toml`, or the SHA-256 of a key created
@@ -235,18 +195,13 @@ pub struct AuthConfig {
 
 impl AuthConfig {
     /// The password material sessions are bound to: changing it signs out every session.
+    /// Just the password while no hash is set, so existing sessions survive the upgrade.
     pub fn credential_secret(&self) -> String {
-        credential_secret(&self.password, &self.password_hash)
-    }
-}
-
-/// See [`AuthConfig::credential_secret`]; just the password while no hash is set, so
-/// existing sessions survive the upgrade.
-pub fn credential_secret(password: &str, password_hash: &str) -> String {
-    if password_hash.is_empty() {
-        password.to_owned()
-    } else {
-        format!("{password}\0{password_hash}")
+        if self.password_hash.is_empty() {
+            self.password.clone()
+        } else {
+            format!("{}\0{}", self.password, self.password_hash)
+        }
     }
 }
 
@@ -260,21 +215,6 @@ impl Default for AuthConfig {
             session_ttl: session::DEFAULT_TTL,
             api_keys: Vec::new(),
         }
-    }
-}
-
-impl fmt::Debug for AuthConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AuthConfig")
-            .field("disabled", &self.disabled)
-            .field("username", &self.username)
-            .field("password", &"<redacted>")
-            .field("session_ttl", &self.session_ttl)
-            .field(
-                "api_keys",
-                &self.api_keys.iter().map(|k| &k.name).collect::<Vec<_>>(),
-            )
-            .finish()
     }
 }
 
@@ -610,8 +550,10 @@ pub fn same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
     !authority.contains(['/', '@']) && normalize(authority) == normalize(host)
 }
 
-fn cross_site(parts: &Parts) -> bool {
-    needs_origin_check(&parts.method, &parts.headers) && !same_origin(&parts.headers, &parts.uri)
+/// True for a request that an ambient credential must not authorize (see
+/// [`needs_origin_check`]) and that carries a foreign `Origin`.
+pub fn cross_site(method: &Method, headers: &HeaderMap, uri: &Uri) -> bool {
+    needs_origin_check(method, headers) && !same_origin(headers, uri)
 }
 
 impl Auth {
@@ -747,9 +689,8 @@ impl Auth {
         remote: SocketAddr,
         policy: Policy,
     ) -> Result<Principal, AuthError> {
-        let cross_site = cross_site(parts);
-        let api_key = policy
-            .allows_api_key()
+        let cross_site = cross_site(&parts.method, &parts.headers, &parts.uri);
+        let api_key = (policy == Policy::Any)
             .then(|| self.api_key_scheme(parts, remote.ip()))
             .flatten();
 
@@ -766,11 +707,7 @@ impl Auth {
             };
         }
 
-        let session = policy
-            .allows_session()
-            .then(|| self.session_principal(&parts.headers))
-            .flatten();
-        match (api_key, session) {
+        match (api_key, self.session_principal(&parts.headers)) {
             (Some(key), Some(session)) if !cross_site && session.role > key.role => Ok(session),
             (Some(key), _) => Ok(key),
             (None, Some(_)) if cross_site => Err(AuthError::Forbidden),
@@ -982,7 +919,12 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth = Auth::from_ref(state);
         let remote = remote_addr(parts);
-        auth.authorize(parts, remote, role_from_u8(R), Policy::from_u8(P))
+        let policy = if P == Policy::SessionOnly as u8 {
+            Policy::SessionOnly
+        } else {
+            Policy::Any
+        };
+        auth.authorize(parts, remote, role_from_u8(R), policy)
             .map(Self)
     }
 }

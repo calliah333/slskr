@@ -14,7 +14,7 @@ use tokio::{sync::oneshot, time::Instant};
 use crate::users::UserService;
 
 /// Upload settings of `group`; unknown and privileged users use `groups.default`.
-pub(crate) fn group_options<'a>(settings: &'a Config, group: &str) -> &'a GroupConfig {
+fn group_options<'a>(settings: &'a Config, group: &str) -> &'a GroupConfig {
     let groups = &settings.groups;
     match group {
         "default" | "privileged" => &groups.default,
@@ -128,23 +128,18 @@ impl UploadQueue {
     ) {
         let slots = slots as usize;
         let mut groups = Groups::new(users);
-        self.wake = None;
-        let mut checked = HashMap::<&str, bool>::new();
+        let mut checked = HashSet::<&str>::new();
         let mut wake = None::<Instant>;
         let mut skip = HashSet::<String>::new();
         for p in &self.pending {
-            let held = *checked.entry(&p.username).or_insert_with(|| {
-                held(&p.username).is_some_and(|delay| {
-                    let at = Instant::now() + delay;
-                    wake = Some(wake.map_or(at, |wake: Instant| wake.min(at)));
-                    true
-                })
-            });
-            if held {
+            if checked.insert(&p.username)
+                && let Some(delay) = held(&p.username)
+            {
+                let at = Instant::now() + delay;
+                wake = Some(wake.map_or(at, |wake| wake.min(at)));
                 skip.insert(p.username.clone());
             }
         }
-        drop(checked);
         self.wake = wake;
         while self.running.len() < slots {
             let mut running_groups = HashMap::<&str, usize>::new();
@@ -491,7 +486,10 @@ mod tests {
     use slskr_types::transfers::TransferDirection;
 
     use super::*;
-    use crate::transfers::new_transfer;
+    use crate::transfers::{
+        new_transfer,
+        tests::{OFFLINE, test_service},
+    };
 
     #[test]
     fn applies_group_and_global_quotas_except_to_privileged_users() {
@@ -539,10 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn held_users_wait_while_others_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = crate::bootstrap::test_app(dir.path(), "[soulseek]\nconnect = false\n", &[])
-            .await
-            .unwrap();
+        let (_, app, _dir) = test_service(OFFLINE).await;
         let cfg = Config::default();
         let mut queue = UploadQueue::default();
         let mut started = Vec::new();

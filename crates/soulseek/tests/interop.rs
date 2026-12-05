@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes};
 use futures::future::{BoxFuture, ready};
-use soulseek::client::{DownloadOutput, UploadInput};
+use soulseek::client::{TransferInput, TransferOutput, UploadInput};
+use soulseek::protocol::server::MINOR_VERSION;
 use soulseek::resolvers::DefaultResolvers;
 use soulseek::{
     BrowseOptions, BrowseResponse, ClientOptions, Directory, File, Resolvers, Result,
@@ -31,7 +32,6 @@ const OFFSET: usize = 16;
 const SEARCH_TOKEN: u32 = 234;
 const DOWNLOAD_TOKEN: u32 = 345;
 const UPLOAD_TOKEN: u32 = 456;
-const MINOR_VERSION: u32 = 17;
 
 struct Account {
     username: &'static str,
@@ -282,7 +282,6 @@ impl Drop for TransferDirectory {
 fn client(account: &Account, resolvers: impl Resolvers) -> SoulseekClient {
     SoulseekClient::new(
         ClientOptions {
-            minor_version: MINOR_VERSION,
             listen_ip_address: account.endpoint.ip(),
             listen_port: Some(account.endpoint.port()),
             ..ClientOptions::default()
@@ -327,9 +326,7 @@ async fn real_clients_log_in_browse_find_and_resume_a_file() {
         let downloader = client(&download_account, DefaultResolvers);
         let uploader = client(&upload_account, UploadShare(Mutex::new(Some(queued))));
         let directory = TransferDirectory::create().await;
-        let source = directory.0.join("source.bin");
         let destination = directory.0.join("partial.bin");
-        tokio::fs::write(&source, CONTENT).await.unwrap();
         tokio::fs::write(&destination, &CONTENT[..OFFSET])
             .await
             .unwrap();
@@ -344,8 +341,9 @@ async fn real_clients_log_in_browse_find_and_resume_a_file() {
                 .expect("direct browse");
             assert_eq!(shares, listing());
 
-            let (search, results) = downloader
-                .search_collect(
+            let (responses, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let search = downloader
+                .search(
                     SearchQuery::parse(QUERY),
                     SearchScope::network(),
                     Some(SEARCH_TOKEN),
@@ -353,10 +351,15 @@ async fn real_clients_log_in_browse_find_and_resume_a_file() {
                         response_limit: 1,
                         ..SearchOptions::default()
                     },
+                    responses,
                     CancellationToken::new(),
                 )
                 .await
                 .expect("forwarded search");
+            let mut results = Vec::new();
+            while let Ok(response) = received.try_recv() {
+                results.push(response);
+            }
             assert_eq!(search.token, SEARCH_TOKEN);
             assert_eq!(
                 search.state,
@@ -378,7 +381,18 @@ async fn real_clients_log_in_browse_find_and_resume_a_file() {
                 .enqueue_download(
                     &result.username,
                     &found.filename,
-                    DownloadOutput::File(destination.clone()),
+                    Box::new({
+                        let destination = destination.clone();
+                        move || {
+                            Box::pin(async move {
+                                let file = tokio::fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(destination)
+                                    .await?;
+                                Ok(Box::new(file) as Box<dyn TransferOutput>)
+                            })
+                        }
+                    }),
                     Some(found.size),
                     OFFSET as u64,
                     Some(DOWNLOAD_TOKEN),
@@ -395,7 +409,14 @@ async fn real_clients_log_in_browse_find_and_resume_a_file() {
                 .enqueue_upload(
                     &username,
                     &filename,
-                    UploadInput::File(source),
+                    UploadInput {
+                        size: CONTENT.len() as u64,
+                        factory: Box::new(|_| {
+                            Box::pin(ready(Ok(
+                                Box::new(std::io::Cursor::new(CONTENT)) as Box<dyn TransferInput>
+                            )))
+                        }),
+                    },
                     Some(UPLOAD_TOKEN),
                     TransferOptions::default(),
                     CancellationToken::new(),

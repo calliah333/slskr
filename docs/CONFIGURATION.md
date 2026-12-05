@@ -20,8 +20,8 @@ A key set by `slskr.toml`, the environment or the command line is **pinned**: th
 shows it as locked and the settings API refuses to change it (409). Remove it from the
 file or the environment to manage it from the UI again.
 
-`slskr.toml` is strict: an unknown key or invalid value stops the daemon at startup and
-is ignored (with a warning) when the file changes while it runs. `settings.json` is
+`slskr.toml` is read at startup only; restart slskr to apply changes to it. It is strict:
+an unknown key or invalid value stops the daemon. `settings.json` is
 lenient: unknown keys and invalid values in it are logged and skipped, so it can never
 prevent startup. Do not edit `settings.json` by hand; it is replaced on every change.
 

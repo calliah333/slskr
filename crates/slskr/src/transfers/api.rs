@@ -8,16 +8,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jiff::Timestamp;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use slskr_types::transfers::{
-    Batch, CompletedFilter, CreateBatch, CreatedBatch, DownloadFile, EnqueueDownloads,
-    EnqueueDownloadsRequest, EnqueueFolder, EnqueuedDownloads, QueuePosition, Transfer,
-    TransferDirection, TransferListSummary,
+    Batch, CreateBatch, CreatedBatch, DownloadFile, EnqueueDownloads, EnqueueDownloadsRequest,
+    EnqueueFolder, EnqueuedDownloads, QueuePosition, Transfer, TransferDirection,
+    TransferListSummary,
 };
 use uuid::Uuid;
 
-use super::{DownloadContext, destination, folder, store};
+use super::{DownloadContext, destination, folder, store, store::ListFilter};
 use crate::{
     app::AppState,
     auth::{Authenticated, RequireReadWrite},
@@ -39,8 +38,11 @@ pub fn routes() -> Routes {
             clear_completed::<DOWNLOADS>,
         )
         .get("/api/transfers/downloads/{id}", get_one::<DOWNLOADS>)
-        .delete("/api/transfers/downloads/{id}", remove::<DOWNLOADS>)
-        .post("/api/transfers/downloads/{id}/cancel", cancel::<DOWNLOADS>)
+        .delete("/api/transfers/downloads/{id}", stop::<DOWNLOADS, true>)
+        .post(
+            "/api/transfers/downloads/{id}/cancel",
+            stop::<DOWNLOADS, false>,
+        )
         .get("/api/transfers/downloads/{id}/position", position)
         .get("/api/transfers/uploads", list::<UPLOADS>)
         .get("/api/transfers/uploads/summary", summary::<UPLOADS>)
@@ -49,8 +51,8 @@ pub fn routes() -> Routes {
             clear_completed::<UPLOADS>,
         )
         .get("/api/transfers/uploads/{id}", get_one::<UPLOADS>)
-        .delete("/api/transfers/uploads/{id}", remove::<UPLOADS>)
-        .post("/api/transfers/uploads/{id}/cancel", cancel::<UPLOADS>)
+        .delete("/api/transfers/uploads/{id}", stop::<UPLOADS, true>)
+        .post("/api/transfers/uploads/{id}/cancel", stop::<UPLOADS, false>)
         .post("/api/batches", create_batch)
         .get("/api/batches/{id}", get_batch)
 }
@@ -63,31 +65,14 @@ const fn direction<const UPLOAD: bool>() -> TransferDirection {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ListQuery {
-    username: Option<String>,
-    include_removed: bool,
-    recent_completed: Option<u32>,
-    completed_offset: u32,
-    completed: CompletedFilter,
-    query: Option<String>,
-}
-
-impl ListQuery {
-    fn filter(self) -> store::ListFilter {
-        store::ListFilter {
-            username: self.username.filter(|name| !name.is_empty()),
-            include_removed: self.include_removed,
-            recent_completed: self.recent_completed,
-            completed_offset: self.completed_offset,
-            completed: self.completed,
-            query: self
-                .query
-                .map(|query| query.trim().to_lowercase())
-                .filter(|query| !query.is_empty()),
-        }
-    }
+/// A list query as given: an empty `username` or `query` is none, and `query` is lowered.
+fn list_filter(Query(mut filter): Query<ListFilter>) -> ListFilter {
+    filter.username = filter.username.filter(|name| !name.is_empty());
+    filter.query = filter
+        .query
+        .map(|query| query.trim().to_lowercase())
+        .filter(|query| !query.is_empty());
+    filter
 }
 
 fn throttled() -> ApiError {
@@ -117,13 +102,13 @@ fn optional_id(id: Option<String>, name: &str) -> ApiResult<Option<String>> {
 async fn list<const UPLOAD: bool>(
     _: Authenticated,
     State(app): State<AppState>,
-    Query(query): Query<ListQuery>,
+    query: Query<ListFilter>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let transfers = &app.services.transfers;
     transfers.ready().await?;
     let direction = direction::<UPLOAD>();
-    let filter = query.filter();
+    let filter = list_filter(query);
     let username = filter.username.clone();
     let revision = transfers.idle_list_revision(direction, username.as_deref());
     // A weak tag works across compression variants. Scope it to this list and daemon instance.
@@ -169,12 +154,12 @@ async fn list<const UPLOAD: bool>(
 async fn summary<const UPLOAD: bool>(
     _: Authenticated,
     State(app): State<AppState>,
-    Query(query): Query<ListQuery>,
+    query: Query<ListFilter>,
 ) -> ApiResult<Json<TransferListSummary>> {
     let states = app
         .services
         .transfers
-        .summary(direction::<UPLOAD>(), query.filter())
+        .summary(direction::<UPLOAD>(), list_filter(query))
         .await?;
     Ok(Json(TransferListSummary { states }))
 }
@@ -192,37 +177,20 @@ async fn get_one<const UPLOAD: bool>(
         .ok_or_else(ApiError::not_found)
 }
 
-/// Cancels a transfer if it is active and keeps it in the list (204).
-async fn cancel<const UPLOAD: bool>(
+/// Cancels a transfer if it is active, and keeps it in the list (`cancel`) or removes it
+/// (`remove`) (204).
+async fn stop<const UPLOAD: bool, const REMOVE: bool>(
     _: RequireReadWrite,
     State(app): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    stop(&app, direction::<UPLOAD>(), &id, false).await
-}
-
-/// Cancels a transfer if it is active and removes it from the list (204).
-async fn remove<const UPLOAD: bool>(
-    _: RequireReadWrite,
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<StatusCode> {
-    stop(&app, direction::<UPLOAD>(), &id, true).await
-}
-
-async fn stop(
-    app: &AppState,
-    direction: TransferDirection,
-    id: &str,
-    remove: bool,
-) -> ApiResult<StatusCode> {
-    let transfers = &app.services.transfers;
-    let id = canonical_id(id)?;
+    let (transfers, direction) = (&app.services.transfers, direction::<UPLOAD>());
+    let id = canonical_id(&id)?;
     transfers
         .find(direction, id.clone())
         .await?
         .ok_or_else(ApiError::not_found)?;
-    transfers.cancel(direction, id, remove).await?;
+    transfers.cancel(direction, id, REMOVE).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

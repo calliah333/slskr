@@ -18,7 +18,7 @@ use crate::model::{ClientState, DistributedNetworkInfo, ServerInfo, UserPresence
 use crate::net::connection::Connection;
 use crate::net::listener::Listener;
 use crate::net::message_connection::MessageConnection;
-use crate::options::{ClientOptions, ClientOptionsPatch};
+use crate::options::{ClientOptions, ClientOptionsPatch, MESSAGE_TIMEOUT};
 use crate::protocol::server::{
     AcceptChildrenCommand, BranchLevelCommand, BranchRootCommand, HaveNoParentsCommand,
     LoginRequest, LoginResponse, PrivateRoomToggle, ServerIncoming, SetListenPortCommand,
@@ -232,7 +232,7 @@ impl SoulseekClient {
             self.inner
                 .set_state(ClientState::CONNECTING, Some("Connecting".into()), None);
             if let Some(endpoint) = listen_endpoint(&options).filter(|_| options.enable_listener) {
-                let socket = Listener::bind(endpoint, options.listen_backlog)?;
+                let socket = Listener::bind(endpoint)?;
                 active.listener = Some(self.spawn_listener(socket, &options));
             }
         }
@@ -261,7 +261,8 @@ impl SoulseekClient {
             );
         }
 
-        let login = LoginRequest::new(username, password, options.minor_version).to_bytes();
+        let login = LoginRequest::new(username, password, crate::protocol::server::MINOR_VERSION)
+            .to_bytes();
         let listen = SetListenPortCommand {
             port: advertised_port(&options),
         }
@@ -280,7 +281,7 @@ impl SoulseekClient {
             (transport, incoming)
         };
         let response = tokio::time::timeout(
-            options.message_timeout,
+            MESSAGE_TIMEOUT,
             self.wait_for_login(generation, &mut incoming),
         )
         .await??;
@@ -313,7 +314,7 @@ impl SoulseekClient {
         transport
             .send(
                 PrivateRoomToggle {
-                    accept_invitations: options.accept_private_room_invitations,
+                    accept_invitations: false,
                 }
                 .to_bytes(),
             )
@@ -452,16 +453,6 @@ impl SoulseekClient {
                         )
                         .await?;
                 }
-                if old.accept_private_room_invitations != options.accept_private_room_invitations {
-                    transport
-                        .send(
-                            PrivateRoomToggle {
-                                accept_invitations: options.accept_private_room_invitations,
-                            }
-                            .to_bytes(),
-                        )
-                        .await?;
-                }
                 Ok(reconnect)
             };
             tokio::select! {
@@ -483,9 +474,9 @@ impl SoulseekClient {
         let old_endpoint = listen_endpoint(old);
         let new_endpoint = listen_endpoint(options);
         let mut probed_socket = if let Some(endpoint) = new_endpoint
-            && (old_endpoint != new_endpoint || (!old.enable_listener && options.enable_listener))
+            && old_endpoint != new_endpoint
         {
-            Some(Listener::bind(endpoint, options.listen_backlog)?)
+            Some(Listener::bind(endpoint)?)
         } else {
             None
         };
@@ -494,11 +485,11 @@ impl SoulseekClient {
         if let Some(endpoint) = new_endpoint.filter(|_| options.enable_listener) {
             let socket = match probed_socket.take() {
                 Some(socket) => socket,
-                None => match Listener::bind(endpoint, options.listen_backlog) {
+                None => match Listener::bind(endpoint) {
                     Ok(socket) => socket,
                     Err(error) => {
                         if was_listening && let Some(old_endpoint) = old_endpoint {
-                            match Listener::bind(old_endpoint, old.listen_backlog) {
+                            match Listener::bind(old_endpoint) {
                                 Ok(socket) => {
                                     active.listener = Some(self.spawn_listener(socket, old))
                                 }
@@ -694,33 +685,13 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
                 .peers
                 .handle_cannot_connect(message.token, message.username);
         }
-        ServerIncoming::ParentMinSpeed(_)
-        | ServerIncoming::ParentSpeedRatio(_)
-        | ServerIncoming::ParentInactivityTimeout(_)
-        | ServerIncoming::SearchInactivityTimeout(_)
-        | ServerIncoming::MinimumParentsInCache(_)
+        ServerIncoming::ParentInactivityTimeout(_)
         | ServerIncoming::DistributedAliveInterval(_)
-        | ServerIncoming::WishlistInterval(_)
         | ServerIncoming::EmbeddedMessage(_)
         | ServerIncoming::NetInfo(_)
         | ServerIncoming::DistributedReset
         | ServerIncoming::FileSearch(_) => {
-            let update = match message {
-                ServerIncoming::ParentMinSpeed(value) => Some((Some(value), None, None)),
-                ServerIncoming::ParentSpeedRatio(value) => Some((None, Some(value), None)),
-                ServerIncoming::WishlistInterval(value) => {
-                    Some((None, None, Some(Duration::from_secs(u64::from(value)))))
-                }
-                _ => None,
-            };
-            if let Some((min_speed, speed_ratio, interval)) = update {
-                let mut session = inner.session.writing();
-                let info = &mut session.server_info;
-                info.parent_min_speed = min_speed.or(info.parent_min_speed);
-                info.parent_speed_ratio = speed_ratio.or(info.parent_speed_ratio);
-                info.wishlist_interval = interval.or(info.wishlist_interval);
-            }
-            inner.distributed.handle_server_message(client, &message);
+            inner.distributed.handle_server_message(client, &message)
         }
         other => {
             if let Some(transport) = active.transport.as_ref() {
@@ -732,7 +703,6 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
     use std::net::Ipv4Addr;
 
     use bytes::Buf;
@@ -756,6 +726,7 @@ mod tests {
             Arc::new(DefaultResolvers),
         );
         let mut events = client.subscribe();
+        let (logged_in, close) = tokio::sync::oneshot::channel();
         let server = async {
             let mut stream = server.accept().await;
             assert_eq!(
@@ -775,13 +746,8 @@ mod tests {
                 .bool(true)
                 .build();
             write_frame(&mut stream, &login[4..]).await;
-            while read_frame(&mut stream).await.get_u32_le() != ServerCode::Ping as u32 {}
-            write_frame(&mut stream, &(ServerCode::Ping as u32).to_le_bytes()).await;
-            assert_eq!(
-                read_frame(&mut stream).await.get_u32_le(),
-                ServerCode::Ping as u32
-            );
-            // Close without replying to the second ping.
+            close.await.unwrap();
+            drop(stream);
         };
         let caller = async {
             client
@@ -789,8 +755,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(client.server_info().is_supporter, Some(true));
-            client.ping_server().await.unwrap();
-            assert_matches!(client.ping_server().await, Err(Error::Connection(_)));
+            logged_in.send(()).unwrap();
             while !matches!(events.recv().await.unwrap(), Event::Disconnected { .. }) {}
             assert_eq!(client.state(), ClientState::DISCONNECTED);
         };
@@ -834,29 +799,23 @@ mod tests {
                 .bool(false)
                 .build();
             write_frame(&mut stream, &login[4..]).await;
-            let message = crate::PrivateMessage {
-                id: 42,
-                timestamp: std::time::UNIX_EPOCH,
-                username: "peer".into(),
-                message: "hello".into(),
-                is_admin: false,
-                replayed: false,
-            };
-            write_frame(&mut stream, &message.to_bytes()[4..]).await;
+            let message = MessageBuilder::new()
+                .code_u32(ServerCode::PrivateMessage as u32)
+                .u32(42)
+                .u32(0)
+                .string("peer")
+                .string("hello")
+                .u8(1)
+                .build();
+            write_frame(&mut stream, &message[4..]).await;
+            // Without auto-acknowledgement, the first acknowledgement is the explicit one.
             loop {
-                let code = read_frame(&mut stream).await.get_u32_le();
-                if code == ServerCode::Ping as u32 {
+                let mut frame = read_frame(&mut stream).await;
+                if frame.get_u32_le() == ServerCode::AcknowledgePrivateMessage as u32 {
+                    assert_eq!(frame.get_u32_le(), 43);
                     break;
                 }
-                assert_ne!(code, ServerCode::AcknowledgePrivateMessage as u32);
             }
-            write_frame(&mut stream, &(ServerCode::Ping as u32).to_le_bytes()).await;
-            let mut ack = read_frame(&mut stream).await;
-            assert_eq!(
-                ack.get_u32_le(),
-                ServerCode::AcknowledgePrivateMessage as u32
-            );
-            assert_eq!(ack.get_u32_le(), 43);
         };
         let caller = async {
             client
@@ -869,7 +828,6 @@ mod tests {
                     break;
                 }
             }
-            client.ping_server().await.unwrap();
             client.acknowledge_private_message(43).await.unwrap();
         };
         tokio::time::timeout(Duration::from_secs(5), async {

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClientInner, SoulseekClient};
 use crate::error::{Error, Result};
-use crate::options::ConnectionOptions;
+use crate::options::{ConnectionOptions, LISTEN_BACKLOG};
 use crate::protocol::init::{InitIncoming, PeerInit, PierceFirewall};
 
 use super::connection::Connection;
@@ -22,7 +22,7 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    pub(crate) fn bind(endpoint: SocketAddr, backlog: u32) -> Result<TcpListener> {
+    pub(crate) fn bind(endpoint: SocketAddr) -> Result<TcpListener> {
         let bind = || {
             let socket = if endpoint.is_ipv4() {
                 TcpSocket::new_v4()?
@@ -32,7 +32,7 @@ impl Listener {
             #[cfg(unix)]
             socket.set_reuseaddr(true)?;
             socket.bind(endpoint)?;
-            socket.listen(backlog)
+            socket.listen(LISTEN_BACKLOG)
         };
         bind().map_err(|error| {
             Error::Listen(format!("Failed to start listening on {endpoint}: {error}"))

@@ -27,7 +27,11 @@ fn config() -> AuthConfig {
 }
 
 fn auth() -> Auth {
-    Auth::new(config(), SessionStore::memory(session::DEFAULT_TTL))
+    auth_with(config())
+}
+
+fn auth_with(config: AuthConfig) -> Auth {
+    Auth::new(config, SessionStore::memory(session::DEFAULT_TTL))
 }
 
 fn request(method: Method, uri: &str, headers: &[(&str, &str)]) -> Parts {
@@ -51,7 +55,11 @@ fn addr(s: &str) -> SocketAddr {
 }
 
 async fn signed_in(auth: &Auth) -> String {
-    let (token, principal) = auth.login("admin", "hunter2", local()).await.unwrap();
+    signed_in_as(auth, "admin", "hunter2").await
+}
+
+async fn signed_in_as(auth: &Auth, username: &str, password: &str) -> String {
+    let (token, principal) = auth.login(username, password, local()).await.unwrap();
     assert_eq!(principal.method, AuthMethod::Session);
     format!("{COOKIE_NAME}={token}")
 }
@@ -108,10 +116,6 @@ async fn authenticate_schemes_and_roles() {
     assert_eq!(principal.method, AuthMethod::Session);
     assert_eq!(principal.name, "admin");
     assert_eq!(principal.role, Role::Administrator);
-    assert_eq!(
-        auth.authenticate_with_policy(&p, local, Policy::ApiKeyOnly),
-        Err(AuthError::Unauthorized)
-    );
     // Other cookies around ours are fine.
     let crowded = format!("theme=dark; {cookie}; other=1");
     let p = parts("/api/session", &[("cookie", crowded.as_str())]);
@@ -262,13 +266,10 @@ async fn cookie_sessions_are_refused_cross_site() {
 
 #[test]
 fn passthrough_when_disabled() {
-    let auth = Auth::new(
-        AuthConfig {
-            disabled: true,
-            ..config()
-        },
-        SessionStore::memory(session::DEFAULT_TTL),
-    );
+    let auth = auth_with(AuthConfig {
+        disabled: true,
+        ..config()
+    });
     assert!(!auth.enabled());
     let p = parts("/api/transfers", &[("host", "127.0.0.1:5030")]);
     let principal = auth
@@ -321,13 +322,10 @@ async fn login_semantics() {
         Err(LoginError::BadRequest(_))
     );
 
-    let misconfigured = Auth::new(
-        AuthConfig {
-            password: String::new(),
-            ..config()
-        },
-        SessionStore::memory(session::DEFAULT_TTL),
-    );
+    let misconfigured = auth_with(AuthConfig {
+        password: String::new(),
+        ..config()
+    });
     assert_matches!(
         misconfigured.login("admin", "x", local()).await,
         Err(LoginError::Misconfigured)
@@ -371,11 +369,6 @@ async fn credential_changes_invalidate_sessions() {
     assert!(auth.session_principal(&headers).is_none());
 }
 
-async fn signed_in_as(auth: &Auth, username: &str, password: &str) -> String {
-    let (token, _) = auth.login(username, password, local()).await.unwrap();
-    format!("{COOKIE_NAME}={token}")
-}
-
 #[test]
 fn cookie_attributes() {
     let auth = auth().with_url_base("/client/");
@@ -397,9 +390,9 @@ fn cookie_attributes() {
     assert!(cleared.contains("; Max-Age=0"));
     assert!(cleared.contains("; Path=/client"));
 
-    let root = Auth::new(config(), SessionStore::memory(session::DEFAULT_TTL));
     assert!(
-        root.session_cookie("abc", false)
+        auth_with(config())
+            .session_cookie("abc", false)
             .to_str()
             .unwrap()
             .contains("; Path=/;")
@@ -426,18 +419,15 @@ fn unknown_caller_only_matches_unrestricted_keys() {
         auth.authenticate_api_key("anywhere-key-0123456789", unknown)
             .is_ok()
     );
-    let auth = Auth::new(
-        AuthConfig {
-            api_keys: vec![ApiKey {
-                name: "zero".into(),
-                key: "zero-net-key-0123456789".into(),
-                role: Role::ReadOnly,
-                cidr: "0.0.0.0/8".into(),
-            }],
-            ..config()
-        },
-        SessionStore::memory(session::DEFAULT_TTL),
-    );
+    let auth = auth_with(AuthConfig {
+        api_keys: vec![ApiKey {
+            name: "zero".into(),
+            key: "zero-net-key-0123456789".into(),
+            role: Role::ReadOnly,
+            cidr: "0.0.0.0/8".into(),
+        }],
+        ..config()
+    });
     assert!(
         auth.authenticate_api_key("zero-net-key-0123456789", unknown)
             .is_err()
@@ -454,10 +444,6 @@ fn roles() {
     assert!("root".parse::<Role>().is_err());
     assert!(Role::Administrator.satisfies(Role::ReadWrite));
     assert!(!Role::ReadOnly.satisfies(Role::ReadWrite));
-    assert_eq!(
-        serde_json::to_string(&Role::ReadWrite).unwrap(),
-        "\"ReadWrite\""
-    );
     assert_eq!(role_from_u8(Role::Administrator as u8), Role::Administrator);
 }
 
@@ -524,14 +510,11 @@ async fn hashed_password_login_and_invalidation() {
     assert!(verify_password("from-the-ui", &hash));
     assert!(!verify_password("wrong", &hash));
 
-    let auth = Auth::new(
-        AuthConfig {
-            password: String::new(),
-            password_hash: hash.clone(),
-            ..config()
-        },
-        SessionStore::memory(session::DEFAULT_TTL),
-    );
+    let auth = auth_with(AuthConfig {
+        password: String::new(),
+        password_hash: hash.clone(),
+        ..config()
+    });
     assert!(auth.login("admin", "from-the-ui", local()).await.is_ok());
     assert_matches!(
         auth.login("admin", "hunter2", local()).await,
@@ -555,13 +538,10 @@ async fn hashed_password_login_and_invalidation() {
     assert!(auth.login("admin", "next", local()).await.is_ok());
 
     // A plaintext password from the file takes precedence over the hash.
-    let both = Auth::new(
-        AuthConfig {
-            password_hash: hash,
-            ..config()
-        },
-        SessionStore::memory(session::DEFAULT_TTL),
-    );
+    let both = auth_with(AuthConfig {
+        password_hash: hash,
+        ..config()
+    });
     assert!(both.login("admin", "hunter2", local()).await.is_ok());
     assert!(both.login("admin", "from-the-ui", local()).await.is_err());
 }
@@ -572,18 +552,15 @@ fn hashed_api_keys() {
     let digest = parse_sha256_hex(&sha256_hex(key.as_bytes())).unwrap();
     assert_eq!(digest, sha256(key.as_bytes()));
     assert!(parse_sha256_hex("zz").is_none());
-    let auth = Auth::new(
-        AuthConfig {
-            api_keys: vec![ApiKey {
-                name: "managed".into(),
-                key: ApiKeySecret::Sha256(digest),
-                role: Role::Administrator,
-                cidr: ALLOW_ALL_CIDR.into(),
-            }],
-            ..config()
-        },
-        SessionStore::memory(session::DEFAULT_TTL),
-    );
+    let auth = auth_with(AuthConfig {
+        api_keys: vec![ApiKey {
+            name: "managed".into(),
+            key: ApiKeySecret::Sha256(digest),
+            role: Role::Administrator,
+            cidr: ALLOW_ALL_CIDR.into(),
+        }],
+        ..config()
+    });
     let principal = auth
         .authenticate_api_key(key, "10.0.0.1".parse().unwrap())
         .unwrap();
@@ -597,13 +574,10 @@ fn hashed_api_keys() {
 
 #[test]
 fn passthrough_refuses_rebindable_hosts() {
-    let auth = Auth::new(
-        AuthConfig {
-            disabled: true,
-            ..config()
-        },
-        SessionStore::memory(session::DEFAULT_TTL),
-    );
+    let auth = auth_with(AuthConfig {
+        disabled: true,
+        ..config()
+    });
     let check = |method: Method, host: &str, origin: Option<&str>| {
         let mut headers = vec![("host", host)];
         headers.extend(origin.map(|origin| ("origin", origin)));
@@ -667,6 +641,12 @@ fn host_parsing() {
     assert!(unrebindable_host("10.0.0.1:5030"));
     assert!(!unrebindable_host("::1"), "bare IPv6 is not a valid Host");
     assert!(!unrebindable_host("127.0.0.1.nip.io"));
+    for host in ["127.0.0.1", "127.1.2.3:80", "[::ffff:127.0.0.1]"] {
+        assert!(loopback_host(host), "{host}");
+    }
+    for host in ["example.com", "10.0.0.1:5030", "::1", ""] {
+        assert!(!loopback_host(host), "{host}");
+    }
 }
 
 #[tokio::test]

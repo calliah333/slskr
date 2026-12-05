@@ -103,12 +103,6 @@ pub struct Directory {
     pub files: Vec<File>,
 }
 
-impl Directory {
-    pub fn file_count(&self) -> usize {
-        self.files.len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

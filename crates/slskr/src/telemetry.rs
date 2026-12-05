@@ -21,7 +21,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use slskr_types::{
     config::MetricsConfig,
     realtime::{Event, Topic},
-    telemetry::CurrentMetrics,
+    telemetry::{CurrentMetrics, DirectionMetrics},
 };
 
 #[derive(Clone)]
@@ -73,121 +73,95 @@ impl TelemetryService {
     }
 }
 
-struct Metric {
-    name: &'static str,
-    help: &'static str,
-    kind: &'static str,
-    value: f64,
-}
+/// A transfer metric family: kind, name after the direction, help (`{}` is the direction)
+/// and value.
+type Family = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn(&DirectionMetrics) -> f64,
+);
 
-fn transfer_metrics(current: &CurrentMetrics) -> impl Iterator<Item = Metric> {
-    macro_rules! families {
-        ($(($kind:literal, $suffix:literal, $before:literal, $after:literal, $group:ident.$field:ident)),+ $(,)?) => {{
-            [
-                $(Metric {
-                    name: concat!("slskr_transfers_downloads_", $suffix),
-                    help: concat!($before, "downloads", $after),
-                    kind: $kind,
-                    value: current.downloads.$group.$field as f64,
-                },)+
-                $(Metric {
-                    name: concat!("slskr_transfers_uploads_", $suffix),
-                    help: concat!($before, "uploads", $after),
-                    kind: $kind,
-                    value: current.uploads.$group.$field as f64,
-                },)+
-            ].into_iter()
-        }};
-    }
-    families![
-        (
-            "gauge",
-            "in_progress_files_current",
-            "Current number of in-progress ",
-            "",
-            in_progress.files
-        ),
-        (
-            "gauge",
-            "in_progress_users_current",
-            "Current number of unique users with in-progress ",
-            "",
-            in_progress.users
-        ),
-        (
-            "gauge",
-            "in_progress_speed_average_current",
-            "Current average speed, in bytes per second, of in-progress ",
-            "",
-            in_progress.average_speed
-        ),
-        (
-            "gauge",
-            "in_progress_speed_total_current",
-            "Current total speed, in bytes per second, of in-progress ",
-            "",
-            in_progress.total_speed
-        ),
-        (
-            "gauge",
-            "queued_files_current",
-            "Current number of queued ",
-            "",
-            queued.files
-        ),
-        (
-            "gauge",
-            "queued_users_current",
-            "Current number of unique users with queued ",
-            "",
-            queued.users
-        ),
-        (
-            "gauge",
-            "queued_bytes_current",
-            "Current total size, in bytes, of queued ",
-            "",
-            queued.bytes
-        ),
-        (
-            "counter",
-            "completed_succeeded",
-            "Total number of ",
-            " that completed successfully",
-            completed.succeeded
-        ),
-        (
-            "counter",
-            "completed_failed",
-            "Total number of ",
-            " that failed",
-            completed.failed
-        ),
-        (
-            "counter",
-            "completed_bytes",
-            "Total number of bytes transferred by successfully completed ",
-            "",
-            completed.bytes
-        ),
-    ]
-}
+const FAMILIES: [Family; 10] = [
+    (
+        "gauge",
+        "in_progress_files_current",
+        "Current number of in-progress {}",
+        |m| m.in_progress.files as f64,
+    ),
+    (
+        "gauge",
+        "in_progress_users_current",
+        "Current number of unique users with in-progress {}",
+        |m| m.in_progress.users as f64,
+    ),
+    (
+        "gauge",
+        "in_progress_speed_average_current",
+        "Current average speed, in bytes per second, of in-progress {}",
+        |m| m.in_progress.average_speed,
+    ),
+    (
+        "gauge",
+        "in_progress_speed_total_current",
+        "Current total speed, in bytes per second, of in-progress {}",
+        |m| m.in_progress.total_speed,
+    ),
+    (
+        "gauge",
+        "queued_files_current",
+        "Current number of queued {}",
+        |m| m.queued.files as f64,
+    ),
+    (
+        "gauge",
+        "queued_users_current",
+        "Current number of unique users with queued {}",
+        |m| m.queued.users as f64,
+    ),
+    (
+        "gauge",
+        "queued_bytes_current",
+        "Current total size, in bytes, of queued {}",
+        |m| m.queued.bytes as f64,
+    ),
+    (
+        "counter",
+        "completed_succeeded",
+        "Total number of {} that completed successfully",
+        |m| m.completed.succeeded as f64,
+    ),
+    (
+        "counter",
+        "completed_failed",
+        "Total number of {} that failed",
+        |m| m.completed.failed as f64,
+    ),
+    (
+        "counter",
+        "completed_bytes",
+        "Total number of bytes transferred by successfully completed {}",
+        |m| m.completed.bytes as f64,
+    ),
+];
 
 fn render_metrics(current: &CurrentMetrics) -> String {
     let mut text = String::new();
-    for Metric {
-        name,
-        help,
-        kind,
-        value,
-    } in transfer_metrics(current)
-    {
-        let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} {kind}");
-        if value.is_infinite() {
-            let sign = if value.is_sign_negative() { '-' } else { '+' };
-            let _ = writeln!(text, "{name} {sign}Inf");
-        } else {
-            let _ = writeln!(text, "{name} {value}");
+    for (direction, metrics) in [
+        ("downloads", &current.downloads),
+        ("uploads", &current.uploads),
+    ] {
+        for (kind, suffix, help, value) in FAMILIES {
+            let name = format!("slskr_transfers_{direction}_{suffix}");
+            let help = help.replace("{}", direction);
+            let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            let value = value(metrics);
+            if value.is_infinite() {
+                let sign = if value.is_sign_negative() { '-' } else { '+' };
+                let _ = writeln!(text, "{name} {sign}Inf");
+            } else {
+                let _ = writeln!(text, "{name} {value}");
+            }
         }
     }
     text

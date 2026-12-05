@@ -3,60 +3,29 @@ use std::io::{self, SeekFrom};
 use std::time::Duration;
 
 use bytes::Buf;
-use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
 use super::{
-    ActiveTransfer, Connection, Direction, DownloadOutput, Error, Result, State, UploadInput,
+    ActiveTransfer, Connection, Direction, Error, OutputFactory, Result, State, UploadInput,
 };
 use crate::net::rate::{RateLimiter, Reservation};
 
 pub(super) async fn download(
     transfer: &mut ActiveTransfer,
     conn: Connection,
-    output: DownloadOutput,
+    output: OutputFactory,
 ) -> Result<()> {
     let offset = transfer.snapshot.start_offset;
-    match output {
-        DownloadOutput::File(path) => {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(offset == 0)
-                .truncate(offset == 0)
-                .open(path)
-                .await?;
-            let existing = if offset == 0 {
-                0
-            } else {
-                file.metadata().await?.len()
-            };
-            if existing < offset {
-                return Err(Error::TransferStream(format!(
-                    "Download file has {existing} bytes, fewer than the resume offset {offset}"
-                )));
-            }
-            if offset != 0 {
-                file.seek(SeekFrom::Start(offset)).await?;
-            }
-            receive_data(transfer, conn, &mut file).await?;
-            if existing > transfer.snapshot.size {
-                file.set_len(transfer.snapshot.size).await?;
-            }
-            Ok(())
-        }
-        DownloadOutput::Stream(factory) => {
-            let mut output = factory().await?;
-            if offset != 0 && transfer.options.seek_output_stream_automatically {
-                output
-                    .seek(SeekFrom::Start(offset))
-                    .await
-                    .map_err(stream_error)?;
-            }
-            receive_data(transfer, conn, &mut output).await
-        }
+    let mut output = output().await?;
+    if offset != 0 && transfer.options.seek_output_stream_automatically {
+        output
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(stream_error)?;
     }
+    receive_data(transfer, conn, &mut output).await
 }
 
 async fn receive_data(
@@ -132,25 +101,14 @@ pub(super) async fn upload(
         )));
     }
     transfer.snapshot.start_offset = offset;
-    match source {
-        UploadInput::File(path) => {
-            let mut file = File::open(path).await?;
-            if offset != 0 {
-                file.seek(SeekFrom::Start(offset)).await?;
-            }
-            transmit_data(transfer, conn, file).await
-        }
-        UploadInput::Stream { factory, .. } => {
-            let mut input = factory(offset).await?;
-            if offset != 0 && transfer.options.seek_input_stream_automatically {
-                input
-                    .seek(SeekFrom::Start(offset))
-                    .await
-                    .map_err(stream_error)?;
-            }
-            transmit_data(transfer, conn, input).await
-        }
+    let mut input = (source.factory)(offset).await?;
+    if offset != 0 && transfer.options.seek_input_stream_automatically {
+        input
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(stream_error)?;
     }
+    transmit_data(transfer, conn, input).await
 }
 
 async fn transmit_data(

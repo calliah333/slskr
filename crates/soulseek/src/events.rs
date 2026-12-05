@@ -8,9 +8,8 @@ use crate::model::{
     ClientState, DistributedNetworkInfo, PrivateMessage, RoomMessage, RoomTicker, Transfer,
     TransferState, UserData, UserStatistics, UserStatus,
 };
-use crate::options::DiagnosticLevel;
 
-/// One variant per Soulseek.NET `ISoulseekClient` event (plus diagnostics).
+/// One variant per Soulseek.NET `ISoulseekClient` event.
 #[derive(Clone, Debug)]
 pub enum Event {
     /// Browse response data received.
@@ -83,9 +82,4 @@ pub enum Event {
     UserStatisticsChanged(UserStatistics),
     /// Status of a watched user changed.
     UserStatusChanged(UserStatus),
-    /// Diagnostic message at or below the configured minimum level.
-    DiagnosticGenerated {
-        level: DiagnosticLevel,
-        message: String,
-    },
 }

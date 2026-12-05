@@ -166,10 +166,6 @@ impl Server {
     }
 }
 
-fn fast() -> Limits {
-    Limits::default()
-}
-
 async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
@@ -218,7 +214,7 @@ fn state(event: Event) -> slskr_types::application::State {
 
 #[tokio::test]
 async fn subscribe_sends_the_snapshot_then_changes() {
-    let server = Server::start(fast()).await;
+    let server = Server::start(Limits::default()).await;
     server.state.update(|state| state.pending_restart = true);
     let mut client = server.admin().await;
     assert_eq!(server.bus.connection_count(), 1);
@@ -261,7 +257,7 @@ async fn subscribe_sends_the_snapshot_then_changes() {
 
 #[tokio::test]
 async fn transfer_conversation_and_room_topics_send_snapshots_then_changes() {
-    let server = Server::start(fast()).await;
+    let server = Server::start(Limits::default()).await;
     // A read-only key may follow all three.
     let mut client = server.connect(&[("x-api-key", READER_KEY)]).await.unwrap();
     subscribe(&mut client, &["transfers", "conversations", "rooms"]).await;
@@ -297,7 +293,7 @@ async fn transfer_conversation_and_room_topics_send_snapshots_then_changes() {
 
 #[tokio::test]
 async fn logs_require_an_administrator() {
-    let server = Server::start(fast()).await;
+    let server = Server::start(Limits::default()).await;
     let mut admin = server.admin().await;
     subscribe(&mut admin, &["logs"]).await;
     assert_eq!(recv(&mut admin).await, Event::LogBuffer(Vec::new()));
@@ -323,7 +319,7 @@ async fn logs_require_an_administrator() {
 
 #[tokio::test]
 async fn upgrade_is_authenticated_and_same_origin() {
-    let server = Server::start(fast()).await;
+    let server = Server::start(Limits::default()).await;
     let status = |result: Result<Client, ClientError>| match result {
         Err(ClientError::Http(response)) => response.status().as_u16(),
         Ok(_) => 101,
@@ -365,7 +361,11 @@ async fn upgrade_is_authenticated_and_same_origin() {
 
 #[tokio::test]
 async fn slow_consumers_are_closed_without_affecting_others() {
-    let server = Server::start(Limits { queue: 4, ..fast() }).await;
+    let server = Server::start(Limits {
+        queue: 4,
+        ..Limits::default()
+    })
+    .await;
     let mut slow = server.admin().await;
     subscribe(&mut slow, &["logs"]).await;
     recv(&mut slow).await;
@@ -408,7 +408,7 @@ async fn slow_consumers_are_closed_without_affecting_others() {
 
 #[tokio::test]
 async fn state_changes_are_coalesced_and_the_latest_is_delivered() {
-    let server = Server::start(fast()).await;
+    let server = Server::start(Limits::default()).await;
     let mut client = server.admin().await;
     subscribe(&mut client, &["state"]).await;
     assert_eq!(state(recv(&mut client).await).user.statistics.file_count, 0);
@@ -439,7 +439,7 @@ async fn silent_clients_time_out() {
     let server = Server::start(Limits {
         ping_interval: Duration::from_millis(50),
         idle_timeout: Duration::from_millis(200),
-        ..fast()
+        ..Limits::default()
     })
     .await;
     let mut client = server.admin().await;
@@ -463,7 +463,7 @@ async fn silent_clients_time_out() {
 async fn ended_sessions_and_shutdown_close_connections() {
     let server = Server::start(Limits {
         ping_interval: Duration::from_millis(50),
-        ..fast()
+        ..Limits::default()
     })
     .await;
     let mut signed_out = server.admin().await;

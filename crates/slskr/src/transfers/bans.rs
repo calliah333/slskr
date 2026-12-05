@@ -121,18 +121,8 @@ impl TransferService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfers::{new_transfer, store};
+    use crate::transfers::{new_transfer, store, tests::test_service as service};
     use slskr_types::transfers::TransferState;
-
-    async fn service(config: &str) -> (TransferService, crate::app::AppState, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let app = crate::bootstrap::test_app(dir.path(), config, &[])
-            .await
-            .unwrap();
-        let service = app.services.transfers.clone();
-        service.0.ready.send_replace(Some(Ok(())));
-        (service, app, dir)
-    }
 
     fn ended(username: &str, file: &str, state: TransferState) -> slskr_types::transfers::Transfer {
         let mut t = new_transfer(TransferDirection::Upload, username, file.into(), 100, None);

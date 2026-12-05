@@ -1,6 +1,6 @@
 //! Server-related model types (users, rooms, interests, server info).
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// Online presence of a user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -74,7 +74,6 @@ pub struct RoomData {
 pub struct RoomInfo {
     pub name: String,
     pub user_count: u32,
-    pub users: Vec<String>,
 }
 
 impl RoomInfo {
@@ -83,16 +82,6 @@ impl RoomInfo {
         Self {
             name: name.into(),
             user_count,
-            users: Vec::new(),
-        }
-    }
-
-    /// Room info with a user list (count derived).
-    pub fn with_users(name: impl Into<String>, users: Vec<String>) -> Self {
-        Self {
-            name: name.into(),
-            user_count: users.len() as u32,
-            users,
         }
     }
 }
@@ -117,9 +106,6 @@ pub struct RoomTicker {
 /// Server-provided parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerInfo {
-    pub parent_min_speed: Option<u32>,
-    pub parent_speed_ratio: Option<u32>,
-    pub wishlist_interval: Option<Duration>,
     pub is_supporter: Option<bool>,
 }
 
@@ -142,12 +128,4 @@ pub struct RoomMessage {
     pub room: String,
     pub username: String,
     pub message: String,
-}
-
-/// Notification that privileges were granted to a user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrivilegeNotification {
-    /// Notification id to acknowledge, if any.
-    pub id: Option<u32>,
-    pub username: String,
 }

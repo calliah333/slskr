@@ -1,8 +1,7 @@
 //! IPv4/IPv6 address range matching (CIDR, netmask, explicit ranges, single addresses),
 //! accepting the formats of NetTools' `IPAddressRange.Parse` used by slskd.
 
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
 
 /// An inclusive range of addresses of one family.
@@ -62,15 +61,21 @@ impl IpRange {
             let first = parse_addr(first)?;
             let last = last.trim();
 
+            let v4 = |start, end| Self::V4 { start, end };
             return match (first, last.parse::<IpAddr>()) {
-                (IpAddr::V4(a), Ok(IpAddr::V4(b))) => ordered_v4(a.to_bits(), b.to_bits()),
-                (IpAddr::V6(a), Ok(IpAddr::V6(b))) => ordered_v6(a.to_bits(), b.to_bits()),
+                (IpAddr::V4(a), Ok(IpAddr::V4(b))) => ordered(a.to_bits(), b.to_bits(), v4),
+                (IpAddr::V6(a), Ok(IpAddr::V6(b))) => {
+                    ordered(a.to_bits(), b.to_bits(), |start, end| Self::V6 {
+                        start,
+                        end,
+                    })
+                }
                 (IpAddr::V4(a), Err(_)) => {
                     let octet: u8 = last
                         .parse()
                         .map_err(|_| format!("invalid range end '{last}'"))?;
                     let [x, y, z, _] = a.octets();
-                    ordered_v4(a.to_bits(), u32::from_be_bytes([x, y, z, octet]))
+                    ordered(a.to_bits(), u32::from_be_bytes([x, y, z, octet]), v4)
                 }
                 _ => Err(format!("address family mismatch in range '{input}'")),
             };
@@ -120,29 +125,6 @@ impl FromStr for IpRange {
     }
 }
 
-impl fmt::Display for IpRange {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::V4 { start, end } => {
-                write!(
-                    f,
-                    "{}-{}",
-                    Ipv4Addr::from_bits(start),
-                    Ipv4Addr::from_bits(end)
-                )
-            }
-            Self::V6 { start, end } => {
-                write!(
-                    f,
-                    "{}-{}",
-                    Ipv6Addr::from_bits(start),
-                    Ipv6Addr::from_bits(end)
-                )
-            }
-        }
-    }
-}
-
 /// Parses a comma separated list of ranges (slskd's `cidr` option format).
 pub fn parse_ranges(list: &str) -> Result<Vec<IpRange>, String> {
     list.split(',')
@@ -170,18 +152,11 @@ fn mask_prefix(mask: &str) -> Result<u32, String> {
     Ok(m.leading_ones())
 }
 
-fn ordered_v4(start: u32, end: u32) -> Result<IpRange, String> {
+fn ordered<T: Ord>(start: T, end: T, range: impl Fn(T, T) -> IpRange) -> Result<IpRange, String> {
     if start > end {
         return Err("range start is greater than range end".into());
     }
-    Ok(IpRange::V4 { start, end })
-}
-
-fn ordered_v6(start: u128, end: u128) -> Result<IpRange, String> {
-    if start > end {
-        return Err("range start is greater than range end".into());
-    }
-    Ok(IpRange::V6 { start, end })
+    Ok(range(start, end))
 }
 
 #[cfg(test)]

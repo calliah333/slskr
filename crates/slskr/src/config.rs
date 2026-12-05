@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -23,14 +23,11 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use serde_json::Value as JsonValue;
 use slskr_types::{
-    config::{ApiKeyRole, Config, LogLevel, ManagedApiKey, RESERVED_GROUPS},
+    config::{ApiKeyRole, Config, ManagedApiKey, RESERVED_GROUPS},
     settings::{ApiKeyInfo, CreateApiKey, CreatedApiKey, Settings},
 };
-use soulseek::{
-    ClientOptions, ClientOptionsPatch, ConnectionOptions, DiagnosticLevel, ProxyOptions,
-};
+use soulseek::{ClientOptions, ClientOptionsPatch, ConnectionOptions, ProxyOptions};
 use tokio::{io::AsyncWriteExt, sync::watch};
-use tokio_util::sync::CancellationToken;
 use toml::{Table, Value};
 
 use crate::auth::{ApiKey, ApiKeySecret, AuthConfig, Role, parse_ranges, parse_sha256_hex};
@@ -51,8 +48,8 @@ pub struct Overrides {
     pub no_connect: bool,
 }
 
-/// The layers above the configuration file, captured once at startup so reloads are
-/// reproducible.
+/// The layers above the configuration file, captured once at startup so every settings
+/// change builds on the same layers.
 #[derive(Clone, Debug)]
 pub struct Sources {
     data_dir: PathBuf,
@@ -208,7 +205,6 @@ pub enum SettingsError {
 pub struct ConfigStore(Arc<Inner>);
 
 struct Inner {
-    path: PathBuf,
     settings_path: PathBuf,
     sources: Sources,
     startup: Arc<Config>,
@@ -237,38 +233,14 @@ impl ConfigStore {
         let config = sources
             .build_lenient(&mut store, &file)
             .with_context(|| format!("loading {}", path.display()))?;
-        Ok(Self::with_layers(
-            path,
-            settings_path,
-            sources,
-            config,
-            Layers { file, store },
-        ))
-    }
-
-    /// A store whose current and startup configuration is `config`, without file or
-    /// settings store layers.
-    pub fn from_config(path: PathBuf, sources: Sources, config: Config) -> Self {
-        let settings_path = sources.data_dir.join(store::FILE_NAME);
-        Self::with_layers(path, settings_path, sources, config, Layers::default())
-    }
-
-    fn with_layers(
-        path: PathBuf,
-        settings_path: PathBuf,
-        sources: Sources,
-        config: Config,
-        layers: Layers,
-    ) -> Self {
         let startup = Arc::new(config);
-        Self(Arc::new(Inner {
-            path,
+        Ok(Self(Arc::new(Inner {
             settings_path,
             sources,
             sender: watch::channel(startup.clone()).0,
             startup,
-            layers: tokio::sync::Mutex::new(layers),
-        }))
+            layers: tokio::sync::Mutex::new(Layers { file, store }),
+        })))
     }
 
     pub fn get(&self) -> Arc<Config> {
@@ -282,11 +254,6 @@ impl ConfigStore {
     /// The configuration the process started with.
     pub fn startup(&self) -> &Config {
         &self.0.startup
-    }
-
-    /// The configuration file (`slskr.toml`).
-    pub fn path(&self) -> &Path {
-        &self.0.path
     }
 
     /// The settings store (`settings.json`).
@@ -523,10 +490,6 @@ impl ConfigStore {
         self.0.publish(config);
         Ok(view)
     }
-
-    pub(crate) fn watch_file(&self, shutdown: CancellationToken) {
-        tokio::spawn(watch_file(Arc::downgrade(&self.0), shutdown));
-    }
 }
 
 /// Refuses changing `key` when it, a key below it or a key above it is pinned.
@@ -565,22 +528,12 @@ fn known_key(path: &[String]) -> bool {
 
 /// Dotted paths of the non-table values of `table`.
 fn table_leaves(table: &Table) -> Vec<String> {
-    fn walk(table: &Table, prefix: &str, out: &mut Vec<String>) {
-        for (key, value) in table {
-            let path = if prefix.is_empty() {
-                key.clone()
-            } else {
-                format!("{prefix}.{key}")
-            };
-            match value {
-                Value::Table(child) => walk(child, &path, out),
-                _ => out.push(path),
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(table, "", &mut out);
-    out
+    let JsonValue::Object(tree) = serde_json::to_value(table).expect("TOML converts to JSON")
+    else {
+        unreachable!("a table converts to an object")
+    };
+    let leaves = store::leaves(&tree);
+    leaves.into_iter().map(|(path, _)| path.join(".")).collect()
 }
 
 impl Inner {
@@ -594,47 +547,6 @@ impl Inner {
                 true
             }
         });
-    }
-}
-
-async fn watch_file(inner: Weak<Inner>, shutdown: CancellationToken) {
-    let mut observed = None;
-    let mut timer = tokio::time::interval(Duration::from_secs(1));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while shutdown.run_until_cancelled(timer.tick()).await.is_some() {
-        let Some(inner) = inner.upgrade() else { return };
-        let mut layers = inner.layers.lock().await;
-        let next = read_optional(&inner.path)
-            .await
-            .map_err(|e| format!("{e:#}"));
-        if observed.as_ref() == Some(&next) {
-            continue;
-        }
-        let result = match &next {
-            Ok(text) => parse_file(text.as_deref()).and_then(|file| {
-                let mut store = layers.store.clone();
-                let config = inner.sources.build_lenient(&mut store, &file)?;
-                Ok((file, store, config))
-            }),
-            Err(error) => Err(anyhow!("{error}")),
-        }
-        .map_err(|e| format!("{e:#}"));
-        // The first poll only records the file the store was loaded from.
-        let first = observed.is_none();
-        observed = Some(next);
-        match result {
-            Ok((file, store, config)) => {
-                layers.file = file;
-                layers.store = store;
-                inner.publish(config);
-            }
-            Err(error) if first => {
-                tracing::debug!(path = %inner.path.display(), %error, "configuration changed before watch")
-            }
-            Err(error) => {
-                tracing::warn!(path = %inner.path.display(), %error, "configuration reload rejected")
-            }
-        }
     }
 }
 
@@ -1104,15 +1016,6 @@ fn proxy(url: &str) -> Result<Option<ProxyOptions>> {
     Ok(Some(ProxyOptions::new(host, port, credentials)?))
 }
 
-fn diagnostic_level(level: LogLevel) -> DiagnosticLevel {
-    match level {
-        LogLevel::Trace => DiagnosticLevel::Trace,
-        LogLevel::Debug => DiagnosticLevel::Debug,
-        LogLevel::Info => DiagnosticLevel::Info,
-        LogLevel::Warn | LogLevel::Error => DiagnosticLevel::Warning,
-    }
-}
-
 pub(crate) fn client_options(c: &Config) -> Result<ClientOptions> {
     let s = &c.soulseek;
     let connection = ConnectionOptions {
@@ -1144,7 +1047,6 @@ pub(crate) fn client_options(c: &Config) -> Result<ClientOptions> {
         maximum_upload_speed: c.uploads.speed_limit,
         maximum_download_speed: c.downloads.speed_limit,
         auto_acknowledge_private_messages: false,
-        minimum_diagnostic_level: diagnostic_level(c.logging.level),
         server_connection_options: connection.clone().without_inactivity_timeout(),
         peer_connection_options: connection.clone(),
         transfer_connection_options: transfer,
@@ -1181,7 +1083,6 @@ pub(crate) fn client_patch(old: &ClientOptions, c: &Config) -> Result<ClientOpti
         transfer_connection_options: changed!(transfer_connection_options),
         incoming_connection_options: changed!(incoming_connection_options),
         distributed_connection_options: changed!(distributed_connection_options),
-        ..ClientOptionsPatch::default()
     })
 }
 
@@ -1237,6 +1138,7 @@ pub(crate) fn restart_required(startup: &Config, current: &Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::assert_matches;
 
     fn sources(vars: &[(&str, &str)]) -> Result<Sources> {
@@ -1602,7 +1504,7 @@ mod tests {
         fixture.overrides.no_connect = true;
         fixture
             .store_text(
-                &serde_json::json!({"version": 1, "settings": {
+                &json!({"version": 1, "settings": {
                     "uploads": {"slots": 5},
                     "downloads": {"speed_limit": 7},
                     "soulseek": {"description": "store", "connect": true},
@@ -1629,9 +1531,7 @@ mod tests {
         );
         assert!(!settings.pending_restart);
 
-        let pinned = store
-            .patch(serde_json::json!({"downloads": {"speed_limit": 1}}))
-            .await;
+        let pinned = store.patch(json!({"downloads": {"speed_limit": 1}})).await;
         match pinned {
             Err(SettingsError::Pinned(message)) => {
                 assert!(message.contains("downloads.speed_limit"), "{message}");
@@ -1639,16 +1539,13 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match store
-            .patch(serde_json::json!({"soulseek": {"description": "x"}}))
-            .await
-        {
+        match store.patch(json!({"soulseek": {"description": "x"}})).await {
             Err(SettingsError::Pinned(message)) => assert!(message.contains("SLSKR_"), "{message}"),
             other => panic!("{other:?}"),
         }
         // A whole pinned section can not be patched or reset either.
         assert_matches!(
-            store.patch(serde_json::json!({"downloads": null})).await,
+            store.patch(json!({"downloads": null})).await,
             Err(SettingsError::Pinned(_))
         );
         assert_matches!(
@@ -1665,34 +1562,25 @@ mod tests {
         let mut updates = store.subscribe();
 
         for (patch, key) in [
+            (json!({"uploads": {"slots": 0}}), "uploads.slots"),
+            (json!({"uploads": {"slots": "many"}}), "uploads.slots"),
+            (json!({"uploads": {"slotz": 1}}), "uploads.slotz"),
+            (json!({"bogus": null}), "bogus"),
             (
-                serde_json::json!({"uploads": {"slots": 0}}),
-                "uploads.slots",
-            ),
-            (
-                serde_json::json!({"uploads": {"slots": "many"}}),
-                "uploads.slots",
-            ),
-            (
-                serde_json::json!({"uploads": {"slotz": 1}}),
-                "uploads.slotz",
-            ),
-            (serde_json::json!({"bogus": null}), "bogus"),
-            (
-                serde_json::json!({"downloads": {"retry_delay": "1h"}}),
+                json!({"downloads": {"retry_delay": "1h"}}),
                 "downloads.retry_delay",
             ),
-            (serde_json::json!({"web": {"api_keys": []}}), "web.api_keys"),
-            (serde_json::json!({"web": {"password": ""}}), "web.password"),
+            (json!({"web": {"api_keys": []}}), "web.api_keys"),
+            (json!({"web": {"password": ""}}), "web.password"),
         ] {
             let message = invalid(store.patch(patch.clone()).await);
             assert!(message.contains(key), "{patch}: {message}");
         }
-        assert!(store.patch(serde_json::json!([1])).await.is_err());
+        assert!(store.patch(json!([1])).await.is_err());
         assert!(!store.settings_path().exists(), "nothing written on errors");
 
         let settings = store
-            .patch(serde_json::json!({
+            .patch(json!({
                 "uploads": {"slots": 4, "limits": {"daily_files": 9}},
                 "groups": {"friends": {"members": ["alice"], "priority": 1}},
                 "downloads": {"directory": "music"},
@@ -1720,7 +1608,7 @@ mod tests {
         assert_eq!(config.downloads.directory, music.to_string_lossy());
         assert_eq!(
             fixture.store_on_disk(),
-            serde_json::json!({"version": 1, "settings": {
+            json!({"version": 1, "settings": {
                 "uploads": {"slots": 4, "limits": {"daily_files": 9}},
                 "groups": {"friends": {"members": ["alice"], "priority": 1}},
                 "downloads": {"directory": "music"},
@@ -1742,7 +1630,7 @@ mod tests {
 
         // null and DELETE reset keys; whole sections and groups can be reset.
         store
-            .patch(serde_json::json!({"uploads": {"limits": {"daily_files": null}}}))
+            .patch(json!({"uploads": {"limits": {"daily_files": null}}}))
             .await
             .unwrap();
         assert_eq!(store.get().uploads.limits.daily_files, 0);
@@ -1763,7 +1651,7 @@ mod tests {
         assert!(invalid(store.reset("web.password").await).contains("web.auth"));
         assert_eq!(
             fixture.store_on_disk()["settings"],
-            serde_json::json!({"downloads": {"directory": "music"}})
+            json!({"downloads": {"directory": "music"}})
         );
     }
 
@@ -1780,7 +1668,7 @@ mod tests {
         // the rest is kept.
         fixture
             .store_text(
-                &serde_json::json!({"version": 1, "unknown": true, "settings": {
+                &json!({"version": 1, "unknown": true, "settings": {
                     "uploads": {"slots": 0, "speed_limit": 50},
                     "downloads": {"retry_delay": "10m", "resume": false},
                     "future": {"key": 1},
@@ -1798,12 +1686,12 @@ mod tests {
         assert_eq!(config.web.listen.port(), 5031);
         // Later writes keep only the usable entries.
         store
-            .patch(serde_json::json!({"uploads": {"speed_limit": 60}}))
+            .patch(json!({"uploads": {"speed_limit": 60}}))
             .await
             .unwrap();
         assert_eq!(
             fixture.store_on_disk()["settings"],
-            serde_json::json!({"uploads": {"speed_limit": 60}, "downloads": {"resume": false}})
+            json!({"uploads": {"speed_limit": 60}, "downloads": {"resume": false}})
         );
 
         // The file stays strict.
@@ -1819,7 +1707,7 @@ mod tests {
         assert_eq!(store.settings().await.secrets_set, ["metrics.password"]);
 
         let settings = store
-            .patch(serde_json::json!({
+            .patch(json!({
                 "web": {"password": "ui-password"},
                 "soulseek": {"username": "peer", "password": "slsk-secret"},
             }))
@@ -1842,15 +1730,13 @@ mod tests {
 
         // An absent secret is unchanged.
         store
-            .patch(serde_json::json!({"soulseek": {"description": "hi"}}))
+            .patch(json!({"soulseek": {"description": "hi"}}))
             .await
             .unwrap();
         assert_eq!(store.get().web.password_hash, hash);
         assert_eq!(store.get().soulseek.password, "slsk-secret");
         assert_matches!(
-            store
-                .patch(serde_json::json!({"metrics": {"password": "x"}}))
-                .await,
+            store.patch(json!({"metrics": {"password": "x"}})).await,
             Err(SettingsError::Pinned(_))
         );
 
@@ -1860,9 +1746,7 @@ mod tests {
         assert_eq!(store.get().web.password, "file-password");
         assert_eq!(store.get().web.password_hash, "");
         assert_matches!(
-            store
-                .patch(serde_json::json!({"web": {"password": "again"}}))
-                .await,
+            store.patch(json!({"web": {"password": "again"}})).await,
             Err(SettingsError::Pinned(_))
         );
     }
@@ -1874,7 +1758,7 @@ mod tests {
         fixture.file("[web]\nusername = \"admin\"\n");
         let store = fixture.load().await.unwrap();
         store
-            .patch(serde_json::json!({"web": {"password": "first"}}))
+            .patch(json!({"web": {"password": "first"}}))
             .await
             .unwrap();
         let auth = Auth::new(
@@ -1894,14 +1778,14 @@ mod tests {
 
         // Unrelated changes keep the session.
         store
-            .patch(serde_json::json!({"uploads": {"speed_limit": 1}}))
+            .patch(json!({"uploads": {"speed_limit": 1}}))
             .await
             .unwrap();
         auth.update(&auth_config(&store.get()));
         assert!(auth.session_principal(&headers).is_some());
 
         store
-            .patch(serde_json::json!({"web": {"password": "second"}}))
+            .patch(json!({"web": {"password": "second"}}))
             .await
             .unwrap();
         auth.update(&auth_config(&store.get()));
@@ -2012,30 +1896,5 @@ mod tests {
         );
         auth.update(&auth_config(&store.get()));
         assert!(auth.authenticate_api_key(&created.key, local).is_err());
-    }
-
-    #[tokio::test]
-    async fn file_reload_keeps_the_store_layer() {
-        let fixture = Fixture::new();
-        let store = fixture.load().await.unwrap();
-        store
-            .patch(serde_json::json!({"uploads": {"speed_limit": 3}}))
-            .await
-            .unwrap();
-        let shutdown = CancellationToken::new();
-        store.watch_file(shutdown.clone());
-        let mut updates = store.subscribe();
-        updates.borrow_and_update();
-        tokio::time::sleep(Duration::from_millis(1_100)).await;
-        fixture.file("[downloads]\nspeed_limit = 2\n");
-        tokio::time::timeout(Duration::from_secs(5), updates.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let config = store.get();
-        assert_eq!(config.downloads.speed_limit, 2);
-        assert_eq!(config.uploads.speed_limit, 3);
-        assert_eq!(store.settings().await.pinned, ["downloads.speed_limit"]);
-        shutdown.cancel();
     }
 }

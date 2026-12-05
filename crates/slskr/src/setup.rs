@@ -42,13 +42,13 @@ use slskr_types::{
         SETUP_CODE_HEADER, SETUP_REQUIRED, SetupRequest, SetupStatus,
     },
 };
-use soulseek::{ClientOptions, ClientState, DiagnosticLevel, SoulseekClient};
+use soulseek::{ClientOptions, ClientState, SoulseekClient};
 
 use crate::{
     app::AppState,
     auth::{self, AuthMethod, Policy, Principal, Role, limit::FailureLimiter},
     config::{self, store},
-    core_api::settings_error,
+    core_api::applied,
     http::{ApiError, ApiResult, Json, Query, Routes, error_response, optional_json},
 };
 
@@ -305,8 +305,7 @@ impl Caller {
     }
 
     fn cross_site(&self) -> bool {
-        auth::needs_origin_check(&self.method, &self.headers)
-            && !auth::same_origin(&self.headers, &self.uri)
+        auth::cross_site(&self.method, &self.headers, &self.uri)
     }
 
     fn header_code(&self) -> Option<&str> {
@@ -471,12 +470,8 @@ async fn complete(
         &request,
         &shares,
     );
-    app.options
-        .patch(Value::Object(patch))
-        .await
-        .map_err(settings_error)?;
+    applied(&app, app.options.patch(Value::Object(patch)).await)?;
     let config = app.options.get();
-    app.auth.update(&config::auth_config(&config));
     sync(&app);
 
     let principal = Principal {
@@ -707,7 +702,7 @@ async fn test_login(
     Ok(Json(result))
 }
 
-/// Client options for a login test: no listener, no distributed network, no diagnostics.
+/// Client options for a login test: no listener, no distributed network.
 fn login_test_options(options: ClientOptions) -> ClientOptions {
     ClientOptions {
         enable_listener: false,
@@ -715,7 +710,6 @@ fn login_test_options(options: ClientOptions) -> ClientOptions {
         enable_distributed_network: false,
         accept_distributed_children: false,
         distributed_child_limit: 0,
-        minimum_diagnostic_level: DiagnosticLevel::None,
         ..options
     }
 }

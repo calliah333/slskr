@@ -84,14 +84,6 @@ impl EventService {
         let event = Event::new(Uuid::new_v4().to_string(), Timestamp::now(), data);
         let _ = self.0.writer.send(event);
     }
-
-    /// Newest first; unreadable rows are skipped.
-    async fn page(&self, offset: u32, limit: u32) -> anyhow::Result<(Vec<Event>, i64)> {
-        self.0
-            .database
-            .call(move |conn| page(conn, offset, limit))
-            .await
-    }
 }
 
 /// Persists queued events in order and prunes the history periodically.
@@ -155,6 +147,7 @@ fn prune(conn: &Connection, now: Timestamp) -> rusqlite::Result<usize> {
     Ok(expired + excess)
 }
 
+/// Newest first; unreadable rows are skipped.
 fn page(conn: &Connection, offset: u32, limit: u32) -> rusqlite::Result<(Vec<Event>, i64)> {
     let count: i64 = conn
         .prepare_cached("SELECT COUNT(*) FROM events")?
@@ -192,12 +185,13 @@ pub fn routes() -> Routes {
 async fn history(
     _auth: Authenticated,
     State(state): State<AppState>,
-    Query(page): Query<Page>,
+    Query(Page { offset, limit }): Query<Page>,
 ) -> ApiResult<([(HeaderName, HeaderValue); 1], Json<Vec<Event>>)> {
-    if page.limit == 0 {
+    if limit == 0 {
         return Err(ApiError::bad_request("limit must be greater than zero"));
     }
-    let (events, count) = state.services.events.page(page.offset, page.limit).await?;
+    let database = &state.services.events.0.database;
+    let (events, count) = database.call(move |conn| page(conn, offset, limit)).await?;
     Ok(([(TOTAL_COUNT, HeaderValue::from(count))], Json(events)))
 }
 

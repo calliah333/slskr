@@ -38,6 +38,12 @@ const MIGRATIONS: &[&str] = &[
 
 const HISTORY_LIMIT: usize = 100;
 
+/// Stores an incoming message; a replay of a stored one resets it to unacknowledged.
+const RECEIVE: &str = "INSERT INTO private_messages(username,id,timestamp,direction,message,is_acknowledged,was_replayed)
+     VALUES (?1,?2,?3,'In',?4,0,?5)
+     ON CONFLICT(username,id,timestamp) DO UPDATE
+     SET is_acknowledged=0, was_replayed=excluded.was_replayed, revision=revision+1";
+
 #[derive(Clone)]
 pub struct ConversationService {
     db: Database,
@@ -66,13 +72,11 @@ impl ConversationService {
     pub(crate) async fn snapshot(&self) -> (u64, Vec<Conversation>) {
         // Changes are published after their commit: read the number first.
         let seq = self.bus.seq();
-        match self.list(false, false).await {
-            Ok(list) => (seq, list),
-            Err(error) => {
-                tracing::warn!(%error, "could not list conversations");
-                (seq, Vec::new())
-            }
-        }
+        let list = self.list(false, false).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not list conversations");
+            Vec::new()
+        });
+        (seq, list)
     }
 
     pub fn start(&self, app: AppState) {
@@ -104,29 +108,36 @@ impl ConversationService {
 
     async fn receive(&self, message: soulseek::PrivateMessage) -> anyhow::Result<()> {
         let bus = self.bus.clone();
-        let message = self.db.call(move |db| {
-            let record = PrivateMessage {
-                timestamp: Timestamp::try_from(message.timestamp).unwrap_or_else(|_| Timestamp::now()),
-                id: message.id as i32,
-                username: message.username,
-                direction: MessageDirection::In,
-                message: message.message,
-                is_acknowledged: false,
-                is_replayed: message.replayed,
-            };
-            let tx = db.transaction()?;
-            activate(&tx, &record.username)?;
-            tx.execute(
-                "INSERT INTO private_messages(username,id,timestamp,direction,message,is_acknowledged,was_replayed)
-                 VALUES (?1,?2,?3,'In',?4,0,?5)
-                 ON CONFLICT(username,id,timestamp) DO UPDATE
-                 SET is_acknowledged=0, was_replayed=excluded.was_replayed, revision=revision+1",
-                params![record.username, record.id, crate::db::rfc3339_text(record.timestamp), record.message, record.is_replayed],
-            )?;
-            tx.commit()?;
-            publish_message(&bus, db, &record);
-            Ok(record)
-        }).await?;
+        let message = self
+            .db
+            .call(move |db| {
+                let record = PrivateMessage {
+                    timestamp: Timestamp::try_from(message.timestamp)
+                        .unwrap_or_else(|_| Timestamp::now()),
+                    id: message.id as i32,
+                    username: message.username,
+                    direction: MessageDirection::In,
+                    message: message.message,
+                    is_acknowledged: false,
+                    is_replayed: message.replayed,
+                };
+                let tx = db.transaction()?;
+                activate(&tx, &record.username)?;
+                tx.execute(
+                    RECEIVE,
+                    params![
+                        record.username,
+                        record.id,
+                        crate::db::rfc3339_text(record.timestamp),
+                        record.message,
+                        record.is_replayed
+                    ],
+                )?;
+                tx.commit()?;
+                publish_message(&bus, db, &record);
+                Ok(record)
+            })
+            .await?;
         self.events
             .raise(EventData::PrivateMessageReceived(message));
         Ok(())
@@ -333,11 +344,10 @@ fn exists(db: &Connection, username: &str, active_only: bool) -> rusqlite::Resul
 }
 
 fn read_conversation(row: &Row<'_>) -> rusqlite::Result<Conversation> {
-    let count = row.get::<_, u32>(2)?;
     Ok(Conversation {
         username: row.get(0)?,
         is_active: row.get(1)?,
-        unacknowledged_count: count,
+        unacknowledged_count: row.get(2)?,
         messages: None,
     })
 }
@@ -396,36 +406,24 @@ fn unacknowledged_messages(
     username: &str,
     id: Option<i32>,
 ) -> rusqlite::Result<Option<Vec<(i64, i32, i64)>>> {
-    let (known, sql) = match id {
-        Some(id) => (
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM private_messages WHERE username = ?1 AND id = ?2)",
-                params![username, id],
-                |row| row.get(0),
-            )?,
-            "SELECT rowid, id, revision FROM private_messages
-             WHERE username = ?1 AND id = ?2 AND is_acknowledged = 0",
-        ),
-        None => (
-            exists(db, username, false)?,
-            "SELECT rowid, id, revision FROM private_messages
-             WHERE username = ?1 AND is_acknowledged = 0",
-        ),
+    let known = match id {
+        Some(id) => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_messages WHERE username = ?1 AND id = ?2)",
+            params![username, id],
+            |row| row.get(0),
+        )?,
+        None => exists(db, username, false)?,
     };
     if !known {
         return Ok(None);
     }
-    let mut stmt = db.prepare_cached(sql)?;
-    let mut rows = if let Some(id) = id {
-        stmt.query(params![username, id])?
-    } else {
-        stmt.query([username])?
-    };
-    let mut messages = Vec::new();
-    while let Some(row) = rows.next()? {
-        messages.push((row.get(0)?, row.get(1)?, row.get(2)?));
-    }
-    Ok(Some(messages))
+    db.prepare_cached(
+        "SELECT rowid, id, revision FROM private_messages
+         WHERE username = ?1 AND (?2 IS NULL OR id = ?2) AND is_acknowledged = 0",
+    )?
+    .query_map(params![username, id], |row| row.try_into())?
+    .collect::<rusqlite::Result<_>>()
+    .map(Some)
 }
 
 /// Marks the selected rows acknowledged, skipping any a replay reset after selection.
@@ -471,17 +469,13 @@ struct ListQuery {
 }
 
 #[derive(Deserialize)]
-#[serde(default)]
 struct GetQuery {
+    #[serde(default = "yes")]
     include_messages: bool,
 }
 
-impl Default for GetQuery {
-    fn default() -> Self {
-        Self {
-            include_messages: true,
-        }
-    }
+fn yes() -> bool {
+    true
 }
 
 #[derive(Default, Deserialize)]
@@ -618,11 +612,8 @@ mod tests {
             activate(db, "alice")?;
             let upsert = |db: &Connection| {
                 db.execute(
-                    "INSERT INTO private_messages(username,id,timestamp,direction,message,is_acknowledged,was_replayed)
-                     VALUES ('alice',7,'2026-01-01T00:00:00+00:00','In','hi',0,1)
-                     ON CONFLICT(username,id,timestamp) DO UPDATE
-                     SET is_acknowledged=0, was_replayed=excluded.was_replayed, revision=revision+1",
-                    [],
+                    RECEIVE,
+                    params!["alice", 7, "2026-01-01T00:00:00+00:00", "hi", true],
                 )
             };
             upsert(db)?;
@@ -630,17 +621,26 @@ mod tests {
             // The server replays the message while the ACK is in flight.
             upsert(db)?;
             mark_acknowledged(db, &selected)?;
-            assert_eq!(unacknowledged_messages(db, "alice", None)?.unwrap().len(), 1);
+            assert_eq!(
+                unacknowledged_messages(db, "alice", None)?.unwrap().len(),
+                1
+            );
             deactivate(db, "alice")?;
             assert!(exists(db, "alice", true)?);
 
             let selected = unacknowledged_messages(db, "alice", None)?.unwrap();
             mark_acknowledged(db, &selected)?;
-            assert!(unacknowledged_messages(db, "alice", None)?.unwrap().is_empty());
+            assert!(
+                unacknowledged_messages(db, "alice", None)?
+                    .unwrap()
+                    .is_empty()
+            );
             deactivate(db, "alice")?;
             assert!(!exists(db, "alice", true)?);
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

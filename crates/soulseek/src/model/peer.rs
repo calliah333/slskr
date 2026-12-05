@@ -41,13 +41,3 @@ pub struct BrowseResponse {
     pub directories: Vec<Directory>,
     pub locked_directories: Vec<Directory>,
 }
-
-impl BrowseResponse {
-    pub fn directory_count(&self) -> usize {
-        self.directories.len()
-    }
-
-    pub fn locked_directory_count(&self) -> usize {
-        self.locked_directories.len()
-    }
-}

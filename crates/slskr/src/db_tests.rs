@@ -1,5 +1,13 @@
 use super::Database;
+use rusqlite::types::FromSql;
 use std::path::Path;
+
+/// The first column of the first row `sql` (a query or a pragma) returns.
+async fn value<T: FromSql + Send + 'static>(db: &Database, sql: &'static str) -> T {
+    db.call(move |connection| connection.query_row(sql, [], |row| row.get(0)))
+        .await
+        .unwrap()
+}
 
 #[tokio::test]
 async fn failed_migration_rolls_back_schema_and_version() {
@@ -8,22 +16,9 @@ async fn failed_migration_rolls_back_schema_and_version() {
     assert!(Database::open(&path, &["CREATE TABLE retained (id INTEGER); INVALID SQL;"]).is_err());
 
     let db = Database::open(&path, &[]).unwrap();
-    let table_count: i64 = db
-        .call(|connection| {
-            connection.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'retained'",
-                [],
-                |row| row.get(0),
-            )
-        })
-        .await
-        .unwrap();
-    assert_eq!(table_count, 0);
-    let version: i64 = db
-        .call(|connection| connection.pragma_query_value(None, "user_version", |row| row.get(0)))
-        .await
-        .unwrap();
-    assert_eq!(version, 0);
+    let tables = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'retained'";
+    assert_eq!(value::<i64>(&db, tables).await, 0);
+    assert_eq!(value::<i64>(&db, "PRAGMA user_version").await, 0);
 }
 
 #[tokio::test]
@@ -42,30 +37,14 @@ async fn file_databases_use_write_ahead_logging() {
 
     for _ in 0..2 {
         let db = Database::open(&path, &migrations).unwrap();
-        let (mode, synchronous, busy_timeout, foreign_keys, value) = db
-            .call(|connection| {
-                let pragma = |name: &str| {
-                    connection.pragma_query_value(None, name, |row| row.get::<_, i64>(0))
-                };
-                Ok((
-                    connection
-                        .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?,
-                    pragma("synchronous")?,
-                    pragma("busy_timeout")?,
-                    pragma("foreign_keys")?,
-                    connection.query_row("SELECT sum(value) FROM item", [], |row| {
-                        row.get::<_, i64>(0)
-                    })?,
-                ))
-            })
-            .await
-            .unwrap();
+        let mode: String = value(&db, "PRAGMA journal_mode").await;
         assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let synchronous: i64 = value(&db, "PRAGMA synchronous").await;
         assert_eq!(synchronous, 1, "synchronous = NORMAL");
-        assert_eq!(busy_timeout, 5_000);
-        assert_eq!(foreign_keys, 1);
+        assert_eq!(value::<i64>(&db, "PRAGMA busy_timeout").await, 5_000);
+        assert_eq!(value::<i64>(&db, "PRAGMA foreign_keys").await, 1);
         // The pending migration ran once, after switching to WAL.
-        assert_eq!(value, 3);
+        assert_eq!(value::<i64>(&db, "SELECT sum(value) FROM item").await, 3);
     }
 }
 
@@ -76,19 +55,11 @@ async fn migration_versions_apply_once() {
         &["CREATE TABLE item (value INTEGER);"],
     )
     .unwrap();
-    let mode: String = db
-        .call(|connection| connection.pragma_query_value(None, "journal_mode", |row| row.get(0)))
-        .await
-        .unwrap();
-    assert_eq!(mode, "memory");
+    assert_eq!(value::<String>(&db, "PRAGMA journal_mode").await, "memory");
     db.call(|connection| connection.execute("INSERT INTO item VALUES (7)", []))
         .await
         .unwrap();
-    let value: i64 = db
-        .call(|connection| connection.query_row("SELECT value FROM item", [], |row| row.get(0)))
-        .await
-        .unwrap();
-    assert_eq!(value, 7);
+    assert_eq!(value::<i64>(&db, "SELECT value FROM item").await, 7);
 }
 
 #[tokio::test]
@@ -100,12 +71,7 @@ async fn reader_sees_commits_without_waiting_for_the_writer() {
     )
     .unwrap();
     let reader = db.reader().unwrap();
-    async fn count(db: &Database) -> anyhow::Result<i64> {
-        db.call(|connection| {
-            connection.query_row("SELECT count(*) FROM item", [], |row| row.get(0))
-        })
-        .await
-    }
+    let count = "SELECT count(*) FROM item";
 
     // The writer holds its connection inside an open transaction until released.
     let (release, held) = std::sync::mpsc::channel::<()>();
@@ -124,14 +90,16 @@ async fn reader_sees_commits_without_waiting_for_the_writer() {
         }
     });
     writing.await.unwrap();
-    let during = tokio::time::timeout(std::time::Duration::from_secs(5), count(&reader))
-        .await
-        .expect("the reader waited for the writer")
-        .unwrap();
+    let during = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        value::<i64>(&reader, count),
+    )
+    .await
+    .expect("the reader waited for the writer");
     assert_eq!(during, 1, "uncommitted rows are not visible");
     release.send(()).unwrap();
     writer.await.unwrap().unwrap();
-    assert_eq!(count(&reader).await.unwrap(), 2);
+    assert_eq!(value::<i64>(&reader, count).await, 2);
 
     let write = reader
         .call(|connection| connection.execute("INSERT INTO item VALUES (3)", []))
@@ -151,11 +119,7 @@ async fn in_memory_reader_is_the_same_database() {
         .call(|connection| connection.execute("INSERT INTO item VALUES (1)", []))
         .await
         .unwrap();
-    let count: i64 = db
-        .call(|connection| connection.query_row("SELECT count(*) FROM item", [], |row| row.get(0)))
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(value::<i64>(&db, "SELECT count(*) FROM item").await, 1);
 }
 
 #[tokio::test]
@@ -173,33 +137,18 @@ async fn existing_files_switch_to_incremental_vacuum_and_return_free_pages() {
         )
         .unwrap();
     let db = Database::open(&path, &["CREATE TABLE item (value BLOB);"]).unwrap();
-    let pragma = |name: &'static str| {
-        let db = db.clone();
-        async move {
-            db.call(move |connection| {
-                connection.pragma_query_value(None, name, |row| row.get::<_, i64>(0))
-            })
-            .await
-            .unwrap()
-        }
-    };
-    assert_eq!(pragma("auto_vacuum").await, 2);
-    assert_eq!(
-        db.call(|connection| connection
-            .query_row("SELECT count(*) FROM item", [], |row| row.get::<_, i64>(0)))
-            .await
-            .unwrap(),
-        1000,
-        "VACUUM keeps the rows"
-    );
+    let pragma = |sql| value::<i64>(&db, sql);
+    assert_eq!(pragma("PRAGMA auto_vacuum").await, 2);
+    let rows = pragma("SELECT count(*) FROM item").await;
+    assert_eq!(rows, 1000, "VACUUM keeps the rows");
 
     db.call(|connection| connection.execute("DELETE FROM item", []))
         .await
         .unwrap();
-    assert!(pragma("freelist_count").await > 900);
+    assert!(pragma("PRAGMA freelist_count").await > 900);
     db.maintain_now().await.unwrap();
-    assert_eq!(pragma("freelist_count").await, 0);
-    assert!(pragma("page_count").await < 50);
+    assert_eq!(pragma("PRAGMA freelist_count").await, 0);
+    assert!(pragma("PRAGMA page_count").await < 50);
 }
 
 #[tokio::test]
@@ -219,12 +168,9 @@ async fn opening_returns_pages_freed_before_a_restart() {
     .unwrap();
     drop(db);
     let db = Database::open(&path, &migrations).unwrap();
-    let free: i64 = db
-        .call(|connection| connection.pragma_query_value(None, "freelist_count", |row| row.get(0)))
-        .await
-        .unwrap();
     assert_eq!(
-        free, 0,
+        value::<i64>(&db, "PRAGMA freelist_count").await,
+        0,
         "the restart did not wait out the maintenance interval"
     );
 }

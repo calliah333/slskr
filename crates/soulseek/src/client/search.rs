@@ -1,6 +1,6 @@
 //! Outgoing search lifetimes and incoming search responses.
 
-use crate::sync::{Locked as _, Shared as _};
+use crate::sync::Locked as _;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::model::{
     Search, SearchQuery, SearchResponse, SearchScope, SearchScopeType, SearchState,
 };
-use crate::options::SearchOptions;
+use crate::options::{MAXIMUM_CONCURRENT_SEARCHES, SearchOptions};
 use crate::protocol::server::{
     RoomSearchRequest, SearchRequest, UserSearchRequest, WishlistSearchRequest,
 };
@@ -163,14 +163,12 @@ impl SearchManager {
         let username = username.into();
         let query = query.into();
         let inner = client.inner();
-        let deduplicate = inner.options.reading().deduplicate_search_requests;
         let disconnected = {
             let mut session = self.session();
             if !inner.state().is_logged_in()
-                || (deduplicate
-                    && session
-                        .recent_requests
-                        .is_duplicate(&username, token, &query))
+                || session
+                    .recent_requests
+                    .is_duplicate(&username, token, &query)
             {
                 return;
             }
@@ -214,7 +212,7 @@ impl SoulseekClient {
     /// The query must contain at least one term of two or more characters
     /// ([`Error::Argument`]); an invalid
     /// scope → [`Error::Argument`]. At most
-    /// [`crate::options::ClientOptions::maximum_concurrent_searches`] run at once; others wait in
+    /// two run at once; others wait in
     /// state `QUEUED`. States raised via
     /// [`SearchOptions::state_changed`]: `REQUESTED` → `IN_PROGRESS` →
     /// `COMPLETED |` one of `TIMED_OUT` (no accepted response for `search_timeout`),
@@ -262,11 +260,7 @@ impl SoulseekClient {
             _ = cancel.cancelled() => Err(Error::Cancelled),
             _ = registration.disconnected.cancelled() => Err(search_disconnected()),
             result = async {
-                let slots = manager.slots.get_or_init(|| {
-                    let limit = inner.options.reading()
-                        .maximum_concurrent_searches;
-                    Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS))
-                });
+                let slots = manager.slots.get_or_init(|| Semaphore::new(MAXIMUM_CONCURRENT_SEARCHES));
                 let _permit = if let Ok(permit) = slots.try_acquire() {
                     permit
                 } else {

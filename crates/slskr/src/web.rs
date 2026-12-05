@@ -78,7 +78,7 @@ impl Asset {
     fn from_bytes(path: &str, body: Bytes) -> Self {
         Self {
             content_type: meta::content_type(path),
-            etag: etag(&body),
+            etag: meta::etag(&body),
             immutable: meta::is_hashed(path),
             body,
             br: None,
@@ -144,10 +144,7 @@ fn normalize_base(base: &str) -> String {
 }
 
 async fn serve_index(State(ui): State<WebUi>, headers: HeaderMap) -> Response {
-    match ui.index().await {
-        Some(asset) => respond(&asset, &headers),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    respond(ui.index().await, &headers)
 }
 
 async fn serve_path(
@@ -164,10 +161,7 @@ async fn serve_path(
         None if Path::new(&path).extension().is_none() => ui.index().await,
         None => None,
     };
-    match asset {
-        Some(asset) => respond(&asset, &headers),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
+    respond(asset, &headers)
 }
 
 impl WebUi {
@@ -234,13 +228,11 @@ fn rewrite_index(html: &str, base: &str) -> String {
     )
 }
 
-fn etag(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    // The first 8 bytes as 16 lowercase hex digits.
-    format!("\"{:.16x}\"", Sha256::digest(bytes))
-}
-
-fn respond(asset: &Asset, request: &HeaderMap) -> Response {
+/// The asset (or 304) for `request`, or 404 without one.
+fn respond(asset: Option<Asset>, request: &HeaderMap) -> Response {
+    let Some(asset) = asset else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let (encoding, body) = if let Some(br) = asset.br.as_ref().filter(|_| accepts(request, "br")) {
         (Some("br"), br)
     } else if let Some(gzip) = asset.gzip.as_ref().filter(|_| accepts(request, "gzip")) {

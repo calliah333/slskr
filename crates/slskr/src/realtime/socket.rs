@@ -72,11 +72,9 @@ impl Default for Limits {
     }
 }
 
-/// The `/api/events` endpoint. Cheap to clone.
+/// The `/api/events` endpoint.
 #[derive(Clone)]
-pub struct EventsEndpoint(Arc<Inner>);
-
-struct Inner {
+pub struct EventsEndpoint {
     auth: Auth,
     bus: EventBus,
     snapshots: Arc<dyn Snapshots>,
@@ -106,13 +104,13 @@ impl EventsEndpoint {
         shutdown: CancellationToken,
         limits: Limits,
     ) -> Self {
-        Self(Arc::new(Inner {
+        Self {
             auth,
             bus,
             snapshots,
             shutdown,
             limits,
-        }))
+        }
     }
 
     /// Routes [`PATH`] to this endpoint (the daemon routes it with `bootstrap::api_routes`).
@@ -126,7 +124,7 @@ impl EventsEndpoint {
 
     pub async fn upgrade(self, request: Request) -> Response {
         let (mut parts, _) = request.into_parts();
-        let principal = match self.0.auth.authenticate_request(&parts) {
+        let principal = match self.auth.authenticate_request(&parts) {
             Ok(principal) => principal,
             Err(error) => return error.into_response(),
         };
@@ -147,7 +145,7 @@ impl EventsEndpoint {
 
     async fn run(self, socket: WebSocket, principal: Principal, credentials: Credentials) {
         let (sink, stream) = socket.split();
-        let (queue, outbound) = mpsc::channel(self.0.limits.queue.max(1));
+        let (queue, outbound) = mpsc::channel(self.limits.queue.max(1));
         let (close_tx, close_rx) = oneshot::channel();
         let writer = write(sink, outbound, close_rx);
         tokio::pin!(writer);
@@ -174,15 +172,14 @@ impl EventsEndpoint {
         mut principal: Principal,
         credentials: &Credentials,
     ) -> Close {
-        let inner = &*self.0;
         let mut session = Session {
-            endpoint: inner,
-            connection: inner.bus.connection(),
+            endpoint: self,
+            connection: self.bus.connection(),
             skip: [0; Topic::ALL.len()],
             queue,
         };
-        let mut published = inner.bus.receiver();
-        let period = inner.limits.ping_interval;
+        let mut published = self.bus.receiver();
+        let period = self.limits.ping_interval;
         let mut ping = tokio::time::interval_at(Instant::now() + period, period);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_seen = Instant::now();
@@ -190,7 +187,7 @@ impl EventsEndpoint {
         loop {
             let result = tokio::select! {
                 biased;
-                () = inner.shutdown.cancelled() => Err(Close::Frame(close_code::AWAY, "server shutting down")),
+                () = self.shutdown.cancelled() => Err(Close::Frame(close_code::AWAY, "server shutting down")),
                 frame = stream.next() => {
                     last_seen = Instant::now();
                     match frame {
@@ -206,7 +203,7 @@ impl EventsEndpoint {
                     Err(RecvError::Closed) => Err(Close::Frame(close_code::AWAY, "server shutting down")),
                 },
                 _ = ping.tick() => {
-                    if last_seen.elapsed() >= inner.limits.idle_timeout {
+                    if last_seen.elapsed() >= self.limits.idle_timeout {
                         Err(Close::Frame(CLOSE_TIMEOUT, "no response from client"))
                     } else {
                         session.keep_alive(&mut principal, credentials)
@@ -221,7 +218,7 @@ impl EventsEndpoint {
 }
 
 struct Session<'a> {
-    endpoint: &'a Inner,
+    endpoint: &'a EventsEndpoint,
     connection: super::Connection,
     /// Per topic: events up to this sequence number are in the snapshot already sent.
     skip: [u64; Topic::ALL.len()],
@@ -253,6 +250,14 @@ impl Session<'_> {
         })
     }
 
+    fn forbidden(&self, topic: Topic) -> Result<(), Close> {
+        let message = format!(
+            "the {} topic requires the Administrator role",
+            topic.as_str()
+        );
+        self.error(message, Some(topic))
+    }
+
     fn forward(&self, topic: Topic, seq: u64, frame: Utf8Bytes) -> Result<(), Close> {
         if self.connection.contains(topic) && seq > self.skip[topic.index()] {
             self.send(Message::Text(frame))
@@ -272,13 +277,7 @@ impl Session<'_> {
                 topics.dedup();
                 for topic in topics {
                     if !allowed(principal, topic) {
-                        self.error(
-                            format!(
-                                "the {} topic requires the Administrator role",
-                                topic.as_str()
-                            ),
-                            Some(topic),
-                        )?;
+                        self.forbidden(topic)?;
                         continue;
                     }
                     // Register first so publishers send every change after the snapshot.
@@ -312,13 +311,7 @@ impl Session<'_> {
         for topic in Topic::ALL {
             if self.connection.contains(topic) && !allowed(&current, topic) {
                 self.connection.unsubscribe(topic);
-                self.error(
-                    format!(
-                        "the {} topic requires the Administrator role",
-                        topic.as_str()
-                    ),
-                    Some(topic),
-                )?;
+                self.forbidden(topic)?;
             }
         }
         *principal = current;

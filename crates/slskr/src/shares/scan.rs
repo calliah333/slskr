@@ -521,10 +521,7 @@ mod tests {
         let scan = |alias: &str, previous: Option<&Snapshot>| {
             let seen = AtomicU32::new(0);
             let snapshot = scan_roots(
-                ScanOptions {
-                    directories: vec![format!("[{alias}]{}", root.display())],
-                    filters: Vec::new(),
-                },
+                ScanOptions::shared(vec![format!("[{alias}]{}", root.display())]),
                 previous,
                 &CancellationToken::new(),
                 |count| seen.store(count, Ordering::Relaxed),
@@ -667,17 +664,6 @@ mod tests {
     fn cancelled_scan_does_not_build_an_index() {
         let token = CancellationToken::new();
         token.cancel();
-        assert!(
-            scan_roots(
-                ScanOptions {
-                    directories: Vec::new(),
-                    filters: Vec::new(),
-                },
-                None,
-                &token,
-                |_| {}
-            )
-            .is_err()
-        );
+        assert!(scan_roots(ScanOptions::shared(Vec::new()), None, &token, |_| {}).is_err());
     }
 }

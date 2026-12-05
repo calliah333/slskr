@@ -124,13 +124,7 @@ async fn build(
     options: ConfigStore,
 ) -> Result<AppState> {
     let startup = options.startup();
-    let paths = Paths {
-        config_file,
-        db_dir: data_dir.join("db"),
-        logs_dir: data_dir.join("logs"),
-        web_dir,
-        data_dir,
-    };
+    let paths = Paths::new(data_dir, config_file, web_dir);
     create_dirs(&paths, startup).await?;
     let bus = EventBus::new();
     let logs = logging::init(startup, &paths, bus.clone())?;
@@ -162,17 +156,16 @@ async fn assemble(
     logs: logging::LogBuffer,
 ) -> Result<AppState> {
     let startup = options.startup();
-    let current = options.get();
+    let auth_config = config::auth_config(&options.get());
     let sessions = SessionStore::open(
         &paths.db_dir.join("sessions.db"),
-        current.web.session_ttl,
-        &current.web.username,
-        &auth::credential_secret(&current.web.password, &current.web.password_hash),
+        auth_config.session_ttl,
+        &auth_config.username,
+        &auth_config.credential_secret(),
     )
     .await
     .context("opening sessions database")?;
-    let auth =
-        Auth::new(config::auth_config(&current), sessions).with_url_base(&startup.web.url_base);
+    let auth = Auth::new(auth_config, sessions).with_url_base(&startup.web.url_base);
     let state = StateStore::default();
     let concurrency = startup.search.incoming_concurrency.try_into()?;
     let resolvers = Arc::new(AppResolvers::new(concurrency));
@@ -189,7 +182,7 @@ async fn assemble(
     };
 
     let events = events::EventService::new(&core)?;
-    let users = users::UserService::new(&core)?;
+    let users = users::UserService::new(&core);
     let shares = shares::ShareService::new(&core)?;
     let transfers = transfers::TransferService::new(&core, &events, &users, &shares)?;
     let telemetry = telemetry::TelemetryService::new(&core, &transfers)?;
@@ -264,10 +257,6 @@ pub(crate) fn router(app: &AppState) -> Router {
         .route("/api", any(not_found))
         .route("/api/{*unknown}", any(not_found))
         .layer(RequestDecompressionLayer::new())
-        .layer(axum::middleware::from_fn_with_state(
-            app.clone(),
-            telemetry::reports::cache_response,
-        ))
         .layer(axum::middleware::from_fn(http::json_errors))
         .layer(compression)
         .merge(
@@ -440,13 +429,7 @@ pub(crate) async fn test_app(
     let vars = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
     let sources = Sources::new(data_dir.into(), vars, Overrides::default())?;
     let options = ConfigStore::load(config_file.clone(), sources).await?;
-    let paths = Paths {
-        config_file,
-        db_dir: data_dir.join("db"),
-        logs_dir: data_dir.join("logs"),
-        web_dir: None,
-        data_dir: data_dir.into(),
-    };
+    let paths = Paths::new(data_dir.into(), config_file, None);
     create_dirs(&paths, options.startup()).await?;
     let bus = EventBus::new();
     let logs = logging::LogBuffer::new(bus.clone());

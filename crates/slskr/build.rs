@@ -71,7 +71,7 @@ fn main() {
             code,
             "    Embedded {{ path: {path:?}, content_type: {content_type:?}, etag: {etag:?}, \
              immutable: {immutable}, raw: include_bytes!({raw:?}), br: {br}, gzip: {gzip} }},",
-            etag = etag(&bytes),
+            etag = meta::etag(&bytes),
             immutable = meta::is_hashed(path),
             raw = path_str(source),
             br = include(br.as_deref()),
@@ -109,12 +109,6 @@ fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
             files.push((relative, path));
         }
     }
-}
-
-fn etag(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    // The first 8 bytes as 16 lowercase hex digits.
-    format!("\"{:.16x}\"", Sha256::digest(bytes))
 }
 
 /// The brotli and gzip variants of a file, each kept only when it is enough smaller.

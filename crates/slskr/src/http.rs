@@ -130,24 +130,19 @@ impl IntoResponse for ApiError {
     }
 }
 
-impl From<JsonRejection> for ApiError {
-    fn from(rejection: JsonRejection) -> Self {
-        // 400 malformed JSON, 415 missing JSON content type, 422 wrong shape, 413 too large.
-        Self::Status(rejection.status(), rejection.body_text())
-    }
+/// Extractor rejections keep axum's status (for JSON: 400 malformed, 415 missing JSON
+/// content type, 422 wrong shape, 413 too large) and message.
+macro_rules! rejection_errors {
+    ($($rejection:ty),*) => {$(
+        impl From<$rejection> for ApiError {
+            fn from(rejection: $rejection) -> Self {
+                Self::Status(rejection.status(), rejection.body_text())
+            }
+        }
+    )*};
 }
 
-impl From<PathRejection> for ApiError {
-    fn from(rejection: PathRejection) -> Self {
-        Self::Status(rejection.status(), rejection.body_text())
-    }
-}
-
-impl From<QueryRejection> for ApiError {
-    fn from(rejection: QueryRejection) -> Self {
-        Self::Status(rejection.status(), rejection.body_text())
-    }
-}
+rejection_errors!(JsonRejection, PathRejection, QueryRejection);
 
 /// `axum::Json` whose rejections are [`ApiError`]s.
 #[derive(Debug, Clone, Copy, Default)]

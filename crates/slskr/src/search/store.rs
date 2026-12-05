@@ -144,14 +144,10 @@ pub(super) fn responses_json(db: &Connection, id: &str) -> rusqlite::Result<Opti
     let mut rows = statement.query([id])?;
     let mut json = String::from("[");
     while let Some(row) = rows.next()? {
-        let value = row.get_ref(0)?;
-        let text = value.as_str().map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(error))
-        })?;
         if json.len() > 1 {
             json.push(',');
         }
-        json.push_str(text);
+        json.push_str(row.get_ref(0)?.as_str()?);
     }
     json.push(']');
     Ok(Some(json))
@@ -175,10 +171,6 @@ fn encode(value: &impl Serialize) -> rusqlite::Result<String> {
 }
 
 fn decode<T: DeserializeOwned>(row: &Row<'_>) -> rusqlite::Result<T> {
-    let value = row.get_ref(0)?;
-    let text = value.as_str().map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, value.data_type(), Box::new(error))
-    })?;
-    serde_json::from_str(text)
+    serde_json::from_str(row.get_ref(0)?.as_str()?)
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))
 }

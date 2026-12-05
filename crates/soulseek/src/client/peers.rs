@@ -19,7 +19,7 @@ use crate::model::{BrowseResponse, Directory, UserInfo};
 use crate::net::connection::Connection;
 use crate::net::message_connection::MessageConnection;
 use crate::net::waiter::WaitKey;
-use crate::options::{BrowseOptions, ClientOptions, ConnectionOptions};
+use crate::options::{BrowseOptions, ClientOptions, ConnectionOptions, MESSAGE_TIMEOUT};
 use crate::protocol::init::{PeerInit, PierceFirewall};
 use crate::protocol::peer::{BrowseRequest, FolderContentsRequest, UserInfoRequest};
 use crate::protocol::server::{CannotConnect, ConnectToPeerRequest, ConnectToPeerResponse};
@@ -573,9 +573,10 @@ impl PeerManager {
             _ => return,
         };
         if kind == Kind::File
-            && !client.inner().downloads.reading().values().any(|download| {
-                download.username == response.username && !download.state.is_completed()
-            })
+            && !client
+                .inner()
+                .transfers
+                .has_download_from(&response.username)
         {
             return;
         }
@@ -889,7 +890,7 @@ impl SoulseekClient {
     }
 
     /// Fetches the contents of `directory` shared by `username` (FolderContentsRequest
-    /// with `token`, generated when `None`); waits [`ClientOptions::message_timeout`]
+    /// with `token`, generated when `None`); waits 5 s
     /// for the response keyed by user and token.
     pub async fn get_directory_contents(
         &self,
@@ -902,7 +903,7 @@ impl SoulseekClient {
         require_non_blank(directory, "directory name")?;
         self.inner().ensure_logged_in("get directory contents")?;
         let token = token.unwrap_or_else(|| self.get_next_token());
-        let timeout = self.inner().options.reading().message_timeout;
+        let timeout = MESSAGE_TIMEOUT;
         request(
             self,
             username,
@@ -931,7 +932,7 @@ impl SoulseekClient {
     ) -> Result<UserInfo> {
         require_non_blank(username, "username")?;
         self.inner().ensure_logged_in("retrieve user info")?;
-        let timeout = self.inner().options.reading().message_timeout;
+        let timeout = MESSAGE_TIMEOUT;
         request(
             self,
             username,

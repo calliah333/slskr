@@ -10,49 +10,12 @@ use futures::future::BoxFuture;
 use crate::error::{Error, Result};
 use crate::model::{Search, SearchState, Transfer, TransferState};
 
-/// Severity of diagnostic messages; a message is emitted when its level is at
-/// most [`ClientOptions::minimum_diagnostic_level`] (`None` disables all).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-pub enum DiagnosticLevel {
-    None = 0,
-    Warning = 1,
-    #[default]
-    Info = 2,
-    Debug = 3,
-    Trace = 4,
-}
-
-impl DiagnosticLevel {
-    /// Name as rendered by .NET.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::Warning => "Warning",
-            Self::Info => "Info",
-            Self::Debug => "Debug",
-            Self::Trace => "Trace",
-        }
-    }
-
-    /// Case-insensitive parse of the .NET name.
-    pub fn parse(s: &str) -> Option<Self> {
-        [
-            Self::None,
-            Self::Warning,
-            Self::Info,
-            Self::Debug,
-            Self::Trace,
-        ]
-        .into_iter()
-        .find(|l| l.as_str().eq_ignore_ascii_case(s.trim()))
-    }
-}
-
-impl fmt::Display for DiagnosticLevel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+/// How long server and peer requests wait for their response.
+pub(crate) const MESSAGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Listen backlog of the peer listener.
+pub(crate) const LISTEN_BACKLOG: u32 = 1024;
+/// Maximum number of concurrently executing searches.
+pub(crate) const MAXIMUM_CONCURRENT_SEARCHES: usize = 2;
 
 /// SOCKS5 proxy used for outgoing connections.
 #[derive(Clone, PartialEq, Eq)]
@@ -170,8 +133,6 @@ impl ConnectionOptions {
 /// Incoming-request resolvers are supplied separately via [`crate::Resolvers`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientOptions {
-    /// Minor client version sent at login.
-    pub minor_version: u32,
     /// Whether to accept incoming connections.
     pub enable_listener: bool,
     /// Address the listener binds to.
@@ -179,16 +140,12 @@ pub struct ClientOptions {
     /// Port the listener binds to and that is advertised to the server; `None`
     /// means no port is configured and the listener is not started.
     pub listen_port: Option<u16>,
-    /// Listen backlog.
-    pub listen_backlog: u32,
     /// Whether to participate in the distributed network.
     pub enable_distributed_network: bool,
     /// Whether to accept distributed child connections.
     pub accept_distributed_children: bool,
     /// Maximum number of distributed children.
     pub distributed_child_limit: u32,
-    /// Maximum number of concurrently executing searches.
-    pub maximum_concurrent_searches: usize,
     /// Maximum number of concurrent uploads.
     pub maximum_concurrent_uploads: usize,
     /// Total upload speed limit in KiB/s; 0 = unlimited.
@@ -197,24 +154,8 @@ pub struct ClientOptions {
     pub maximum_concurrent_downloads: usize,
     /// Total download speed limit in KiB/s; 0 = unlimited.
     pub maximum_download_speed: u32,
-    /// Whether duplicate incoming search requests are dropped.
-    pub deduplicate_search_requests: bool,
-    /// Timeout for server and peer responses.
-    pub message_timeout: Duration,
     /// Whether received private messages are acknowledged automatically.
     pub auto_acknowledge_private_messages: bool,
-    /// Whether privilege notifications are acknowledged automatically.
-    pub auto_acknowledge_privilege_notifications: bool,
-    /// Whether private room invitations are accepted.
-    pub accept_private_room_invitations: bool,
-    /// Most verbose diagnostic level emitted as [`crate::Event::DiagnosticGenerated`].
-    pub minimum_diagnostic_level: DiagnosticLevel,
-    /// `None` (the default): [`crate::SoulseekClient::get_next_token`] returns random
-    /// tokens. `Some(n)`: tokens count up from `n` (deterministic tests only). Tokens
-    /// authenticate connections a peer makes back to us (`PierceFirewall`), and search
-    /// tokens are visible to the whole distributed network, so counting up would let
-    /// anyone predict the next solicitation and connect in the real peer's place.
-    pub starting_token: Option<u32>,
     /// Server connection (inactivity timeout is always disabled).
     pub server_connection_options: ConnectionOptions,
     /// Outgoing peer message connections.
@@ -230,27 +171,17 @@ pub struct ClientOptions {
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
-            // Identifies slskr at login; the major version remains the protocol version.
-            minor_version: 8_291_371,
             enable_listener: true,
             listen_ip_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             listen_port: Some(50000),
-            listen_backlog: 1024,
             enable_distributed_network: true,
             accept_distributed_children: true,
             distributed_child_limit: 25,
-            maximum_concurrent_searches: 2,
             maximum_concurrent_uploads: 10,
             maximum_upload_speed: 0,
             maximum_concurrent_downloads: usize::MAX,
             maximum_download_speed: 0,
-            deduplicate_search_requests: true,
-            message_timeout: Duration::from_millis(5000),
             auto_acknowledge_private_messages: true,
-            auto_acknowledge_privilege_notifications: true,
-            accept_private_room_invitations: false,
-            minimum_diagnostic_level: DiagnosticLevel::Info,
-            starting_token: None,
             server_connection_options: ConnectionOptions::default().without_inactivity_timeout(),
             peer_connection_options: ConnectionOptions::default(),
             transfer_connection_options: ConnectionOptions::default(),
@@ -268,22 +199,7 @@ impl ClientOptions {
         {
             return Err(Error::Argument("Must be between 1024 and 65535".into()));
         }
-        if self.listen_backlog < 1 {
-            return Err(Error::Argument(
-                "The listen backlog must be at least 1".into(),
-            ));
-        }
-        if self.maximum_concurrent_searches < 1 {
-            return Err(Error::Argument(
-                "Must be greater than or equal to one".into(),
-            ));
-        }
-        if self.maximum_concurrent_uploads < 1 {
-            return Err(Error::Argument(
-                "Must be greater than or equal to one".into(),
-            ));
-        }
-        if self.maximum_concurrent_downloads < 1 {
+        if self.maximum_concurrent_uploads < 1 || self.maximum_concurrent_downloads < 1 {
             return Err(Error::Argument(
                 "Must be greater than or equal to one".into(),
             ));
@@ -301,18 +217,12 @@ impl ClientOptions {
             };
         }
         apply!(
-            enable_listener,
             listen_ip_address,
-            listen_backlog,
             enable_distributed_network,
             accept_distributed_children,
             distributed_child_limit,
             maximum_upload_speed,
             maximum_download_speed,
-            deduplicate_search_requests,
-            auto_acknowledge_private_messages,
-            auto_acknowledge_privilege_notifications,
-            accept_private_room_invitations,
             peer_connection_options,
             transfer_connection_options,
             incoming_connection_options,
@@ -351,17 +261,11 @@ impl ClientOptions {
     /// Whether applying `patch` changes listener settings (requires a listener restart).
     pub fn listener_changed_by(&self, patch: &ClientOptionsPatch) -> bool {
         patch
-            .enable_listener
-            .is_some_and(|v| v != self.enable_listener)
-            || patch
-                .listen_ip_address
-                .is_some_and(|v| v != self.listen_ip_address)
+            .listen_ip_address
+            .is_some_and(|v| v != self.listen_ip_address)
             || patch
                 .listen_port
                 .is_some_and(|v| Some(v) != self.listen_port)
-            || patch
-                .listen_backlog
-                .is_some_and(|v| v != self.listen_backlog)
             || patch
                 .incoming_connection_options
                 .as_ref()
@@ -372,10 +276,8 @@ impl ClientOptions {
 /// Runtime-changeable subset of [`ClientOptions`] (Soulseek.NET `SoulseekClientOptionsPatch`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ClientOptionsPatch {
-    pub enable_listener: Option<bool>,
     pub listen_ip_address: Option<IpAddr>,
     pub listen_port: Option<u16>,
-    pub listen_backlog: Option<u32>,
     pub enable_distributed_network: Option<bool>,
     pub accept_distributed_children: Option<bool>,
     pub distributed_child_limit: Option<u32>,
@@ -383,10 +285,6 @@ pub struct ClientOptionsPatch {
     pub maximum_upload_speed: Option<u32>,
     /// KiB/s; 0 = unlimited.
     pub maximum_download_speed: Option<u32>,
-    pub deduplicate_search_requests: Option<bool>,
-    pub auto_acknowledge_private_messages: Option<bool>,
-    pub auto_acknowledge_privilege_notifications: Option<bool>,
-    pub accept_private_room_invitations: Option<bool>,
     pub server_connection_options: Option<ConnectionOptions>,
     pub peer_connection_options: Option<ConnectionOptions>,
     pub transfer_connection_options: Option<ConnectionOptions>,

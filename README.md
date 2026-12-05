@@ -20,7 +20,7 @@ These screenshots are anonymized.
 ## Performance
 
 Numbers from one real instance (i7-8700K, NixOS) sharing 29,978 files (0.57 TiB), taken from
-the profile report slskr writes to its log every 15 minutes. Over 16.5 hours on
+slskr's own profiling numbers (the `slskr_profile_*` Prometheus metrics). Over 16.5 hours on
 2026-11-26 it finished 4,280 uploads (100.6 GiB):
 
 | | |

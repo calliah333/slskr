@@ -1,7 +1,6 @@
 //! Search model types: query, scope, state flags and search snapshot.
 
 use std::fmt;
-use std::ops::{BitAnd, BitOr, BitOrAssign};
 
 /// A search query: space-separated terms plus `-`-prefixed exclusions.
 ///
@@ -313,46 +312,11 @@ pub struct SearchScope {
 }
 
 impl SearchScope {
-    /// Creates a validated scope.
-    pub fn new(kind: SearchScopeType, subjects: Vec<String>) -> Result<Self, String> {
-        let scope = Self { kind, subjects };
-        scope.validate()?;
-        Ok(scope)
-    }
-
     /// Network-wide search.
     pub fn network() -> Self {
         Self {
             kind: SearchScopeType::Network,
             subjects: Vec::new(),
-        }
-    }
-
-    /// Wishlist search.
-    pub fn wishlist() -> Self {
-        Self {
-            kind: SearchScopeType::Wishlist,
-            subjects: Vec::new(),
-        }
-    }
-
-    /// Search of a single room (unvalidated; see [`SearchScope::validate`]).
-    pub fn room(name: impl Into<String>) -> Self {
-        Self {
-            kind: SearchScopeType::Room,
-            subjects: vec![name.into()],
-        }
-    }
-
-    /// Search of specific users (unvalidated; see [`SearchScope::validate`]).
-    pub fn user<I, S>(usernames: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self {
-            kind: SearchScopeType::User,
-            subjects: usernames.into_iter().map(Into::into).collect(),
         }
     }
 
@@ -382,68 +346,18 @@ impl SearchScope {
     }
 }
 
-/// Search state flags (Soulseek.NET `SearchStates`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct SearchState(pub u32);
-
-impl SearchState {
-    pub const NONE: Self = Self(0);
-    pub const REQUESTED: Self = Self(1);
-    pub const IN_PROGRESS: Self = Self(2);
-    pub const COMPLETED: Self = Self(4);
-    pub const CANCELLED: Self = Self(8);
-    pub const TIMED_OUT: Self = Self(16);
-    pub const RESPONSE_LIMIT_REACHED: Self = Self(32);
-    pub const FILE_LIMIT_REACHED: Self = Self(64);
-    pub const ERRORED: Self = Self(128);
-    pub const QUEUED: Self = Self(256);
-
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    /// Whether all bits of `other` are set.
-    pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-
-    /// Whether any bit of `other` is set.
-    pub const fn intersects(self, other: Self) -> bool {
-        self.0 & other.0 != 0
-    }
-
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub fn insert(&mut self, other: Self) {
-        self.0 |= other.0;
-    }
-
-    pub fn remove(&mut self, other: Self) {
-        self.0 &= !other.0;
-    }
-}
-
-impl BitOr for SearchState {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for SearchState {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-impl BitAnd for SearchState {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self {
-        Self(self.0 & rhs.0)
+flags! {
+    /// Search state flags (Soulseek.NET `SearchStates`).
+    SearchState {
+        REQUESTED = 1,
+        IN_PROGRESS = 2,
+        COMPLETED = 4,
+        CANCELLED = 8,
+        TIMED_OUT = 16,
+        RESPONSE_LIMIT_REACHED = 32,
+        FILE_LIMIT_REACHED = 64,
+        ERRORED = 128,
+        QUEUED = 256,
     }
 }
 
@@ -644,42 +558,36 @@ mod tests {
     }
 
     #[test]
-    fn scope_constructors_and_validation() {
-        assert_eq!(SearchScope::network().kind, SearchScopeType::Network);
-        assert_eq!(SearchScope::wishlist().kind, SearchScopeType::Wishlist);
-        let room = SearchScope::room("lobby");
-        assert_eq!(room.kind, SearchScopeType::Room);
-        assert_eq!(room.subjects, strings(&["lobby"]));
-        let users = SearchScope::user(["a", "b"]);
-        assert_eq!(users.subjects, strings(&["a", "b"]));
-        for s in [SearchScope::network(), SearchScope::wishlist(), room, users] {
-            assert!(s.validate().is_ok());
-        }
-
-        assert!(SearchScope::new(SearchScopeType::Network, strings(&["x"])).is_err());
-        assert!(SearchScope::new(SearchScopeType::Wishlist, strings(&["x"])).is_err());
-        assert!(SearchScope::new(SearchScopeType::Room, Vec::new()).is_err());
-        assert!(SearchScope::new(SearchScopeType::Room, strings(&[""])).is_err());
-        assert!(SearchScope::new(SearchScopeType::Room, strings(&["a", "b"])).is_err());
-        assert!(SearchScope::new(SearchScopeType::User, Vec::new()).is_err());
-        assert!(SearchScope::new(SearchScopeType::User, strings(&["a", ""])).is_err());
-        assert!(SearchScope::new(SearchScopeType::User, strings(&["a"])).is_ok());
+    fn scope_validation() {
+        let scope = |kind, subjects: &[&str]| {
+            SearchScope {
+                kind,
+                subjects: strings(subjects),
+            }
+            .validate()
+        };
+        assert!(SearchScope::network().validate().is_ok());
+        assert!(scope(SearchScopeType::Wishlist, &[]).is_ok());
+        assert!(scope(SearchScopeType::Room, &["lobby"]).is_ok());
+        assert!(scope(SearchScopeType::User, &["a", "b"]).is_ok());
+        assert!(scope(SearchScopeType::Network, &["x"]).is_err());
+        assert!(scope(SearchScopeType::Wishlist, &["x"]).is_err());
+        assert!(scope(SearchScopeType::Room, &[]).is_err());
+        assert!(scope(SearchScopeType::Room, &[""]).is_err());
+        assert!(scope(SearchScopeType::Room, &["a", "b"]).is_err());
+        assert!(scope(SearchScopeType::User, &[]).is_err());
+        assert!(scope(SearchScopeType::User, &["a", ""]).is_err());
     }
 
     #[test]
     fn state_flags() {
         let s = SearchState::COMPLETED | SearchState::TIMED_OUT;
-        assert_eq!(s.bits(), 20);
+        assert_eq!(s, SearchState(20));
         assert!(s.contains(SearchState::COMPLETED));
         assert!(s.contains(SearchState::TIMED_OUT));
         assert!(!s.contains(SearchState::ERRORED));
         assert!(s.contains(SearchState::NONE));
         assert_eq!(s & SearchState::COMPLETED, SearchState::COMPLETED);
-
-        let mut m = SearchState::REQUESTED;
-        m |= SearchState::IN_PROGRESS;
-        m.remove(SearchState::REQUESTED);
-        assert_eq!(m, SearchState::IN_PROGRESS);
     }
 
     #[test]

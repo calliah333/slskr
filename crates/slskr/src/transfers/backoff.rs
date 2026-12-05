@@ -255,10 +255,16 @@ mod tests {
     const USER: &str = "peer";
     const FILE: &str = "music\\a.flac";
 
-    fn end(backoff: &mut UploadBackoff, state: TransferState, offset: u64, bytes: u64) {
+    /// An upload of `file` to [`USER`] that ended in `state`.
+    fn ended(file: &str, state: TransferState) -> Transfer {
         let mut t =
-            super::super::new_transfer(TransferDirection::Upload, USER, FILE.into(), 100, None);
+            super::super::new_transfer(TransferDirection::Upload, USER, file.into(), 100, None);
         t.state = state;
+        t
+    }
+
+    fn end(backoff: &mut UploadBackoff, state: TransferState, offset: u64, bytes: u64) {
+        let mut t = ended(FILE, state);
         t.bytes_transferred = offset + bytes;
         backoff.record(&t, offset, true, false, false);
     }
@@ -323,11 +329,8 @@ mod tests {
     #[test]
     fn files_loop_only_on_peer_aborts_with_no_success_for_the_user() {
         let mut backoff = UploadBackoff::default();
-        let end = |backoff: &mut UploadBackoff, file: &str, state: TransferState, aborted: bool| {
-            let mut t =
-                super::super::new_transfer(TransferDirection::Upload, USER, file.into(), 100, None);
-            t.state = state;
-            backoff.record(&t, 0, aborted, false, false);
+        let end = |backoff: &mut UploadBackoff, file: &str, state, aborted| {
+            backoff.record(&ended(file, state), 0, aborted, false, false);
         };
         for _ in 0..LOOP_FAILURES {
             end(&mut backoff, "a", TransferState::Errored, true);
@@ -354,11 +357,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_user_failing_every_file_is_held_until_the_delay_or_a_success() {
         let mut backoff = UploadBackoff::default();
-        let end = |backoff: &mut UploadBackoff, file: &str, state: TransferState, local: bool| {
-            let mut t =
-                super::super::new_transfer(TransferDirection::Upload, USER, file.into(), 100, None);
-            t.state = state;
-            backoff.record(&t, 0, false, local, false);
+        let end = |backoff: &mut UploadBackoff, file: &str, state, local| {
+            backoff.record(&ended(file, state), 0, false, local, false);
         };
         for n in 0..FREE_USER_FAILURES - 1 {
             end(
@@ -388,14 +388,7 @@ mod tests {
         let mut backoff = UploadBackoff::default();
         assert_eq!(backoff.user_held_until(USER), None);
         for n in 0..FREE_USER_FAILURES {
-            let mut t = super::super::new_transfer(
-                TransferDirection::Upload,
-                USER,
-                format!("f{n}"),
-                100,
-                None,
-            );
-            t.state = TransferState::Errored;
+            let t = ended(&format!("f{n}"), TransferState::Errored);
             backoff.record(&t, 0, false, false, false);
         }
         let until = backoff.user_held_until(USER).expect("held");
@@ -408,11 +401,8 @@ mod tests {
     #[test]
     fn cancelled_refusals_without_a_success_drop_the_queue_once() {
         let mut backoff = UploadBackoff::default();
-        let end = |backoff: &mut UploadBackoff, state: TransferState, dropped: bool| {
-            let mut t =
-                super::super::new_transfer(TransferDirection::Upload, USER, FILE.into(), 100, None);
-            t.state = state;
-            backoff.record(&t, 0, false, false, dropped);
+        let end = |backoff: &mut UploadBackoff, state, dropped| {
+            backoff.record(&ended(FILE, state), 0, false, false, dropped);
         };
         for _ in 0..DROP_AFTER_REFUSALS - 1 {
             end(&mut backoff, TransferState::Rejected, true);

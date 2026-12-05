@@ -5,7 +5,8 @@ use std::{
 };
 
 use futures::{SinkExt, StreamExt};
-use serde_json::Value;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -18,6 +19,31 @@ use tokio_tungstenite::{
 
 /// The web password chosen during first-run setup.
 const PASSWORD: &str = "smoke-secret";
+
+trait Send {
+    /// Sends the request; panics when it gets no response.
+    async fn sent(self) -> reqwest::Response;
+    /// Sends the request, expecting a success with a JSON body.
+    async fn ok_json(self) -> Value;
+}
+
+impl Send for reqwest::RequestBuilder {
+    async fn sent(self) -> reqwest::Response {
+        self.send().await.unwrap()
+    }
+
+    async fn ok_json(self) -> Value {
+        let response = self.sent().await.error_for_status().unwrap();
+        response.json().await.unwrap()
+    }
+}
+
+/// Asserts that `response` is a JSON error with `status` and returns its message.
+async fn error(response: reqwest::Response, status: StatusCode) -> String {
+    assert_eq!(response.status(), status, "{}", response.url());
+    let body: Value = response.json().await.unwrap();
+    body["error"].as_str().expect("a JSON error").to_owned()
+}
 
 struct Daemon(Child);
 
@@ -94,26 +120,11 @@ async fn daemon_http_smoke() {
     .expect("slskr HTTP listener did not become ready");
 
     // First run: no web password anywhere, so the API waits for setup.
-    let gated = client
-        .get(format!("{api}/application"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(gated.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    let gated: Value = gated.json().await.unwrap();
-    assert_eq!(gated, serde_json::json!({"error": "setup required"}));
-    let auth: Value = client
-        .get(format!("{api}/auth"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        auth,
-        serde_json::json!({"enabled": true, "setup_required": true})
-    );
+    let gated = client.get(format!("{api}/application")).sent().await;
+    let gated = error(gated, StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(gated, "setup required");
+    let auth: Value = client.get(format!("{api}/auth")).ok_json().await;
+    assert_eq!(auth, json!({"enabled": true, "setup_required": true}));
     // The setup code and URL are printed on stderr.
     let (code, url) = timeout(Duration::from_secs(10), async {
         let (mut code, mut url) = (None, None);
@@ -140,28 +151,28 @@ async fn daemon_http_smoke() {
         if proxied {
             request = request.header("x-forwarded-for", "192.0.2.7");
         }
-        request.send()
+        request.sent()
     };
-    let status: Value = setup_status(true).await.unwrap().json().await.unwrap();
+    let status: Value = setup_status(true).await.json().await.unwrap();
     assert_eq!(status["required"], true);
     assert_eq!(status["code_required"], true);
     assert_eq!(status["web_username_pinned"], true);
-    let status: Value = setup_status(false).await.unwrap().json().await.unwrap();
+    let status: Value = setup_status(false).await.json().await.unwrap();
     assert_eq!(status["code_required"], false);
     let setup = |code: &str| {
         client
             .post(format!("{api}/setup"))
             .header("x-forwarded-for", "192.0.2.7")
-            .json(&serde_json::json!({
+            .json(&json!({
                 "code": code,
                 "web": {"username": "smoke", "password": PASSWORD},
             }))
-            .send()
+            .sent()
     };
-    let wrong = setup("AAAA-AAAA-AAAA").await.unwrap();
-    assert_eq!(wrong.status(), reqwest::StatusCode::FORBIDDEN);
-    let done = setup(&code).await.unwrap();
-    assert_eq!(done.status(), reqwest::StatusCode::CREATED);
+    let wrong = setup("AAAA-AAAA-AAAA").await;
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    let done = setup(&code).await;
+    assert_eq!(done.status(), StatusCode::CREATED);
     assert!(
         done.headers()["set-cookie"]
             .to_str()
@@ -169,42 +180,37 @@ async fn daemon_http_smoke() {
             .starts_with("slskr_session=")
     );
     // The setup cookie signs in; setup is over.
-    let session = client.get(format!("{api}/session")).send().await.unwrap();
-    assert_eq!(session.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        setup(&code).await.unwrap().status(),
-        reqwest::StatusCode::CONFLICT
-    );
+    let session = client.get(format!("{api}/session")).sent().await;
+    assert_eq!(session.status(), StatusCode::OK);
+    assert_eq!(setup(&code).await.status(), StatusCode::CONFLICT);
     let store = std::fs::read_to_string(data_dir.path().join("settings.json")).unwrap();
     assert!(store.contains("$argon2id$") && !store.contains(PASSWORD));
     client
         .delete(format!("{api}/session"))
-        .send()
+        .sent()
         .await
-        .unwrap()
         .error_for_status()
         .unwrap();
 
-    let anonymous = client.get(format!("{api}/session")).send().await.unwrap();
-    assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let anonymous = client.get(format!("{api}/session")).sent().await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 
     let denied = client
         .post(format!("{api}/session"))
-        .json(&serde_json::json!({"username": "smoke", "password": "wrong"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let denied: Value = denied.json().await.unwrap();
-    assert_eq!(denied, serde_json::json!({"error": "Unauthorized"}));
+        .json(&json!({"username": "smoke", "password": "wrong"}))
+        .sent()
+        .await;
+    assert_eq!(
+        error(denied, StatusCode::UNAUTHORIZED).await,
+        "Unauthorized"
+    );
 
     let login = client
         .post(format!("{api}/session"))
-        .json(&serde_json::json!({"username": "smoke", "password": PASSWORD}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(login.status(), reqwest::StatusCode::CREATED);
+        .json(&json!({"username": "smoke", "password": PASSWORD}))
+        .sent()
+        .await;
+    assert_eq!(login.status(), StatusCode::CREATED);
     let cookie = login.headers()["set-cookie"].to_str().unwrap().to_owned();
     assert!(cookie.starts_with("slskr_session="), "{cookie}");
     for attribute in [
@@ -229,30 +235,32 @@ async fn daemon_http_smoke() {
         (
             "gzip",
             gzip(br#"{"username":"peer","files":[]}"#),
-            400,
+            StatusCode::BAD_REQUEST,
             Some("At least one file is required"),
         ),
-        ("gzip", gzip(&vec![b' '; 2 * 1024 * 1024 + 1]), 413, None),
-        ("br", vec![0], 415, None),
+        (
+            "gzip",
+            gzip(&vec![b' '; 2 * 1024 * 1024 + 1]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            None,
+        ),
+        ("br", vec![0], StatusCode::UNSUPPORTED_MEDIA_TYPE, None),
     ] {
         let response = client
             .post(&downloads)
             .header("content-type", "application/json")
             .header("content-encoding", encoding)
             .body(body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), status);
-        let body: Value = response.json().await.unwrap();
-        let error = body["error"].as_str().unwrap();
+            .sent()
+            .await;
+        let error = error(response, status).await;
         if let Some(message) = message {
             assert_eq!(error, message);
         }
     }
 
     // Both application state and report JSON negotiate compression.
-    for path in ["/application", "/reports/transfers/histogram?buckets=60"] {
+    for path in ["/application", "/reports/transfers/chart?buckets=60"] {
         for (accept, expected) in [
             ("br", None),
             ("br, gzip", Some("gzip")),
@@ -262,10 +270,9 @@ async fn daemon_http_smoke() {
             let response = client
                 .get(format!("{api}{path}"))
                 .header("accept-encoding", accept)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::OK);
+                .sent()
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
             let encoding = response.headers().get("content-encoding");
             assert_eq!(
                 encoding.map(|v| v.to_str().unwrap()),
@@ -275,20 +282,8 @@ async fn daemon_http_smoke() {
         }
     }
     let login: Value = login.json().await.unwrap();
-    assert_eq!(
-        login,
-        serde_json::json!({"username": "smoke", "role": "admin"})
-    );
-    let session: Value = client
-        .get(format!("{api}/session"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    assert_eq!(login, json!({"username": "smoke", "role": "admin"}));
+    let session: Value = client.get(format!("{api}/session")).ok_json().await;
     assert_eq!(session, login);
 
     // Live events: the socket under url_base takes the session cookie and sends the
@@ -352,9 +347,8 @@ async fn daemon_http_smoke() {
 
     let authorized = client
         .get(format!("{api}/application"))
-        .send()
+        .sent()
         .await
-        .unwrap()
         .error_for_status()
         .unwrap();
     let state: Value = authorized.json().await.unwrap();
@@ -362,32 +356,14 @@ async fn daemon_http_smoke() {
     assert!(state.get("distributed_network").is_some());
     assert_eq!(state["server"]["state"], "disconnected");
 
-    let options: Value = client
-        .get(format!("{api}/config"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let options: Value = client.get(format!("{api}/config")).ok_json().await;
     assert_eq!(options["web"]["url_base"], "/client");
     assert_eq!(options["web"]["username"], "smoke");
     assert_eq!(options["web"]["password"], "*****");
     assert!(options["shares"].get("directories").is_some());
 
     // Settings: keys from slskr.toml are pinned, secrets are never returned.
-    let settings: Value = client
-        .get(format!("{api}/settings"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let settings: Value = client.get(format!("{api}/settings")).ok_json().await;
     let pinned: Vec<&str> = settings["pinned"]
         .as_array()
         .unwrap()
@@ -406,69 +382,46 @@ async fn daemon_http_smoke() {
     assert!(!pinned.contains(&"uploads.slots"));
     // Set during first-run setup: stored as a hash, not pinned.
     assert!(!pinned.contains(&"web.password"));
-    assert_eq!(settings["secrets_set"], serde_json::json!(["web.password"]));
+    assert_eq!(settings["secrets_set"], json!(["web.password"]));
     assert!(settings["values"]["web"].get("password").is_none());
     assert_eq!(settings["values"]["web"]["username"], "smoke");
     assert!(!settings.to_string().contains(PASSWORD), "{settings}");
     assert_eq!(settings["pending_restart"], false);
 
-    let patch = |body: Value| client.patch(format!("{api}/settings")).json(&body).send();
-    let changed: Value = patch(serde_json::json!({"uploads": {"slots": 3}}))
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let patch = |body: Value| client.patch(format!("{api}/settings")).json(&body);
+    let changed: Value = patch(json!({"uploads": {"slots": 3}})).ok_json().await;
     assert_eq!(changed["values"]["uploads"]["slots"], 3);
     assert_eq!(changed["pending_restart"], true);
     let store: Value = serde_json::from_str(
         &std::fs::read_to_string(data_dir.path().join("settings.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        store["settings"],
-        serde_json::json!({"uploads": {"slots": 3}})
-    );
-    let pinned = patch(serde_json::json!({"web": {"listen": "127.0.0.1:1"}}))
-        .await
-        .unwrap();
-    assert_eq!(pinned.status(), reqwest::StatusCode::CONFLICT);
-    let pinned: Value = pinned.json().await.unwrap();
-    assert!(pinned["error"].as_str().unwrap().contains("web.listen"));
-    let invalid = patch(serde_json::json!({"uploads": {"slots": 0}}))
-        .await
-        .unwrap();
-    assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
-    let invalid: Value = invalid.json().await.unwrap();
-    assert!(invalid["error"].as_str().unwrap().contains("uploads.slots"));
-    let reset = client
-        .delete(format!("{api}/settings/uploads.slots"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let reset: Value = reset.json().await.unwrap();
+    assert_eq!(store["settings"], json!({"uploads": {"slots": 3}}));
+    let pinned = patch(json!({"web": {"listen": "127.0.0.1:1"}}))
+        .sent()
+        .await;
+    let pinned = error(pinned, StatusCode::CONFLICT).await;
+    assert!(pinned.contains("web.listen"));
+    let invalid = patch(json!({"uploads": {"slots": 0}})).sent().await;
+    let invalid = error(invalid, StatusCode::BAD_REQUEST).await;
+    assert!(invalid.contains("uploads.slots"));
+    let reset = client.delete(format!("{api}/settings/uploads.slots"));
+    let reset = reset.ok_json().await;
     assert_eq!(reset["values"]["uploads"]["slots"], 20);
     assert_eq!(reset["pending_restart"], false);
     // Removed endpoints and the old versioned prefix answer JSON 404s.
     for path in ["/options", "/v0/application", "/application/loopback"] {
-        let gone = client.get(format!("{api}{path}")).send().await.unwrap();
-        assert_eq!(gone.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
-        let gone: Value = gone.json().await.unwrap();
-        assert!(gone["error"].is_string(), "{path}");
+        let gone = client.get(format!("{api}{path}")).sent().await;
+        error(gone, StatusCode::NOT_FOUND).await;
     }
 
     // API keys: created once, used with X-API-Key, refused after deletion.
     let created = client
         .post(format!("{api}/api-keys"))
-        .json(&serde_json::json!({"name": "smoke-key", "role": "readwrite"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+        .json(&json!({"name": "smoke-key", "role": "readwrite"}))
+        .sent()
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
     let created: Value = created.json().await.unwrap();
     let key = created["key"].as_str().unwrap().to_owned();
     let keyed = reqwest::Client::builder()
@@ -479,193 +432,151 @@ async fn daemon_http_smoke() {
         keyed
             .get(format!("{api}{path}"))
             .header("X-API-Key", &key)
-            .send()
+            .sent()
     };
-    assert_eq!(
-        with_key("/application").await.unwrap().status(),
-        reqwest::StatusCode::OK
-    );
+    assert_eq!(with_key("/application").await.status(), StatusCode::OK);
     // Settings need an interactive sign-in.
     assert_eq!(
-        with_key("/settings").await.unwrap().status(),
-        reqwest::StatusCode::UNAUTHORIZED
+        with_key("/settings").await.status(),
+        StatusCode::UNAUTHORIZED
     );
-    let listed: Value = client
-        .get(format!("{api}/settings"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let listed: Value = client.get(format!("{api}/settings")).ok_json().await;
     assert_eq!(
         listed["api_keys"],
-        serde_json::json!([{"name": "smoke-key", "role": "readwrite", "allow": ["0.0.0.0/0", "::/0"], "pinned": false}])
+        json!([{"name": "smoke-key", "role": "readwrite", "allow": ["0.0.0.0/0", "::/0"], "pinned": false}])
     );
     assert!(!listed.to_string().contains(&key));
     let deleted = client
         .delete(format!("{api}/api-keys/smoke-key"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+        .sent()
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     assert_eq!(
-        with_key("/application").await.unwrap().status(),
-        reqwest::StatusCode::UNAUTHORIZED
+        with_key("/application").await.status(),
+        StatusCode::UNAUTHORIZED
     );
 
     // Deleting a missing download is a 404; deletion is confined to the downloads root.
     let deletion = client
         .delete(format!("{api}/files/downloads?path=sample.txt"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deletion.status(), reqwest::StatusCode::NOT_FOUND);
+        .sent()
+        .await;
+    assert_eq!(deletion.status(), StatusCode::NOT_FOUND);
     for path in ["..%2Fslskr.toml", "", "%2E%2E"] {
         let refused = client
             .delete(format!("{api}/files/downloads?path={path}"))
-            .send()
-            .await
-            .unwrap();
+            .sent()
+            .await;
         assert!(
             matches!(refused.status().as_u16(), 400 | 403),
             "{path}: {}",
             refused.status()
         );
     }
-    let listing: Value = client
-        .get(format!("{api}/files/downloads"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let listing: Value = client.get(format!("{api}/files/downloads")).ok_json().await;
     assert_eq!(listing["path"], "");
     assert!(listing["files"].is_array());
 
     // Requests the daemon cannot serve while disconnected, and malformed bodies.
     let search = client
         .post(format!("{api}/searches"))
-        .json(&serde_json::json!({"query": "smoke test"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(search.status(), reqwest::StatusCode::CONFLICT);
-    let search: Value = search.json().await.unwrap();
-    assert!(search["error"].as_str().unwrap().contains("logged in"));
+        .json(&json!({"query": "smoke test"}))
+        .sent()
+        .await;
+    assert!(
+        error(search, StatusCode::CONFLICT)
+            .await
+            .contains("logged in")
+    );
     // Server-dependent reads and sends answer 409 too, not 500.
     for (method, path) in [
         (reqwest::Method::GET, "users/someone/info"),
         (reqwest::Method::GET, "users/someone/browse"),
         (reqwest::Method::GET, "rooms"),
     ] {
-        let response = client
-            .request(method, format!("{api}/{path}"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT, "{path}");
+        let response = client.request(method, format!("{api}/{path}")).sent().await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
     }
     let message = client
         .post(format!("{api}/conversations/someone/messages"))
-        .json(&serde_json::json!({"message": "hi"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(message.status(), reqwest::StatusCode::CONFLICT);
-    let connect = client
-        .post(format!("{api}/server/connect"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(connect.status(), reqwest::StatusCode::CONFLICT);
-    let connect: Value = connect.json().await.unwrap();
-    assert!(connect["error"].as_str().unwrap().contains("credentials"));
+        .json(&json!({"message": "hi"}))
+        .sent()
+        .await;
+    assert_eq!(message.status(), StatusCode::CONFLICT);
+    let connect = client.post(format!("{api}/server/connect")).sent().await;
+    assert!(
+        error(connect, StatusCode::CONFLICT)
+            .await
+            .contains("credentials")
+    );
     let malformed = client
         .post(format!("{api}/searches"))
         .header("content-type", "application/json")
         .body("{not json")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(malformed.status(), reqwest::StatusCode::BAD_REQUEST);
-    let malformed: Value = malformed.json().await.unwrap();
-    assert!(malformed["error"].is_string());
+        .sent()
+        .await;
+    error(malformed, StatusCode::BAD_REQUEST).await;
     let wrong_shape = client
         .post(format!("{api}/searches"))
-        .json(&serde_json::json!({"query": 5}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        wrong_shape.status(),
-        reqwest::StatusCode::UNPROCESSABLE_ENTITY
-    );
-    let not_allowed = client.put(format!("{api}/searches")).send().await.unwrap();
-    assert_eq!(
-        not_allowed.status(),
-        reqwest::StatusCode::METHOD_NOT_ALLOWED
-    );
-    let not_allowed: Value = not_allowed.json().await.unwrap();
-    assert!(not_allowed["error"].is_string());
+        .json(&json!({"query": 5}))
+        .sent()
+        .await;
+    assert_eq!(wrong_shape.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let not_allowed = client.put(format!("{api}/searches")).sent().await;
+    error(not_allowed, StatusCode::METHOD_NOT_ALLOWED).await;
     let unknown_transfer = client
         .get(format!(
             "{api}/transfers/downloads/00000000-0000-0000-0000-000000000000"
         ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unknown_transfer.status(), reqwest::StatusCode::NOT_FOUND);
+        .sent()
+        .await;
+    assert_eq!(unknown_transfer.status(), StatusCode::NOT_FOUND);
     // Folder downloads: validation first, then 409 while not logged in.
     for (path, body, status) in [
         (
             "transfers/downloads",
-            serde_json::json!({"username": "peer", "root": "@@m\\Album",
+            json!({"username": "peer", "root": "@@m\\Album",
                 "files": [{"filename": "@@m\\Other\\a.flac", "size": 1}]}),
-            reqwest::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "transfers/downloads",
-            serde_json::json!({"username": "peer", "root": "@@m\\..",
+            json!({"username": "peer", "root": "@@m\\..",
                 "files": [{"filename": "@@m\\..\\a.flac", "size": 1}]}),
-            reqwest::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
         ),
         (
             "transfers/downloads",
-            serde_json::json!({"username": "peer", "root": "@@m\\Album",
+            json!({"username": "peer", "root": "@@m\\Album",
                 "files": [{"filename": "@@m\\Album\\CD1\\a.flac", "size": 1}]}),
-            reqwest::StatusCode::CONFLICT,
+            StatusCode::CONFLICT,
         ),
         (
             "transfers/downloads/folder",
-            serde_json::json!({"username": "", "path": "@@m\\Album"}),
-            reqwest::StatusCode::BAD_REQUEST,
+            json!({"username": "", "path": "@@m\\Album"}),
+            StatusCode::BAD_REQUEST,
         ),
         (
             "transfers/downloads/folder",
-            serde_json::json!({"username": "peer", "path": ""}),
-            reqwest::StatusCode::BAD_REQUEST,
+            json!({"username": "peer", "path": ""}),
+            StatusCode::BAD_REQUEST,
         ),
         (
             "transfers/downloads/folder",
-            serde_json::json!({"username": "peer", "path": "@@m\\Album\\..\\..", "recursive": true}),
-            reqwest::StatusCode::BAD_REQUEST,
+            json!({"username": "peer", "path": "@@m\\Album\\..\\..", "recursive": true}),
+            StatusCode::BAD_REQUEST,
         ),
         (
             "transfers/downloads/folder",
-            serde_json::json!({"username": "peer", "path": "@@m\\Album", "recursive": true}),
-            reqwest::StatusCode::CONFLICT,
+            json!({"username": "peer", "path": "@@m\\Album", "recursive": true}),
+            StatusCode::CONFLICT,
         ),
     ] {
         let response = client
             .post(format!("{api}/{path}"))
             .json(&body)
-            .send()
-            .await
-            .unwrap();
+            .sent()
+            .await;
         assert_eq!(response.status(), status, "{path} {body}");
         let error: Value = response.json().await.unwrap();
         assert!(error["error"].is_string(), "{path} {body}");
@@ -691,14 +602,7 @@ async fn daemon_http_smoke() {
         "{api}/reports/transfers/summary?start=2025-01-01T00:00:00Z&end=2025-01-02T00:00:00Z"
     );
     let report_size = |body: &Value| body["download"]["succeeded"]["total_bytes"].as_u64();
-    let summary: Value = client
-        .get(&report)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let summary: Value = client.get(&report).ok_json().await;
     assert_eq!(report_size(&summary), Some(1));
     rusqlite::Connection::open(data_dir.path().join("db/transfers.db"))
         .unwrap()
@@ -707,33 +611,16 @@ async fn daemon_http_smoke() {
             [TRANSFER_ID],
         )
         .unwrap();
-    let cached: Value = client
-        .get(&report)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(report_size(&cached), Some(1));
-    let separate: Value = client
-        .get(format!("{report}&direction=download"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(report_size(&separate), Some(2));
+    let updated: Value = client.get(&report).ok_json().await;
+    assert_eq!(report_size(&updated), Some(2));
     let anonymous = reqwest::get(&report).await.unwrap();
-    assert_eq!(anonymous.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 
     let download_url = format!("{api}/transfers/downloads");
     let snapshot = client
         .get(&download_url)
-        .send()
+        .sent()
         .await
-        .unwrap()
         .error_for_status()
         .unwrap();
     let tag = snapshot.headers()[reqwest::header::ETAG].clone();
@@ -743,10 +630,9 @@ async fn daemon_http_smoke() {
     let unchanged = client
         .get(&download_url)
         .header(reqwest::header::IF_NONE_MATCH, tag.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unchanged.status(), reqwest::StatusCode::NOT_MODIFIED);
+        .sent()
+        .await;
+    assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(unchanged.headers()[reqwest::header::ETAG], tag);
     assert!(unchanged.bytes().await.unwrap().is_empty());
     for url in [
@@ -757,58 +643,40 @@ async fn daemon_http_smoke() {
         let scoped = client
             .get(url)
             .header(reqwest::header::IF_NONE_MATCH, tag.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(scoped.status(), reqwest::StatusCode::OK);
+            .sent()
+            .await;
+        assert_eq!(scoped.status(), StatusCode::OK);
         assert_ne!(scoped.headers()[reqwest::header::ETAG], tag);
     }
     let removed = client
         .delete(format!("{download_url}/{TRANSFER_ID}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(removed.status(), reqwest::StatusCode::NO_CONTENT);
+        .sent()
+        .await;
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     let changed = client
         .get(&download_url)
         .header(reqwest::header::IF_NONE_MATCH, tag.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(changed.status(), reqwest::StatusCode::OK);
+        .sent()
+        .await;
+    assert_eq!(changed.status(), StatusCode::OK);
     assert_ne!(changed.headers()[reqwest::header::ETAG], tag);
-    assert_eq!(
-        changed.json::<Value>().await.unwrap(),
-        serde_json::json!([])
-    );
+    assert_eq!(changed.json::<Value>().await.unwrap(), json!([]));
 
-    let scan = client
-        .post(format!("{api}/shares/scan"))
-        .send()
-        .await
-        .unwrap();
+    let scan = client.post(format!("{api}/shares/scan")).sent().await;
     // The startup scan may still be running.
     assert!(
-        scan.status().is_success() || scan.status() == reqwest::StatusCode::CONFLICT,
+        scan.status().is_success() || scan.status() == StatusCode::CONFLICT,
         "share scan returned {}",
         scan.status()
     );
     let contents = timeout(Duration::from_secs(30), async {
         loop {
-            let shares: Value = client
-                .get(format!("{api}/shares"))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let shares: Value = client.get(format!("{api}/shares")).ok_json().await;
             let id = shares[0]["id"].as_str().unwrap();
             let response = client
                 .get(format!("{api}/shares/{id}/contents"))
-                .send()
-                .await
-                .unwrap();
+                .sent()
+                .await;
             if response.status().is_success() {
                 let body: Value = response.json().await.unwrap();
                 if body.to_string().contains("sample.txt") {
@@ -824,73 +692,54 @@ async fn daemon_http_smoke() {
 
     let asset = client
         .get(format!("{base}/client/assets/smoke.txt"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(asset.status(), reqwest::StatusCode::OK);
+        .sent()
+        .await;
+    assert_eq!(asset.status(), StatusCode::OK);
     assert_eq!(asset.text().await.unwrap(), "static asset");
     for root in ["/client", "/client/"] {
-        let index = client.get(format!("{base}{root}")).send().await.unwrap();
-        assert_eq!(index.status(), reqwest::StatusCode::OK, "{root}");
+        let index = client.get(format!("{base}{root}")).sent().await;
+        assert_eq!(index.status(), StatusCode::OK, "{root}");
         assert_eq!(index.text().await.unwrap(), "smoke index");
     }
     let deep_link = client
         .get(format!("{base}/client/library/local"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deep_link.status(), reqwest::StatusCode::OK);
+        .sent()
+        .await;
+    assert_eq!(deep_link.status(), StatusCode::OK);
     assert_eq!(deep_link.text().await.unwrap(), "smoke index");
 
-    let missing = client
-        .get(format!("{api}/not-a-route"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
-    let missing: Value = missing.json().await.unwrap();
-    assert_eq!(missing, serde_json::json!({"error": "Not Found"}));
+    let missing = client.get(format!("{api}/not-a-route")).sent().await;
+    assert_eq!(error(missing, StatusCode::NOT_FOUND).await, "Not Found");
 
     // A page on another site cannot use the cookie to change state.
     let forged = client
         .post(format!("{api}/shares/scan"))
         .header("origin", "http://evil.example")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forged.status(), reqwest::StatusCode::FORBIDDEN);
+        .sent()
+        .await;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
     let forged = client
         .post(format!("{api}/session"))
         .header("origin", "http://evil.example")
-        .json(&serde_json::json!({"username": "smoke", "password": PASSWORD}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forged.status(), reqwest::StatusCode::FORBIDDEN);
+        .json(&json!({"username": "smoke", "password": PASSWORD}))
+        .sent()
+        .await;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
     let same_origin = client
         .post(format!("{api}/server/disconnect"))
         .header("origin", &base)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(same_origin.status(), reqwest::StatusCode::NO_CONTENT);
+        .sent()
+        .await;
+    assert_eq!(same_origin.status(), StatusCode::NO_CONTENT);
 
-    let logout = client
-        .delete(format!("{api}/session"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(logout.status(), reqwest::StatusCode::NO_CONTENT);
+    let logout = client.delete(format!("{api}/session")).sent().await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
     let cleared = logout.headers()["set-cookie"].to_str().unwrap();
     assert!(cleared.starts_with("slskr_session=;"), "{cleared}");
     assert!(cleared.contains("Max-Age=0"), "{cleared}");
     for path in ["/session", "/application"] {
-        let response = client.get(format!("{api}{path}")).send().await.unwrap();
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::UNAUTHORIZED,
-            "{path}"
-        );
+        let response = client.get(format!("{api}{path}")).sent().await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
 
     daemon.0.start_kill().unwrap();

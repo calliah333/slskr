@@ -15,7 +15,7 @@ use super::{ClientInner, SoulseekClient};
 use crate::events::Event;
 use crate::model::{DistributedNetworkInfo, DistributedPeer};
 use crate::net::{connection::Connection, message_connection::MessageConnection};
-use crate::options::ClientOptions;
+use crate::options::{ClientOptions, MESSAGE_TIMEOUT};
 use crate::protocol::distributed::{
     DistributedBranchLevel, DistributedBranchRoot, DistributedChildDepth, DistributedIncoming,
     DistributedPingRequest, DistributedPingResponse, DistributedSearchRequest,
@@ -50,13 +50,11 @@ struct Scope {
     enabled: bool,
     accept_children: bool,
     child_limit: u32,
-    deduplicate: bool,
     root: bool,
     selecting_parent: bool,
     parent: Option<Parent>,
     children: BTreeMap<String, Child>,
     last_search: Option<DistributedSearchRequest>,
-    broadcast_latency: Option<f64>,
 }
 
 struct Parent {
@@ -70,7 +68,7 @@ struct Parent {
 struct Child {
     conn: MessageConnection,
     depth: i32,
-    outgoing: mpsc::Sender<(Bytes, Option<Instant>)>,
+    outgoing: mpsc::Sender<Bytes>,
 }
 
 // Serialize status writes for the entire login, including across tree resets.
@@ -141,7 +139,6 @@ impl Scope {
 
     fn info(&self) -> DistributedNetworkInfo {
         DistributedNetworkInfo {
-            average_broadcast_latency: self.broadcast_latency,
             branch_level: self.level() as u32,
             branch_root: self.branch_root().into(),
             is_branch_root: self.root,
@@ -218,15 +215,14 @@ impl Scope {
     fn broadcast_branch(&self) {
         if !self.children.is_empty() {
             for frame in self.branch_frames() {
-                self.broadcast(frame, false);
+                self.broadcast(frame);
             }
         }
     }
 
-    fn broadcast(&self, frame: Bytes, measure: bool) {
-        let start = measure.then(Instant::now);
+    fn broadcast(&self, frame: Bytes) {
         for child in self.children.values() {
-            if child.outgoing.try_send((frame.clone(), start)).is_err() {
+            if child.outgoing.try_send(frame.clone()).is_err() {
                 child.conn.close();
             }
         }
@@ -238,14 +234,12 @@ impl Scope {
         search: DistributedSearchRequest,
         frame: SearchFrame,
     ) {
-        if self.deduplicate {
-            if self.last_search.as_ref() == Some(&search) {
-                return;
-            }
-            self.last_search = Some(search.clone());
+        if self.last_search.as_ref() == Some(&search) {
+            return;
         }
+        self.last_search = Some(search.clone());
         if !self.children.is_empty() {
-            self.broadcast(frame.into_frame(), true);
+            self.broadcast(frame.into_frame());
         }
         if !search.username.eq_ignore_ascii_case(&self.username) {
             client
@@ -303,8 +297,6 @@ impl DistributedManager {
             || old.distributed_connection_options != options.distributed_connection_options
             || old.server_connection_options != options.server_connection_options
             || old.incoming_connection_options != options.incoming_connection_options
-            || old.listen_backlog != options.listen_backlog
-            || old.enable_listener != options.enable_listener
             || old.listen_port != options.listen_port
             || old.listen_ip_address != options.listen_ip_address
         {
@@ -312,27 +304,21 @@ impl DistributedManager {
                 state.candidates.clear();
             }
             Self::start_scope(&mut state, client, options, true);
-        } else if let Some(scope) = state.scope.as_mut() {
-            scope.deduplicate = options.deduplicate_search_requests;
-            if !scope.deduplicate {
-                scope.last_search = None;
+        } else if let Some(scope) = state.scope.as_mut()
+            && (scope.child_limit != options.distributed_child_limit
+                || scope.accept_children != options.accept_distributed_children)
+        {
+            scope.child_limit = options.distributed_child_limit;
+            scope.accept_children = options.accept_distributed_children;
+            while scope.children.len() > scope.child_limit as usize {
+                let (username, child) = scope.children.pop_last().expect("over the child limit");
+                child.conn.close();
+                client.inner().emit(Event::DistributedChildDisconnected {
+                    username,
+                    ip_endpoint: child.conn.remote(),
+                });
             }
-            if scope.child_limit != options.distributed_child_limit
-                || scope.accept_children != options.accept_distributed_children
-            {
-                scope.child_limit = options.distributed_child_limit;
-                scope.accept_children = options.accept_distributed_children;
-                while scope.children.len() > scope.child_limit as usize {
-                    let (username, child) =
-                        scope.children.pop_last().expect("over the child limit");
-                    child.conn.close();
-                    client.inner().emit(Event::DistributedChildDisconnected {
-                        username,
-                        ip_endpoint: child.conn.remote(),
-                    });
-                }
-                scope.publish(client.inner());
-            }
+            scope.publish(client.inner());
         }
     }
 
@@ -369,13 +355,11 @@ impl DistributedManager {
             enabled: options.enable_distributed_network,
             accept_children: options.accept_distributed_children,
             child_limit: options.distributed_child_limit,
-            deduplicate: options.deduplicate_search_requests,
             root: false,
             selecting_parent: false,
             parent: None,
             children: BTreeMap::new(),
             last_search: None,
-            broadcast_latency: None,
         };
         if announce {
             scope.publish(client.inner());
@@ -385,7 +369,7 @@ impl DistributedManager {
                 .emit(Event::DistributedNetworkStateChanged(scope.info()));
         }
         state.scope = Some(scope);
-        Self::select_parent(state, client);
+        Self::select_parent(state);
     }
 
     pub(crate) fn handle_server_message(&self, client: &SoulseekClient, message: &ServerIncoming) {
@@ -414,7 +398,7 @@ impl DistributedManager {
                     state.candidates.clone_from(&net.parents);
                     state.candidate_revision = state.candidate_revision.wrapping_add(1);
                 }
-                Self::select_parent(&mut state, client);
+                Self::select_parent(&mut state);
             }
             ServerIncoming::DistributedReset => {
                 state.candidates.clear();
@@ -422,8 +406,6 @@ impl DistributedManager {
                     Self::start_scope(&mut state, client, &client.options(), true);
                 }
             }
-            // Upstream does not use it; parent candidates wait the message timeout.
-            ServerIncoming::SearchInactivityTimeout(_) => {}
             ServerIncoming::ParentInactivityTimeout(seconds) => {
                 state.parent_idle = duration(*seconds);
                 Self::update_parent_timers(&state);
@@ -436,11 +418,7 @@ impl DistributedManager {
                 let Some(scope) = state.scope.as_mut().filter(|scope| scope.enabled) else {
                     return;
                 };
-                let embedded = EmbeddedMessage {
-                    distributed_code: embedded.distributed_code,
-                    payload: embedded.payload.clone(),
-                };
-                let Some(search) = embedded_search(&embedded) else {
+                let Some(search) = embedded_search(embedded) else {
                     return;
                 };
                 if scope.parent.is_none() && !scope.root {
@@ -449,7 +427,7 @@ impl DistributedManager {
                     scope.publish(client.inner());
                     scope.broadcast_branch();
                 }
-                scope.handle_search(client, search, SearchFrame::Embedded(embedded));
+                scope.handle_search(client, search, SearchFrame::Embedded(embedded.clone()));
             }
             // Server-side eligibility/cache hints and the wishlist cadence do not
             // change the local child limit or the client-driven search schedule.
@@ -526,7 +504,7 @@ impl DistributedManager {
         let (conn, incoming) = MessageConnection::spawn(conn);
         let (outgoing, writes) = mpsc::channel(CHILD_QUEUE);
         for frame in scope.branch_frames() {
-            let _ = outgoing.try_send((frame, None));
+            let _ = outgoing.try_send(frame);
         }
         if let Some(old) = scope.children.insert(
             username.clone(),
@@ -549,7 +527,7 @@ impl DistributedManager {
         ));
     }
 
-    fn select_parent(state: &mut State, client: &SoulseekClient) {
+    fn select_parent(state: &mut State) {
         let Some(scope) = state
             .scope
             .as_mut()
@@ -574,13 +552,12 @@ impl DistributedManager {
         scope.selecting_parent = true;
         // Upstream waits for a candidate's branch info and first search with the
         // waiter's default (message) timeout.
-        let wait = client.options().message_timeout;
         tokio::spawn(select_parent(
             scope.client.clone(),
             scope.stop.clone(),
             candidates,
             state.candidate_revision,
-            wait,
+            MESSAGE_TIMEOUT,
         ));
     }
 }
@@ -701,7 +678,7 @@ async fn select_parent(
         .min_by_key(|(_, (rank, candidate))| (candidate.level, *rank));
     let Some((index, _)) = best else {
         if state.candidate_revision != revision {
-            DistributedManager::select_parent(&mut state, &client);
+            DistributedManager::select_parent(&mut state);
         } else if let Some(scope) = &state.scope {
             scope.publish_status();
             scope.status.updates.send_modify(|_| {});
@@ -937,7 +914,7 @@ async fn run_parent(
     state
         .candidates
         .retain(|candidate| candidate.username != parent.peer.username);
-    DistributedManager::select_parent(&mut state, &client);
+    DistributedManager::select_parent(&mut state);
 }
 
 fn parent_message(
@@ -1002,22 +979,15 @@ async fn run_child(
     username: String,
     conn: MessageConnection,
     mut incoming: mpsc::Receiver<Bytes>,
-    mut writes: mpsc::Receiver<(Bytes, Option<Instant>)>,
+    mut writes: mpsc::Receiver<Bytes>,
 ) {
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = conn.closed() => break,
             write = writes.recv() => {
-                let Some((frame, start)) = write else { break };
+                let Some(frame) = write else { break };
                 if !send_link(&stop, &conn, frame).await { break; }
-                if let Some(start) = start && let Some(client) = client.upgrade() {
-                    let mut state = client.distributed.lock();
-                    if let Some(scope) = child_owner(&mut state, &stop, &username, conn.id()) {
-                        let millis = start.elapsed().as_secs_f64() * 1_000.0;
-                        scope.broadcast_latency = Some(scope.broadcast_latency.map_or(millis, |avg| avg + (millis - avg) * 0.005));
-                    }
-                }
             }
             body = incoming.recv() => {
                 let Some(body) = body else { break };
@@ -1083,7 +1053,6 @@ mod tests {
     use super::*;
     use crate::net::test_support::{FakeServer, read_frame};
     use crate::protocol::init::InitIncoming;
-    use crate::protocol::server::NetInfoNotification;
     use crate::protocol::{MessageBuilder, codes::ServerCode};
     use crate::resolvers::DefaultResolvers;
 
@@ -1257,17 +1226,15 @@ mod tests {
             let mut server = logged_in(&client).await;
             let distant = FakeServer::bind().await;
             let root = FakeServer::bind().await;
-            let candidates = NetInfoNotification {
-                parents: [("distant", distant.addr()), ("root", root.addr())]
-                    .into_iter()
-                    .map(|(username, endpoint)| NetInfoParent {
-                        username: username.into(),
-                        ip_address: Ipv4Addr::LOCALHOST,
-                        port: endpoint.port(),
-                    })
-                    .collect(),
-            };
-            server.write_all(&candidates.to_bytes()).await.unwrap();
+            let mut candidates = MessageBuilder::new();
+            candidates.code_u32(ServerCode::NetInfo as u32).u32(2);
+            for (username, endpoint) in [("distant", distant.addr()), ("root", root.addr())] {
+                candidates
+                    .string(username)
+                    .ip(Ipv4Addr::LOCALHOST)
+                    .u32(endpoint.port().into());
+            }
+            server.write_all(&candidates.build()).await.unwrap();
             let (mut distant, mut root) = tokio::join!(parent(&distant, 2), parent(&root, 0));
             loop {
                 if let Event::DistributedParentAdopted {

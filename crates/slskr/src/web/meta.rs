@@ -66,6 +66,13 @@ pub fn is_compressible(content_type: &str) -> bool {
         )
 }
 
+/// Strong ETag of a file's bytes, quotes included: the first 8 bytes of its SHA-256 as 16
+/// lowercase hex digits.
+pub fn etag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("\"{:.16x}\"", Sha256::digest(bytes))
+}
+
 /// `Cache-Control` for a UI file.
 pub fn cache_control(immutable: bool) -> &'static str {
     if immutable {

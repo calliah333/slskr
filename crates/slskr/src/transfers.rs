@@ -10,11 +10,7 @@ mod queue;
 mod store;
 
 pub use api::routes;
-
-/// Parses a `downloads.file_mode` value (octal or `rwxr-xr-x`); empty is `None`.
-pub(crate) fn parse_file_mode(value: &str) -> io::Result<Option<u32>> {
-    destination::mode(Some(value))
-}
+pub(crate) use destination::mode as parse_file_mode;
 
 use crate::sync::Locked as _;
 use std::{
@@ -42,7 +38,7 @@ use slskr_types::{
 };
 use soulseek::{
     Error, TransferOptions,
-    client::{DownloadOutput, TransferInput, TransferOutput, UploadInput},
+    client::{OutputFactory, TransferInput, TransferOutput, UploadInput},
 };
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -56,7 +52,6 @@ use crate::{
     users::UserService,
 };
 use queue::{Bandwidth, UploadHistory, UploadQueue};
-use store::Snapshot;
 
 #[cfg(test)]
 pub(crate) use store::MIGRATIONS as TRANSFER_MIGRATIONS;
@@ -127,6 +122,13 @@ impl Active {
     fn touch(&mut self) {
         self.dirty = true;
         self.changed = true;
+    }
+
+    /// The transfer as listed `now`, with fresh derived fields.
+    fn current(&self, now: Timestamp) -> Transfer {
+        let mut transfer = self.transfer.clone();
+        transfer.refresh_derived(now);
+        transfer
     }
 }
 
@@ -347,7 +349,7 @@ impl TransferService {
             retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
-                    _ = service.0.core.shutdown.cancelled() => { service.flush_all().await; break; }
+                    _ = service.0.core.shutdown.cancelled() => { service.flush_with(true).await; break; }
                     _ = progress.tick() => {
                         service.flush().await;
                         service.wake_held_uploads();
@@ -818,7 +820,7 @@ impl TransferService {
         let mut options = self.callbacks(&t.id);
         let expected_path = local.clone();
         let shares = self.0.shares.clone();
-        let input = UploadInput::Stream {
+        let input = UploadInput {
             size,
             factory: Box::new(move |_| {
                 Box::pin(async move {
@@ -1048,7 +1050,7 @@ impl TransferService {
             }
         }
         let settings = &cfg.downloads;
-        let mode = destination::mode(Some(settings.file_mode.as_str()))?;
+        let mode = destination::mode(&settings.file_mode)?;
         let resume = settings.resume;
         let root = PathBuf::from(&settings.incomplete_directory);
         let known = (expected != 0).then(|| {
@@ -1074,7 +1076,7 @@ impl TransferService {
         let partial = known.clone();
         let incomplete = root.clone();
         let (file_task, file_done) = oneshot::channel::<()>();
-        let output = DownloadOutput::Stream(Box::new(move || {
+        let output: OutputFactory = Box::new(move || {
             Box::pin(async move {
                 let size = {
                     let runtime = service.runtime();
@@ -1098,7 +1100,7 @@ impl TransferService {
                 Ok(Box::new(destination::PartialOutput::new(file, done))
                     as Box<dyn TransferOutput>)
             })
-        }));
+        });
         let transfer_cancel = cancel.clone();
         let outcome = async move {
             let handle = {
@@ -1163,15 +1165,20 @@ impl TransferService {
             return;
         };
         let state = state_from_bits(wire.state.0);
+        // Changes to these are persisted on the next flush; byte progress waits.
+        let tracked = |e: &Active| {
+            let t = &e.transfer;
+            (
+                t.state,
+                t.enqueued_at,
+                t.started_at,
+                t.size,
+                e.offset,
+                e.remote_size_invalid,
+            )
+        };
+        let before = tracked(entry);
         let t = &mut entry.transfer;
-        let before = (
-            t.state,
-            t.enqueued_at,
-            t.started_at,
-            t.size,
-            entry.offset,
-            entry.remote_size_invalid,
-        );
         let progress = (t.bytes_transferred, t.average_speed);
         // A transport completion is not a daemon completion: downloads still
         // need to move the file, and failed attempts can be retried.
@@ -1200,16 +1207,7 @@ impl TransferService {
         t.average_speed = wire.average_speed;
         entry.offset = wire.start_offset;
         let t = &entry.transfer;
-        if before
-            != (
-                t.state,
-                t.enqueued_at,
-                t.started_at,
-                t.size,
-                entry.offset,
-                entry.remote_size_invalid,
-            )
-        {
+        if before != tracked(entry) {
             entry.touch();
         } else if progress != (t.bytes_transferred, t.average_speed) {
             // Pure byte progress: persisted less often, published on the next flush.
@@ -1334,11 +1332,7 @@ impl TransferService {
         self.flush_with(false).await;
     }
 
-    /// Like [`Self::flush`], but persists all pending progress too (shutdown).
-    async fn flush_all(&self) {
-        self.flush_with(true).await;
-    }
-
+    /// [`Self::flush`]; with `all`, persists all pending progress too (shutdown).
     async fn flush_with(&self, all: bool) {
         let _write = self.0.writes.lock().await;
         let mut finished = Vec::new();
@@ -1355,9 +1349,7 @@ impl TransferService {
                     continue;
                 }
                 if std::mem::take(&mut entry.changed) && publish {
-                    let mut transfer = entry.transfer.clone();
-                    transfer.refresh_derived(now);
-                    changed.push(transfer);
+                    changed.push(entry.current(now));
                 }
                 let due = entry.dirty
                     || entry.progress
@@ -1375,13 +1367,12 @@ impl TransferService {
                     finished.push(transfer.id.clone());
                 }
                 directions[direction_index(transfer.direction)] = true;
-                updates.push(Snapshot::new(transfer));
+                updates.push(transfer.clone());
             }
             if !changed.is_empty() {
                 // In list order, and under the runtime lock so that a snapshot taken
                 // concurrently is exactly before or after this batch.
-                changed
-                    .sort_unstable_by(|a, b| (a.requested_at, &a.id).cmp(&(b.requested_at, &b.id)));
+                sort_listed(&mut changed);
                 bus.publish(&LiveEvent::TransferUpdated(changed));
             }
             (updates, directions)
@@ -1432,14 +1423,10 @@ impl TransferService {
             .active
             .values()
             .filter(|entry| entry.stored)
-            .map(|entry| {
-                let mut transfer = entry.transfer.clone();
-                transfer.refresh_derived(now);
-                transfer
-            })
+            .map(|entry| entry.current(now))
             .collect::<Vec<_>>();
         drop(runtime);
-        transfers.sort_unstable_by(|a, b| (a.requested_at, &a.id).cmp(&(b.requested_at, &b.id)));
+        sort_listed(&mut transfers);
         (seq, transfers)
     }
 
@@ -1459,9 +1446,8 @@ impl TransferService {
         for transfer in transfers {
             if let Some(entry) = runtime.active.get(&transfer.id) {
                 let removed = transfer.removed;
-                *transfer = entry.transfer.clone();
+                *transfer = entry.current(now);
                 transfer.removed |= removed;
-                transfer.refresh_derived(now);
             }
         }
     }
@@ -1606,17 +1592,18 @@ impl TransferService {
 
 impl DownloadContext {
     async fn new(app: &AppState, batch: Option<Batch>) -> Self {
-        let search_text = if let Some(id) = batch.as_ref().and_then(|b| b.search_id.as_deref()) {
-            match app.services.search.search_text(id).await {
-                Ok(text) => text,
-                Err(error) => {
+        let mut search_text = None;
+        if let Some(id) = batch.as_ref().and_then(|b| b.search_id.as_deref()) {
+            search_text = app
+                .services
+                .search
+                .search_text(id)
+                .await
+                .unwrap_or_else(|error| {
                     tracing::warn!(%error, %id, "could not look up transfer batch search text");
                     None
-                }
-            }
-        } else {
-            None
-        };
+                });
+        }
         Self { batch, search_text }
     }
 }
@@ -1653,6 +1640,11 @@ fn new_transfer(
         elapsed_ms: None,
         remaining_ms: None,
     }
+}
+
+/// Sorts transfers in list order.
+fn sort_listed(transfers: &mut [Transfer]) {
+    transfers.sort_unstable_by(|a, b| (a.requested_at, &a.id).cmp(&(b.requested_at, &b.id)));
 }
 
 fn direction_index(direction: TransferDirection) -> usize {
@@ -1790,6 +1782,22 @@ const OFFLINE_ERROR: &str = "User was offline";
 mod tests {
     use super::*;
 
+    /// A test config that keeps the daemon off the network.
+    pub(super) const OFFLINE: &str = "[soulseek]\nconnect = false\n";
+
+    /// The transfer service of a test app on a new data directory, ready but not started.
+    pub(super) async fn test_service(
+        config: &str,
+    ) -> (TransferService, AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::bootstrap::test_app(dir.path(), config, &[])
+            .await
+            .unwrap();
+        let service = app.services.transfers.clone();
+        service.0.ready.send_replace(Some(Ok(())));
+        (service, app, dir)
+    }
+
     fn upload(filename: &str) -> Transfer {
         new_transfer(TransferDirection::Upload, "peer", filename.into(), 1, None)
     }
@@ -1896,12 +1904,7 @@ mod tests {
 
     #[tokio::test]
     async fn writes_change_only_their_own_list_revision() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = crate::bootstrap::test_app(dir.path(), "[soulseek]\nconnect = false\n", &[])
-            .await
-            .unwrap();
-        let service = app.services.transfers.clone();
-        service.0.ready.send_replace(Some(Ok(())));
+        let (service, _app, _dir) = test_service(OFFLINE).await;
         let revision =
             |direction| service.0.list_revisions[direction_index(direction)].load(Ordering::SeqCst);
         let (download, upload) = (TransferDirection::Download, TransferDirection::Upload);
@@ -1940,11 +1943,7 @@ mod tests {
 
     #[tokio::test]
     async fn flush_publishes_every_change_and_throttles_progress_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = crate::bootstrap::test_app(dir.path(), "[soulseek]\nconnect = false\n", &[])
-            .await
-            .unwrap();
-        let service = app.services.transfers.clone();
+        let (service, app, dir) = test_service(OFFLINE).await;
         let filename = r"album\track.flac";
         let transfer = new_transfer(
             TransferDirection::Download,
@@ -2020,7 +2019,7 @@ mod tests {
         // Shutdown persists pending progress at once.
         wire.bytes_transferred = 60;
         service.update(&id, &wire);
-        service.flush_all().await;
+        service.flush_with(true).await;
         assert_eq!(stored().await.bytes_transferred, 60);
         batches(&mut events);
 

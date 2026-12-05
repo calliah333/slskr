@@ -37,12 +37,12 @@ impl Reply {
 }
 
 async fn harness(file: &str, env: &[(&str, &str)]) -> Harness {
-    harness_with_store(file, env, None).await
+    harness_with_store(file, env, "").await
 }
 
-async fn harness_with_store(file: &str, env: &[(&str, &str)], store: Option<&str>) -> Harness {
+async fn harness_with_store(file: &str, env: &[(&str, &str)], store: &str) -> Harness {
     let dir = tempfile::tempdir().unwrap();
-    if let Some(store) = store {
+    if !store.is_empty() {
         std::fs::write(dir.path().join(store::FILE_NAME), store).unwrap();
     }
     let file = format!("[soulseek]\nconnect = false\n{file}");
@@ -126,7 +126,7 @@ async fn required_without_any_password() {
 
     let hash = crate::auth::hash_password("from the ui").unwrap();
     let store = json!({"version": 1, "settings": {}, "web_password_hash": hash}).to_string();
-    let hashed = harness_with_store("", &[], Some(&store)).await;
+    let hashed = harness_with_store("", &[], &store).await;
     assert!(!required(&hashed.app));
     assert_eq!(hashed.app.setup.code(), None);
 
@@ -752,27 +752,7 @@ async fn login_test_outcomes() {
 }
 
 #[test]
-fn hosts_and_codes() {
-    for host in [
-        "localhost",
-        "LOCALHOST:5030",
-        "127.0.0.1",
-        "127.1.2.3:80",
-        "[::1]:5030",
-        "[::ffff:127.0.0.1]",
-    ] {
-        assert!(auth::loopback_host(host), "{host}");
-    }
-    for host in [
-        "example.com",
-        "localhost.example:5030",
-        "10.0.0.1:5030",
-        "[::1",
-        "::1",
-        "",
-    ] {
-        assert!(!auth::loopback_host(host), "{host}");
-    }
+fn codes_and_urls() {
     assert_eq!(normalize_code(" abcd-efgh jkmn\n"), "ABCDEFGHJKMN");
     assert_eq!(format_code("ABCDEFGHJKMN"), "ABCD-EFGH-JKMN");
     assert_eq!(

@@ -20,7 +20,7 @@ impl MessagingService {
     pub fn new(core: &Core, events: &EventService) -> anyhow::Result<Self> {
         Ok(Self {
             conversations: ConversationService::new(core, events)?,
-            rooms: RoomService::new(core)?,
+            rooms: RoomService::new(core),
         })
     }
 

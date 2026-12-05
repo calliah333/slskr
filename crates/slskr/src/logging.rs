@@ -48,22 +48,12 @@ struct Inner {
     bus: EventBus,
 }
 
-impl Default for LogBuffer {
-    fn default() -> Self {
-        Self::new(EventBus::new())
-    }
-}
-
 impl LogBuffer {
     pub fn new(bus: EventBus) -> Self {
         Self(Arc::new(Inner {
             records: Mutex::new(VecDeque::with_capacity(LOG_BUFFER_CAPACITY)),
             bus,
         }))
-    }
-
-    pub fn snapshot(&self) -> Vec<LogRecord> {
-        self.0.records.locked().iter().cloned().collect()
     }
 
     /// The buffered records and the last bus sequence number they include. Records are
@@ -292,7 +282,7 @@ pub fn routes() -> Routes {
 }
 
 async fn live(_admin: RequireAdmin, State(state): State<AppState>) -> Json<Vec<LogRecord>> {
-    Json(state.core.logs.snapshot())
+    Json(state.core.logs.snapshot_with_seq().1)
 }
 
 async fn list_files(
@@ -348,23 +338,21 @@ async fn get_file(
     Path(filename): Path<String>,
 ) -> ApiResult<axum::response::Response> {
     let file = safe_log_path(&state.core.paths.logs_dir, &filename)?;
-    let data = tokio::fs::read(file).await.map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            ApiError::not_found()
-        } else {
-            ApiError::Internal(e.into())
-        }
-    })?;
-    let body = String::from_utf8_lossy_owned(data);
-    // Return plain text using an explicit response to preserve the log file's media type.
-    let response = axum::http::Response::builder()
-        .header(
-            axum::http::header::CONTENT_TYPE,
-            "text/plain; charset=utf-8",
-        )
-        .body(body)
-        .map_err(anyhow::Error::from)?;
-    Ok(response.into_response())
+    let data = tokio::fs::read(file).await.map_err(io_error)?;
+    let content_type = (
+        axum::http::header::CONTENT_TYPE,
+        "text/plain; charset=utf-8",
+    );
+    Ok(([content_type], String::from_utf8_lossy_owned(data)).into_response())
+}
+
+/// 404 for a missing file, 500 otherwise.
+fn io_error(error: io::Error) -> ApiError {
+    if error.kind() == io::ErrorKind::NotFound {
+        ApiError::not_found()
+    } else {
+        ApiError::Internal(error.into())
+    }
 }
 
 fn safe_log_path(root: &std::path::Path, filename: &str) -> ApiResult<PathBuf> {
@@ -379,21 +367,9 @@ fn safe_log_path(root: &std::path::Path, filename: &str) -> ApiResult<PathBuf> {
     if !filename.to_ascii_lowercase().ends_with(".log") {
         return Err(ApiError::forbidden("Only .log files may be retrieved"));
     }
-    let root = root.canonicalize().map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            ApiError::not_found()
-        } else {
-            ApiError::Internal(e.into())
-        }
-    })?;
+    let root = root.canonicalize().map_err(io_error)?;
     let path = root.join(filename);
-    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            ApiError::not_found()
-        } else {
-            ApiError::Internal(e.into())
-        }
-    })?;
+    let meta = std::fs::symlink_metadata(&path).map_err(io_error)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(ApiError::forbidden("Log path is not a regular file"));
     }

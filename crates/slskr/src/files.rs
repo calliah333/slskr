@@ -125,13 +125,10 @@ fn relative_path(path: &str) -> ApiResult<PathBuf> {
 
 fn confined(root: &FsPath, relative: &FsPath, allow_root: bool) -> ApiResult<PathBuf> {
     let canonical_root = root.canonicalize().map_err(map_io)?;
-    let joined = canonical_root.join(relative);
-    if !allow_root && joined == canonical_root {
-        return Err(ApiError::forbidden(
-            "Operation on the root directory is not permitted",
-        ));
-    }
-    let canonical = joined.canonicalize().map_err(map_io)?;
+    let canonical = canonical_root
+        .join(relative)
+        .canonicalize()
+        .map_err(map_io)?;
     if !canonical.starts_with(&canonical_root) || (!allow_root && canonical == canonical_root) {
         return Err(ApiError::forbidden("Path escapes the configured directory"));
     }
@@ -155,8 +152,8 @@ fn directory(path: &FsPath, relative: &FsPath, recursive: bool) -> ApiResult<Fil
     if !metadata.is_dir() {
         return Err(ApiError::NotFound("Not a directory".into()));
     }
-    let mut files = Vec::new();
-    let mut directories = Vec::new();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut listing = empty_directory(name.into_owned(), relative, &metadata);
     for entry in fs::read_dir(path).map_err(map_io)? {
         let entry = entry.map_err(map_io)?;
         let file_type = entry.file_type().map_err(map_io)?;
@@ -167,20 +164,13 @@ fn directory(path: &FsPath, relative: &FsPath, recursive: bool) -> ApiResult<Fil
         let child_relative = relative.join(&name);
         let metadata = entry.metadata().map_err(map_io)?;
         if file_type.is_dir() {
-            directories.push(if recursive {
+            listing.directories.push(if recursive {
                 directory(&entry.path(), &child_relative, true)?
             } else {
-                FilesystemDirectory {
-                    name,
-                    path: display(&child_relative),
-                    created_at: date(metadata.created()),
-                    modified_at: date(metadata.modified()),
-                    files: Vec::new(),
-                    directories: Vec::new(),
-                }
+                empty_directory(name, &child_relative, &metadata)
             });
         } else if file_type.is_file() {
-            files.push(FilesystemFile {
+            listing.files.push(FilesystemFile {
                 name,
                 path: display(&child_relative),
                 size: metadata.len(),
@@ -189,17 +179,22 @@ fn directory(path: &FsPath, relative: &FsPath, recursive: bool) -> ApiResult<Fil
             });
         }
     }
-    Ok(FilesystemDirectory {
-        name: path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+    Ok(listing)
+}
+
+fn empty_directory(
+    name: String,
+    relative: &FsPath,
+    metadata: &fs::Metadata,
+) -> FilesystemDirectory {
+    FilesystemDirectory {
+        name,
         path: display(relative),
         created_at: date(metadata.created()),
         modified_at: date(metadata.modified()),
-        files,
-        directories,
-    })
+        files: Vec::new(),
+        directories: Vec::new(),
+    }
 }
 
 fn date(value: io::Result<std::time::SystemTime>) -> Timestamp {

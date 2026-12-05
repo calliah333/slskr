@@ -64,11 +64,7 @@ impl Resolvers for AppResolvers {
         let app = self.app();
         Box::pin(async move {
             let app = app?;
-            if app
-                .services
-                .users
-                .is_blacklisted(&username, Some(endpoint.ip()))
-            {
+            if blocked(&app, &username, endpoint) {
                 return Ok(BrowseResponse::default().to_bytes());
             }
             // Usually a cached frame; may encode a snapshot loaded from the cache.
@@ -89,11 +85,7 @@ impl Resolvers for AppResolvers {
         let app = self.app();
         Box::pin(async move {
             let app = app?;
-            if app
-                .services
-                .users
-                .is_blacklisted(&username, Some(endpoint.ip()))
-            {
+            if blocked(&app, &username, endpoint) {
                 return Ok(Vec::new());
             }
             app.services
@@ -112,22 +104,18 @@ impl Resolvers for AppResolvers {
         Box::pin(async move {
             let app = app?;
             let options = app.options.get();
-            let picture = match Some(options.soulseek.picture.as_str())
-                .filter(|path| !path.trim().is_empty())
-            {
-                Some(path) => match read_picture(Path::new(path)).await {
-                    Ok(bytes) => Some(bytes),
-                    Err(error) => {
+            let path = options.soulseek.picture.as_str();
+            let picture = if path.trim().is_empty() {
+                None
+            } else {
+                read_picture(Path::new(path))
+                    .await
+                    .inspect_err(|error| {
                         tracing::warn!(%error, "could not read configured Soulseek picture");
-                        None
-                    }
-                },
-                None => None,
+                    })
+                    .ok()
             };
-            let (slots, queue_length, has_free_upload_slot) = if app
-                .services
-                .users
-                .is_blacklisted(&username, Some(endpoint.ip()))
+            let (slots, queue_length, has_free_upload_slot) = if blocked(&app, &username, endpoint)
             {
                 (0, i32::MAX as u32, false)
             } else {
@@ -187,17 +175,12 @@ impl Resolvers for AppResolvers {
                 tokio::task::spawn_blocking(move || (shares.search(&query, limit), permit))
                     .await
                     .ok()?;
-            let files = files.ok()?;
             if files.is_empty() {
                 return None;
             }
             if !options.blacklist.cidrs.is_empty() {
                 let endpoint = app.client.get_user_endpoint(&username).await.ok()?;
-                if app
-                    .services
-                    .users
-                    .is_blacklisted(&username, Some(endpoint.ip()))
-                {
+                if blocked(&app, &username, endpoint) {
                     return None;
                 }
             }
@@ -224,11 +207,7 @@ impl Resolvers for AppResolvers {
         let app = self.app();
         Box::pin(async move {
             let app = app?;
-            if app
-                .services
-                .users
-                .is_blacklisted(&username, Some(endpoint.ip()))
-            {
+            if blocked(&app, &username, endpoint) {
                 return Err(Error::DownloadEnqueue("File not shared.".into()));
             }
             let transfers = app.services.transfers.clone();
@@ -250,11 +229,7 @@ impl Resolvers for AppResolvers {
         let app = self.app();
         Box::pin(async move {
             let app = app.ok()?;
-            if app
-                .services
-                .users
-                .is_blacklisted(&username, Some(endpoint.ip()))
-            {
+            if blocked(&app, &username, endpoint) {
                 return None;
             }
             app.services.transfers.place_in_queue(&username, &filename)
@@ -271,21 +246,11 @@ async fn search_permit(
         Ok(permit) => Some(permit),
         Err(TryAcquireError::Closed) => None,
         Err(TryAcquireError::NoPermits) => {
-            let mut count = queued.load(Ordering::Relaxed);
-            loop {
-                if count >= limit {
-                    return None;
-                }
-                match queued.compare_exchange_weak(
-                    count,
-                    count + 1,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => count = actual,
-                }
-            }
+            queued
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    (count < limit).then_some(count + 1)
+                })
+                .ok()?;
             let _queued = std::mem::DropGuard::new(queued, |queued| {
                 queued.fetch_sub(1, Ordering::Relaxed);
             });
@@ -319,6 +284,12 @@ async fn read_picture(path: &Path) -> std::io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+fn blocked(app: &AppState, username: &str, endpoint: SocketAddr) -> bool {
+    app.services
+        .users
+        .is_blacklisted(username, Some(endpoint.ip()))
 }
 
 fn other(error: impl std::fmt::Display) -> Error {

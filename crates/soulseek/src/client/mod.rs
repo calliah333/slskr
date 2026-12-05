@@ -7,7 +7,7 @@
 //! * Server and peer operations require the client to be `CONNECTED | LOGGED_IN`
 //!   → otherwise [`Error::InvalidState`] (message includes the current state,
 //!   e.g. `"The server connection must be connected and logged in to ... (currently: Disconnected)"`).
-//! * Request/response operations wait at most [`ClientOptions::message_timeout`]
+//! * Request/response operations wait at most 5 seconds
 //!   for the response → [`Error::Timeout`].
 //! * Operations without a [`CancellationToken`] are cancelled by dropping the
 //!   future. Long-running operations (searches, browse, peer requests,
@@ -29,34 +29,25 @@ mod server_ops;
 mod transfers;
 
 use crate::sync::Shared as _;
-use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::error::{Error, Result};
 use crate::events::Event;
-use crate::model::{
-    ClientState, DistributedNetworkInfo, Search, SearchQuery, SearchResponse, SearchScope,
-    ServerInfo, Transfer,
-};
+use crate::model::{ClientState, DistributedNetworkInfo, ServerInfo, Transfer};
 use crate::net::rate::RateLimiter;
 use crate::net::waiter::Waiter;
-use crate::options::{ClientOptions, SearchOptions, TransferOptions};
+use crate::options::ClientOptions;
 use crate::resolvers::Resolvers;
 
-/// Major client version sent at login.
-pub const MAJOR_VERSION: u32 = 170;
 /// Capacity of the event broadcast channel; slower subscribers observe
 /// [`broadcast::error::RecvError::Lagged`].
 pub const EVENT_CHANNEL_CAPACITY: usize = 16384;
@@ -69,59 +60,28 @@ impl<T: AsyncRead + AsyncSeek + Send + Unpin> TransferInput for T {}
 pub trait TransferOutput: AsyncWrite + AsyncSeek + Send + Unpin {}
 impl<T: AsyncWrite + AsyncSeek + Send + Unpin> TransferOutput for T {}
 
-/// Creates the download destination; invoked once, when data is about to arrive.
+/// Creates the download destination; invoked once, when data is about to arrive. The
+/// writer is seeked to the start offset when
+/// [`TransferOptions::seek_output_stream_automatically`], and flushed and dropped on
+/// completion.
 pub type OutputFactory =
     Box<dyn FnOnce() -> BoxFuture<'static, Result<Box<dyn TransferOutput>>> + Send>;
 /// Creates the upload source given the start offset requested by the peer;
 /// invoked once, when the transfer starts. The source is seeked to the offset
-/// when [`TransferOptions::seek_input_stream_automatically`] is set.
+/// when [`crate::options::TransferOptions::seek_input_stream_automatically`] is set.
 pub type InputFactory =
     Box<dyn FnOnce(u64) -> BoxFuture<'static, Result<Box<dyn TransferInput>>> + Send>;
 
-/// Destination of a download.
-pub enum DownloadOutput {
-    /// Local file: created or truncated when `start_offset` is zero. Resuming
-    /// preserves the prefix, writes from the requested offset and truncates
-    /// any stale tail on success.
-    File(PathBuf),
-    /// Caller-provided writer, seeked to `start_offset` when
-    /// [`TransferOptions::seek_output_stream_automatically`]; flushed and dropped on completion.
-    Stream(OutputFactory),
-}
-
-impl fmt::Debug for DownloadOutput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::File(path) => f.debug_tuple("File").field(path).finish(),
-            Self::Stream(_) => f.write_str("Stream(<factory>)"),
-        }
-    }
-}
-
-/// Source of an upload.
-pub enum UploadInput {
-    /// Local file; the size is taken from its metadata (missing file → [`Error::Io`]).
-    File(PathBuf),
-    /// Caller-provided reader of `size` bytes.
-    Stream { size: u64, factory: InputFactory },
-}
-
-impl fmt::Debug for UploadInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::File(path) => f.debug_tuple("File").field(path).finish(),
-            Self::Stream { size, .. } => f
-                .debug_struct("Stream")
-                .field("size", size)
-                .finish_non_exhaustive(),
-        }
-    }
+/// Source of an upload: a reader of `size` bytes.
+pub struct UploadInput {
+    pub size: u64,
+    pub factory: InputFactory,
 }
 
 /// An enqueued transfer; resolves to the final transfer snapshot.
 ///
 /// Dropping the handle does not cancel the transfer; use the
-/// [`CancellationToken`] passed when enqueueing.
+/// [`CancellationToken`](tokio_util::sync::CancellationToken) passed when enqueueing.
 #[derive(Debug)]
 pub struct TransferHandle {
     token: u32,
@@ -132,11 +92,6 @@ impl TransferHandle {
     /// Handle for the transfer with `token` whose task sends its outcome on `completion`.
     pub(crate) fn new(token: u32, completion: oneshot::Receiver<Result<Transfer>>) -> Self {
         Self { token, completion }
-    }
-
-    /// Local token of the transfer.
-    pub fn token(&self) -> u32 {
-        self.token
     }
 
     /// Waits for the transfer to finish. `Ok` carries a snapshot in state
@@ -191,9 +146,6 @@ pub(crate) struct ClientInner {
     pub(crate) resolvers: Arc<dyn Resolvers>,
     pub(crate) events: broadcast::Sender<Event>,
     pub(crate) session: RwLock<Session>,
-    /// Sequential token counter; `None` for random tokens (see
-    /// [`ClientOptions::starting_token`]).
-    pub(crate) next_token: Option<AtomicU32>,
     pub(crate) waiter: Waiter,
     pub(crate) server: server::ServerConnection,
     pub(crate) peers: peers::PeerManager,
@@ -202,10 +154,6 @@ pub(crate) struct ClientInner {
     pub(crate) distributed: distributed::DistributedManager,
     pub(crate) upload_limiter: RateLimiter,
     pub(crate) download_limiter: RateLimiter,
-    /// Snapshots of active and queued downloads by token, updated on every change.
-    pub(crate) downloads: RwLock<HashMap<u32, Transfer>>,
-    /// Snapshots of active and queued uploads by token, updated on every change.
-    pub(crate) uploads: RwLock<HashMap<u32, Transfer>>,
 }
 
 impl ClientInner {
@@ -295,7 +243,6 @@ impl SoulseekClient {
     /// Creates a disconnected client. Nothing is started until [`Self::connect`].
     pub fn new(options: ClientOptions, resolvers: Arc<dyn Resolvers>) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let next_token = options.starting_token.map(AtomicU32::new);
         let upload_limiter = RateLimiter::new(u64::from(options.maximum_upload_speed) * 1024);
         let download_limiter = RateLimiter::new(u64::from(options.maximum_download_speed) * 1024);
         Self {
@@ -304,7 +251,6 @@ impl SoulseekClient {
                 resolvers,
                 events,
                 session: RwLock::new(Session::default()),
-                next_token,
                 waiter: Waiter::new(),
                 server: server::ServerConnection::default(),
                 peers: peers::PeerManager::new(),
@@ -313,8 +259,6 @@ impl SoulseekClient {
                 distributed: distributed::DistributedManager::new(),
                 upload_limiter,
                 download_limiter,
-                downloads: RwLock::new(HashMap::new()),
-                uploads: RwLock::new(HashMap::new()),
             }),
         }
     }
@@ -356,11 +300,6 @@ impl SoulseekClient {
         self.read_session(|s| s.ip_endpoint)
     }
 
-    /// Server port of the current/last connection.
-    pub fn port(&self) -> Option<u16> {
-        self.read_session(|s| s.ip_endpoint.map(|e| e.port()))
-    }
-
     /// Information sent by the server upon login.
     pub fn server_info(&self) -> ServerInfo {
         self.read_session(|s| s.server_info.clone())
@@ -376,116 +315,13 @@ impl SoulseekClient {
         self.inner.options.reading().clone()
     }
 
-    /// Resolvers answering incoming peer requests.
-    pub fn resolvers(&self) -> Arc<dyn Resolvers> {
-        self.inner.resolvers.clone()
-    }
-
-    /// Major client version ([`MAJOR_VERSION`]).
-    pub fn major_version(&self) -> u32 {
-        MAJOR_VERSION
-    }
-
-    /// Minor client version ([`ClientOptions::minor_version`]).
-    pub fn minor_version(&self) -> u32 {
-        self.inner.options.reading().minor_version
-    }
-
-    /// Snapshot of active and queued downloads.
-    pub fn downloads(&self) -> Vec<Transfer> {
-        self.inner.downloads.reading().values().cloned().collect()
-    }
-
-    /// Snapshot of active and queued uploads.
-    pub fn uploads(&self) -> Vec<Transfer> {
-        self.inner.uploads.reading().values().cloned().collect()
-    }
-
-    /// Next token for client operations: random in `0..=i32::MAX`, or counting up from
-    /// [`ClientOptions::starting_token`] and wrapping to 0 after `i32::MAX`.
+    /// Next token for client operations: random in `0..=i32::MAX`. Tokens authenticate
+    /// connections a peer makes back to us (`PierceFirewall`), and search tokens are
+    /// visible to the whole distributed network, so they must not be predictable.
     pub fn get_next_token(&self) -> u32 {
-        let Some(counter) = &self.inner.next_token else {
-            let mut bytes = [0; 4];
-            getrandom::fill(&mut bytes).expect("the operating system's random number generator");
-            return u32::from_le_bytes(bytes) & i32::MAX as u32;
-        };
-        let mut current = counter.load(Ordering::Relaxed);
-        loop {
-            let next = if current >= i32::MAX as u32 {
-                0
-            } else {
-                current + 1
-            };
-            match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(token) => return token,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    /// [`Self::search`], collecting the accepted responses.
-    pub async fn search_collect(
-        &self,
-        query: SearchQuery,
-        scope: SearchScope,
-        token: Option<u32>,
-        options: SearchOptions,
-        cancel: CancellationToken,
-    ) -> Result<(Search, Vec<SearchResponse>)> {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let search = self
-            .search(query, scope, token, options, tx, cancel)
-            .await?;
-        let mut responses = Vec::new();
-        while let Ok(response) = rx.try_recv() {
-            responses.push(response);
-        }
-        Ok((search, responses))
-    }
-
-    /// [`Self::enqueue_download`] and wait for completion.
-    #[expect(clippy::too_many_arguments)]
-    pub async fn download(
-        &self,
-        username: &str,
-        filename: &str,
-        output: DownloadOutput,
-        size: Option<u64>,
-        start_offset: u64,
-        token: Option<u32>,
-        options: TransferOptions,
-        cancel: CancellationToken,
-    ) -> Result<Transfer> {
-        self.enqueue_download(
-            username,
-            filename,
-            output,
-            size,
-            start_offset,
-            token,
-            options,
-            cancel,
-        )
-        .await?
-        .wait()
-        .await
-    }
-
-    /// [`Self::enqueue_upload`] and wait for completion.
-    pub async fn upload(
-        &self,
-        username: &str,
-        filename: &str,
-        input: UploadInput,
-        token: Option<u32>,
-        options: TransferOptions,
-        cancel: CancellationToken,
-    ) -> Result<Transfer> {
-        self.enqueue_upload(username, filename, input, token, options, cancel)
-            .await?
-            .wait()
-            .await
+        let mut bytes = [0; 4];
+        getrandom::fill(&mut bytes).expect("the operating system's random number generator");
+        u32::from_le_bytes(bytes) & i32::MAX as u32
     }
 }
 
@@ -494,36 +330,15 @@ mod tests {
     use super::*;
     use crate::resolvers::DefaultResolvers;
 
-    fn client(starting_token: u32) -> SoulseekClient {
-        let options = ClientOptions {
-            starting_token: Some(starting_token),
-            ..Default::default()
-        };
-        SoulseekClient::new(options, Arc::new(DefaultResolvers))
+    fn client() -> SoulseekClient {
+        SoulseekClient::new(ClientOptions::default(), Arc::new(DefaultResolvers))
     }
 
     #[test]
-    fn initial_state() {
-        let c = client(0);
+    fn tokens_are_random() {
+        let c = client();
         assert_eq!(c.state(), ClientState::DISCONNECTED);
         assert_eq!(c.username(), None);
-        assert!(c.downloads().is_empty());
-        assert_eq!(c.major_version(), MAJOR_VERSION);
-    }
-
-    #[test]
-    fn tokens_increment_and_wrap() {
-        let c = client(5);
-        assert_eq!(c.get_next_token(), 5);
-        assert_eq!(c.get_next_token(), 6);
-        let c = client(i32::MAX as u32);
-        assert_eq!(c.get_next_token(), i32::MAX as u32);
-        assert_eq!(c.get_next_token(), 0);
-    }
-
-    #[test]
-    fn tokens_are_random_by_default() {
-        let c = SoulseekClient::new(ClientOptions::default(), Arc::new(DefaultResolvers));
         let tokens: std::collections::HashSet<u32> = (0..64).map(|_| c.get_next_token()).collect();
         assert!(tokens.len() > 60, "tokens repeat: {tokens:?}");
         assert!(tokens.iter().all(|&token| token <= i32::MAX as u32));
@@ -537,7 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn state_changes_are_broadcast() {
-        let c = client(0);
+        let c = client();
         let mut rx = c.subscribe();
         c.inner
             .set_state(ClientState::CONNECTING, Some("Connecting".into()), None);

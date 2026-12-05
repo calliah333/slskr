@@ -148,7 +148,7 @@ fn negotiates_precompressed_variants() {
         ("identity", None, "\"abc\""),
         ("", None, "\"abc\""),
     ] {
-        let response = respond(&asset, &headers(accept));
+        let response = respond(Some(asset.clone()), &headers(accept));
         let headers = response.headers();
         assert_eq!(
             headers

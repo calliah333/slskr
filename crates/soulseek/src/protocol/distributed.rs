@@ -48,10 +48,6 @@ impl DistributedPingRequest {
             .code_u8(DistributedCode::Ping.as_u8())
             .build()
     }
-
-    pub fn decode(_r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        Ok(Self)
-    }
 }
 
 /// Ping reply carrying a token; the token is optional on the wire and defaults to `0`.
@@ -183,14 +179,6 @@ impl EmbeddedMessage {
         })
     }
 
-    /// Body (code + payload, no length prefix) of the embedded distributed message.
-    pub fn distributed_body(&self) -> Bytes {
-        let mut out = BytesMut::with_capacity(1 + self.payload.len());
-        out.put_u8(self.distributed_code);
-        out.put_slice(&self.payload);
-        out.freeze()
-    }
-
     /// Length-prefixed frame of the unwrapped distributed message, suitable for
     /// broadcasting to distributed children.
     pub fn distributed_frame(&self) -> Bytes {
@@ -200,11 +188,6 @@ impl EmbeddedMessage {
         out.put_u8(self.distributed_code);
         out.put_slice(&self.payload);
         out.freeze()
-    }
-
-    /// Decodes the embedded distributed message.
-    pub fn decode_distributed(&self) -> Result<DistributedIncoming, ProtocolError> {
-        DistributedIncoming::decode(self.distributed_body())
     }
 }
 
@@ -309,12 +292,6 @@ mod tests {
         let frame = resp.to_bytes();
         assert_eq!(frame.len(), 4 + 1 + 4);
         assert_eq!(decode(frame), DistributedIncoming::Ping(resp));
-
-        let mut r = MessageReader::new(Bytes::new());
-        assert_eq!(
-            DistributedPingRequest::decode(&mut r).unwrap(),
-            DistributedPingRequest
-        );
     }
 
     #[test]
@@ -366,11 +343,6 @@ mod tests {
             query: "some query".into(),
         };
         assert_eq!(e.distributed_frame(), expected.to_bytes());
-        assert_eq!(e.distributed_body(), body(expected.to_bytes()));
-        assert_eq!(
-            e.decode_distributed().unwrap(),
-            DistributedIncoming::SearchRequest(expected)
-        );
     }
 
     #[test]
@@ -382,7 +354,7 @@ mod tests {
         assert_eq!(e.distributed_code, 4);
         assert_eq!(&e.payload[..], &[1, 0, 0, 0]);
         assert_eq!(
-            e.decode_distributed().unwrap(),
+            decode(e.distributed_frame()),
             DistributedIncoming::BranchLevel(DistributedBranchLevel { level: 1 })
         );
     }
