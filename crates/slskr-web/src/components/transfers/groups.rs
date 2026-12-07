@@ -387,7 +387,7 @@ fn totals(user: &UserLayout) -> String {
 }
 
 /// A folder row's status: one badge when every file is in the same state, otherwise
-/// a count per unfinished, failed or cancelled state (succeeded files are then left out).
+/// a count per unfinished, failed or cancelled state. Succeeded files get no badge.
 fn folder_status(counts: Counts) -> impl IntoView + use<> {
     let states = [
         (counts.active, "primary", "activity", "Active"),
@@ -400,7 +400,7 @@ fn folder_status(counts: Counts) -> impl IntoView + use<> {
     let present = states.iter().filter(|(count, ..)| *count > 0).count();
     let badges = states
         .into_iter()
-        .filter(|&(count, .., label)| count > 0 && (present == 1 || label != "Succeeded"))
+        .filter(|&(count, .., label)| count > 0 && label != "Succeeded")
         .map(|(count, variant, icon, label)| {
             // Several states share the narrow column on one line: icon and count, with
             // the words in the tooltip.
@@ -714,9 +714,12 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
             <td class="transfer-table__progress">{progress}</td>
             <td class="transfer-table__status">
                 {move || {
+                    // "Finished …" in the progress column already says it succeeded.
                     let state = state.get();
-                    let (variant, icon) = state_badge(state);
-                    view! { <Badge variant=variant icon=icon text=state.label() class="transfer-state"/> }
+                    (state != State::Succeeded).then(|| {
+                        let (variant, icon) = state_badge(state);
+                        view! { <Badge variant=variant icon=icon text=state.label() class="transfer-state"/> }
+                    })
                 }}
             </td>
             <td class="actions">

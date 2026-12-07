@@ -602,19 +602,19 @@ fn action_icon(done: bool) -> &'static str {
     if done { "trash-2" } else { "circle-stop" }
 }
 
-/// The search state as a coloured badge.
-fn state_badge(state: SearchState) -> impl IntoView {
+/// The search state as a coloured badge; none once it completed normally.
+fn state_badge(state: SearchState) -> Option<impl IntoView> {
     let (class, icon) = match state {
         SearchState::Errored => ("badge badge--danger", "circle-x"),
         SearchState::Cancelled => ("badge badge--warning", "circle-stop"),
         SearchState::InProgress => ("badge badge--primary", "loader-circle"),
         SearchState::Requested | SearchState::Queued => ("badge", "clock"),
-        _ => ("badge badge--success", "check"),
+        _ => return None,
     };
     let spin = state == SearchState::InProgress;
-    view! {
+    Some(view! {
         <span class=format!("{class} search-state") title=state.label()>
             <Icon name=icon spin=spin/><span class="search-state__label">{state.label()}</span>
         </span>
-    }
+    })
 }

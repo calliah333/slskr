@@ -199,7 +199,7 @@ pub fn Shares() -> impl IntoView {
                                                     } else if scanning.get() {
                                                         view! { <Badge variant="primary" text="Scanning"/> }.into_any()
                                                     } else if scanned {
-                                                        view! { <Badge variant="success" text="Shared"/> }.into_any()
+                                                        ().into_any()
                                                     } else {
                                                         view! { <Badge text="Not scanned"/> }.into_any()
                                                     }}

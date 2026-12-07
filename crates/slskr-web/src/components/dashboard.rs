@@ -20,7 +20,7 @@ use crate::{
     components::app::AppContext,
     config,
     services::util,
-    ui::{Alert, Badge, Card, Icon, PageHeader, TabItem, Tabs},
+    ui::{Alert, Badge, Card, PageHeader, TabItem, Tabs},
 };
 use charts::{ChartLegend, HistoryChart, Sparkline};
 
@@ -293,15 +293,10 @@ fn table_skeleton(columns: usize) -> AnyView {
 #[component]
 fn SummaryStats(summary: Slot<TransferSummaryReport>) -> impl IntoView {
     let tile = move |label: &'static str,
-                     icon: &'static str,
-                     class: &'static str,
                      values: fn(&TransferSummaryReport) -> (String, String)| {
         view! {
             <div class="stat summary-stat">
-                <div class="summary-stat__head">
-                    <div class="stat__label">{label}</div>
-                    <Icon name=icon size="sm" class=class/>
-                </div>
+                <div class="stat__label">{label}</div>
                 {move || match summary.get() {
                     Some(Ok(report)) => {
                         let (value, hint) = values(&report);
@@ -321,21 +316,21 @@ fn SummaryStats(summary: Slot<TransferSummaryReport>) -> impl IntoView {
     };
     view! {
         <div class="stats summary-stats" aria-label="Period summary">
-            {tile("Downloaded", "download", "series-download", |report| (
+            {tile("Downloaded", |report| (
                 pretty_bytes(bytes(report, TransferDirection::Download)),
                 util::plural(count(report, TransferDirection::Download), "file", "files"),
             ))}
-            {tile("Uploaded", "upload", "series-upload", |report| (
+            {tile("Uploaded", |report| (
                 pretty_bytes(bytes(report, TransferDirection::Upload)),
                 util::plural(count(report, TransferDirection::Upload), "file", "files"),
             ))}
-            {tile("Share ratio", "arrow-up-down", "muted", |report| {
+            {tile("Share ratio", |report| {
                 let down = bytes(report, TransferDirection::Download);
                 let up = bytes(report, TransferDirection::Upload);
                 let ratio = match (up, down) { (_, 0) => "—".to_owned(), (up, down) if up > 0 && (up as f64) < down as f64 * 0.01 => "< 0.01".to_owned(), (up, down) => format!("{:.2}", up as f64 / down as f64) };
                 (ratio, String::new())
             })}
-            {tile("Distinct peers", "users", "muted", |report| {
+            {tile("Distinct peers", |report| {
                 let peers = |direction| report.get(&direction)
                     .and_then(|states| states.get(&TransferState::Succeeded))
                     .map_or(0, |summary| summary.distinct_users);
@@ -380,22 +375,10 @@ fn LiveStats() -> impl IntoView {
             })
         })
     };
-    let tile = move |label: &'static str,
-                     icon: &'static str,
-                     upload: bool,
-                     value: fn(&CurrentMetrics) -> String,
-                     extra: AnyView| {
-        let class = if upload {
-            "live-stat__icon series-upload"
-        } else {
-            "live-stat__icon series-download"
-        };
+    let tile = move |label: &'static str, value: fn(&CurrentMetrics) -> String, extra: AnyView| {
         view! {
             <div class="stat live-stat">
-                <div class="live-stat__head">
-                    <div class="stat__label">{label}</div>
-                    <Icon name=icon size="sm" class=class/>
-                </div>
+                <div class="stat__label">{label}</div>
                 <div class="stat__value stat__value--lg">{move || metrics.with(value)}</div>
                 {extra}
             </div>
@@ -406,19 +389,19 @@ fn LiveStats() -> impl IntoView {
     };
     view! {
         <section class="stats live-stats" aria-label="Live transfers">
-            {tile("Downloading", "download", false, |m| util::format_speed(m.downloads.in_progress.total_speed),
+            {tile("Downloading", |m| util::format_speed(m.downloads.in_progress.total_speed),
                 view! {
                     {hint(|m| active(m.downloads.in_progress.files, m.downloads.in_progress.users))}
                     <Sparkline values=spark(false) class="series-download"/>
                 }.into_any())}
-            {tile("Queued downloads", "clock", false, |m| util::group_digits(m.downloads.queued.files),
+            {tile("Queued downloads", |m| util::group_digits(m.downloads.queued.files),
                 hint(|m| format!("{} · {}", pretty_bytes(m.downloads.queued.bytes), util::plural(m.downloads.queued.users, "user", "users"))))}
-            {tile("Uploading", "upload", true, |m| util::format_speed(m.uploads.in_progress.total_speed),
+            {tile("Uploading", |m| util::format_speed(m.uploads.in_progress.total_speed),
                 view! {
                     {hint(|m| active(m.uploads.in_progress.files, m.uploads.in_progress.users))}
                     <Sparkline values=spark(true) class="series-upload"/>
                 }.into_any())}
-            {tile("Queued uploads", "clock", true, |m| util::group_digits(m.uploads.queued.files),
+            {tile("Queued uploads", |m| util::group_digits(m.uploads.queued.files),
                 hint(|m| format!("{} · {}", pretty_bytes(m.uploads.queued.bytes), util::plural(m.uploads.queued.users, "user", "users"))))}
         </section>
     }

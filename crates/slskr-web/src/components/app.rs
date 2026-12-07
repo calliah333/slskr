@@ -476,7 +476,7 @@ fn ConnectButton(state: RwSignal<State>) -> impl IntoView {
             ) {
                 ("away", "Connecting", true)
             } else if state.connection_watchdog.is_attempting_connection {
-                ("away", "Waiting to Reconnect", false)
+                ("away", "Waiting to reconnect", false)
             } else {
                 ("offline", "Disconnected", false)
             }

@@ -968,9 +968,9 @@ code:not(.code) {
   border-radius: 50%;
   background: hsl(var(--muted-foreground));
 }
-.status-dot--online { background: hsl(var(--success)); box-shadow: 0 0 0 3px hsl(var(--success) / 0.2); }
-.status-dot--away { background: hsl(var(--warning)); box-shadow: 0 0 0 3px hsl(var(--warning) / 0.2); }
-.status-dot--offline { background: hsl(var(--destructive)); box-shadow: 0 0 0 3px hsl(var(--destructive) / 0.2); }
+.status-dot--online { background: hsl(var(--success)); }
+.status-dot--away { background: hsl(var(--warning)); }
+.status-dot--offline { background: hsl(var(--destructive)); }
 
 /* Description list: <dl class="dl"><dt/><dd/></dl> */
 .dl { display: grid; grid-template-columns: minmax(8rem, max-content) 1fr; gap: var(--space-2) var(--space-6); }

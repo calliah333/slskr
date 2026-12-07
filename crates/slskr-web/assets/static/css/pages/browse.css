@@ -196,7 +196,7 @@
 .users-error__actions { margin-top: var(--space-2); }
 .users-profile__identity { display: flex; align-items: center; gap: var(--space-4); flex: 1 1 16rem; min-width: 0; }
 .users-profile__name { min-width: 0; }
-.users-presence .status-dot { margin-right: 0.125rem; box-shadow: none; }
+.users-presence .status-dot { margin-right: 0.125rem; }
 .users-profile__about { display: flex; flex-wrap: wrap; gap: var(--space-6); align-items: flex-start; }
 .users-profile__description { flex: 1 1 18rem; min-width: 0; }
 .users-description { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }

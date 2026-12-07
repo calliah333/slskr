@@ -336,7 +336,7 @@
 .nicklist__list { flex: 1 1 0; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 0 var(--space-1) var(--space-2); }
 .nick-row { display: flex; align-items: center; gap: var(--space-2); height: 1.5rem; padding: 0 var(--space-2); border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.75rem; }
 .nick-row:hover { background: hsl(var(--accent)); }
-.nick-row .status-dot { box-shadow: none; width: 0.4375rem; height: 0.4375rem; }
+.nick-row .status-dot { width: 0.4375rem; height: 0.4375rem; }
 .nick-row__name { flex: 1 1 auto; text-decoration: none; }
 .nick-row__name:hover { text-decoration: underline; }
 .nick-row--self .nick-row__name { font-weight: 800; }
