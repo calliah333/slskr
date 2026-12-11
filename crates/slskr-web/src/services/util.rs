@@ -270,27 +270,78 @@ pub fn set_session_item(key: &str, value: &str) {
     }
 }
 
+/// A value [`stored`] can keep as text.
+pub trait Storable: Clone + PartialEq + Send + Sync + 'static {
+    fn encode(&self) -> String;
+    /// `None` for text this type does not write, e.g. from an older version.
+    fn decode(text: &str) -> Option<Self>;
+}
+
+impl Storable for bool {
+    fn encode(&self) -> String {
+        if *self { "1" } else { "0" }.to_owned()
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        match text {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+impl Storable for String {
+    fn encode(&self) -> String {
+        self.clone()
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        Some(text.to_owned())
+    }
+}
+
+/// Flags, e.g. which chart series are shown: `"10"` for `[true, false]`.
+impl<const N: usize> Storable for [bool; N] {
+    fn encode(&self) -> String {
+        self.iter()
+            .map(|set| if *set { '1' } else { '0' })
+            .collect()
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let flags: Vec<bool> = text
+            .chars()
+            .map(|c| bool::decode(&c.to_string()))
+            .collect::<Option<_>>()?;
+        flags.try_into().ok()
+    }
+}
+
 /// A view preference kept in this browser's local storage under `key`, so it survives
-/// reloads. Starts `false` when nothing is stored or storage is unavailable.
-pub fn stored_flag(key: &'static str) -> leptos::prelude::RwSignal<bool> {
+/// changing pages and reloads. Starts at `default` when nothing (or something this
+/// version does not read) is stored, or storage is unavailable; storing the default
+/// removes the key.
+pub fn stored<T: Storable>(key: &'static str, default: T) -> leptos::prelude::RwSignal<T> {
     use leptos::prelude::{Effect, Get, RwSignal};
     let storage = || web_sys::window()?.local_storage().ok().flatten();
-    let flag = RwSignal::new(
+    let value = RwSignal::new(
         storage()
             .and_then(|storage| storage.get_item(key).ok().flatten())
-            .is_some_and(|value| value == "1"),
+            .and_then(|text| T::decode(&text))
+            .unwrap_or_else(|| default.clone()),
     );
     Effect::new(move |_| {
-        let set = flag.get();
+        let current = value.get();
         if let Some(storage) = storage() {
-            let _ = if set {
-                storage.set_item(key, "1")
-            } else {
+            let _ = if current == default {
                 storage.remove_item(key)
+            } else {
+                storage.set_item(key, &current.encode())
             };
         }
     });
-    flag
+    value
 }
 
 #[cfg(test)]

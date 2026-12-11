@@ -100,7 +100,7 @@ fn LiveLog() -> impl IntoView {
     let paused = RwSignal::new(false);
     let received = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let min_level = RwSignal::new(String::from("trace"));
+    let min_level = util::stored("slskr-logs-level", String::from("trace"));
     let query = RwSignal::new(String::new());
     let view_ref = NodeRef::<Div>::new();
     let at_bottom = StoredValue::new(true);

@@ -77,6 +77,17 @@ enum Filter {
     Failed,
 }
 
+/// Stored by its label: each list remembers its filter.
+impl util::Storable for Filter {
+    fn encode(&self) -> String {
+        self.label().to_owned()
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|filter| filter.label() == text)
+    }
+}
+
 impl Filter {
     const ALL: [Self; 6] = [
         Self::All,
@@ -488,7 +499,14 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let selected = RwSignal::new(HashSet::<String>::new());
     let details = RwSignal::new(None::<String>);
     let now = RwSignal::new(Timestamp::now());
-    let filter = RwSignal::new(Filter::All);
+    let filter = util::stored(
+        if direction == TransferDirection::Download {
+            "slskr-downloads-filter"
+        } else {
+            "slskr-uploads-filter"
+        },
+        Filter::All,
+    );
     let query = RwSignal::new(String::new());
     let confirm_cancel = RwSignal::new(false);
     let is_download = direction == TransferDirection::Download;
@@ -772,7 +790,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         change,
         details,
         now,
-        collapse: util::stored_flag(COLLAPSED_KEY),
+        collapse: util::stored(COLLAPSED_KEY, false),
         share_root: RwSignal::new(None),
     };
     if !is_download {
@@ -798,7 +816,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         });
     };
 
-    let compact = util::stored_flag(COMPACT_KEY);
+    let compact = util::stored(COMPACT_KEY, false);
     let busy = Signal::derive(move || working.with(Option::is_some));
     let has_failed = Signal::derive(move || counts.with(|counts| counts.failed > 0));
     let has_open = Signal::derive(move || counts.with(|c| c.active + c.queued + c.retrying > 0));

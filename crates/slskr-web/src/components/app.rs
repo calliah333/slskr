@@ -27,6 +27,7 @@ use crate::{
     services::{
         api,
         events::{Event, Events, Status, Topic},
+        util,
     },
     ui::{Alert, Brand, Icon, Loading, Modal, ModalAction, StatusDot, ThemeToggle, theme},
 };
@@ -342,17 +343,55 @@ fn is_current(current: &str, base: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether `current` is a page of the main navigation section at `path`.
+fn in_section(current: &str, base: &str, path: &str) -> bool {
+    is_current(current, base, path) || (path == "/chat" && is_current(current, base, "/rooms"))
+}
+
+/// A main navigation tab. It returns to where its section was left in this browser tab
+/// (the browsed user and folder, the open search, the System tab, ...); on its own
+/// section it leads to the section's start.
 #[component]
 fn NavLink(path: &'static str, icon: &'static str, label: &'static str) -> impl IntoView {
     let base = config::url_base();
-    let href = format!("{base}{path}");
+    let root = format!("{base}{path}");
+    let key = format!("slskr.location{path}");
     let location = use_location();
-    let active = Memo::new(move |_| {
-        location.pathname.with(|current| {
-            is_current(current, &base, path)
-                || (path == "/chat" && is_current(current, &base, "/rooms"))
+    let active = {
+        let base = base.clone();
+        Memo::new(move |_| {
+            location
+                .pathname
+                .with(|current| in_section(current, &base, path))
         })
-    });
+    };
+    {
+        let (base, key) = (base.clone(), key.clone());
+        Effect::new(move |_| {
+            let pathname = location.pathname.get();
+            let search = location.search.get();
+            if active.get() {
+                let relative = pathname.strip_prefix(base.as_str()).unwrap_or(&pathname);
+                let search = if search.is_empty() || search.starts_with('?') {
+                    search
+                } else {
+                    format!("?{search}")
+                };
+                util::set_session_item(&key, &format!("{relative}{search}"));
+            }
+        });
+    }
+    let href = move || {
+        if active.get() {
+            return root.clone();
+        }
+        util::session_item(&key)
+            .filter(|left| {
+                let pathname = left.split('?').next().unwrap_or_default();
+                in_section(pathname, "", path)
+            })
+            .map_or_else(|| root.clone(), |left| format!("{base}{left}"))
+    };
     // `<A>` sets `aria-current` itself; the class keeps the active look independent of it.
     view! {
         <A href=href attr:class=move || if active.get() { "tabs__tab is-active" } else { "tabs__tab" }>

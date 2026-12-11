@@ -136,9 +136,15 @@ pub(crate) fn time_ago(time: Timestamp) -> impl IntoView {
 #[component]
 pub fn Dashboard() -> impl IntoView {
     let cache = expect_context::<ReportCache>();
-    let period = RwSignal::new(2_usize);
+    // The range, tab and shown series are remembered across pages and reloads.
+    let period_label = util::stored("slskr-overview-range", PERIODS[2].0.to_owned());
+    let period = Memo::new(move |_| {
+        period_label
+            .with(|label| PERIODS.iter().position(|(period, ..)| period == label))
+            .unwrap_or(2)
+    });
     let data = Reports::default();
-    let tab = RwSignal::new("users".to_owned());
+    let tab = util::stored("slskr-overview-tab", "users".to_owned());
     // Bumped per load so a slow response for an earlier period cannot overwrite a newer one.
     let generation = StoredValue::new(0_u64);
 
@@ -210,13 +216,13 @@ pub fn Dashboard() -> impl IntoView {
         .collect::<Vec<_>>();
     let period_value = Signal::derive(move || PERIODS[period.get()].0.to_owned());
     let pick_period = Callback::new(move |label: String| {
-        if let Some(index) = PERIODS.iter().position(|(period, ..)| *period == label) {
-            period.set(index);
+        if PERIODS.iter().any(|(period, ..)| *period == label) {
+            period_label.set(label);
         }
     });
 
     // Which series the history chart shows; its legend sits in the History header.
-    let series_visible = RwSignal::new([true, true]);
+    let series_visible = util::stored("slskr-overview-series", [true, true]);
     view! {
         <div class="dashboard stack">
             <PageHeader title="Overview"/>
@@ -576,8 +582,8 @@ fn errors_view(data: Reports) -> impl IntoView {
         ("", "File"),
         ("", "Error"),
     ];
-    let pareto_direction = RwSignal::new("All".to_owned());
-    let recent_direction = RwSignal::new("All".to_owned());
+    let pareto_direction = util::stored("slskr-overview-error-types", "All".to_owned());
+    let recent_direction = util::stored("slskr-overview-recent-errors", "All".to_owned());
     let pareto = move || {
         let rows = pick(
             &pareto_direction.get(),

@@ -215,6 +215,29 @@ pub fn Browse() -> impl IntoView {
     let on_select = Callback::new(move |index: usize| {
         actions.menu.set(None);
         selected.set(Some(index));
+        // The folder goes in the address too, so the Browse tab and reloads return to it.
+        let path = results.with_untracked(|shares| {
+            shares
+                .as_ref()
+                .and_then(|shares| shares.nodes.get(index))
+                .map(|node| node.path.clone())
+        });
+        if let Some(path) = path {
+            let user = browsed.get_untracked();
+            navigate.with_value(|navigate| {
+                navigate(
+                    &format!(
+                        "/browse?username={}&path={}",
+                        util::encode_uri_component(&user),
+                        util::encode_uri_component(&path)
+                    ),
+                    NavigateOptions {
+                        replace: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
         // On phones, picking a folder without subfolders closes the folder panel; folders
         // with subfolders keep it open for drilling down.
         let leaf = results.with_untracked(|shares| {

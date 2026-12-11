@@ -305,11 +305,11 @@ pub(super) fn SearchResults(
 ) -> impl IntoView {
     let text = RwSignal::new(String::new());
     let filter = Memo::new(move |_| text.with(|text| Filter::parse(text)));
-    let hide_locked = RwSignal::new(true);
-    let free_only = RwSignal::new(false);
-    // Remembered: a new search starts with its folders collapsed or expanded as last chosen.
-    let collapsed = util::stored_flag(COLLAPSED_KEY);
-    let sort_by_queue = RwSignal::new(false);
+    // Remembered: a new search starts with the options and folders as last chosen.
+    let hide_locked = util::stored("slskr-search-hide-locked", true);
+    let free_only = util::stored("slskr-search-free-only", false);
+    let collapsed = util::stored(COLLAPSED_KEY, false);
+    let sort_by_queue = util::stored("slskr-search-sort-by-queue", false);
     let hidden = RwSignal::new(BTreeSet::<String>::new());
     let limit = RwSignal::new(PAGE_SIZE);
     // Folder cards per response, kept while the response, the filter and `hide_locked` stay
