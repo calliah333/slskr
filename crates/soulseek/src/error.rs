@@ -26,7 +26,7 @@ pub enum Error {
     #[error("{0}")]
     Timeout(String),
     /// The operation was cancelled (`OperationCanceledException`).
-    #[error("The operation was canceled.")]
+    #[error("Cancelled")]
     Cancelled,
     /// A connection could not be established or failed while in use, including
     /// read/write and proxy failures (`ConnectionException` and subclasses).
@@ -126,12 +126,6 @@ impl Error {
     }
 }
 
-impl From<tokio::time::error::Elapsed> for Error {
-    fn from(_: tokio::time::error::Elapsed) -> Self {
-        Error::Timeout("The operation has timed out.".to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +149,6 @@ mod tests {
     #[test]
     fn display_is_message() {
         assert_eq!(Error::Timeout("x".into()).to_string(), "x");
-        assert_eq!(Error::Cancelled.to_string(), "The operation was canceled.");
+        assert_eq!(Error::Cancelled.to_string(), "Cancelled");
     }
 }

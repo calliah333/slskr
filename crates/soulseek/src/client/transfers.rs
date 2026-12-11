@@ -4,7 +4,7 @@ use crate::sync::{Locked as _, Shared as _};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::time::{Instant, timeout};
@@ -173,7 +173,16 @@ impl TransferManager {
             let mut bytes = [0; 4];
             let read = async {
                 match read_timeout {
-                    Some(limit) => timeout(limit, conn.read_exact(&mut bytes)).await?,
+                    Some(limit) => {
+                        timeout(limit, conn.read_exact(&mut bytes))
+                            .await
+                            .map_err(|_| {
+                                Error::Timeout(format!(
+                                    "The peer sent no transfer token within {} s",
+                                    limit.as_secs()
+                                ))
+                            })?
+                    }
                     None => conn.read_exact(&mut bytes).await,
                 }
             };
@@ -707,7 +716,9 @@ impl ActiveTransfer {
                 .connect_timeout;
             let response =
                 TransferResponse::allowed(offer.token, Some(self.snapshot.size)).to_bytes();
-            timeout(MESSAGE_TIMEOUT, peer.send(response)).await??;
+            timeout(MESSAGE_TIMEOUT, peer.send(response))
+                .await
+                .map_err(|_| sending_timed_out("the transfer answer", MESSAGE_TIMEOUT))??;
             match timeout(limit, receive(incoming)).await {
                 Ok(result) => result?,
                 Err(_) => {
@@ -845,6 +856,14 @@ fn disconnected() -> Error {
     Error::Connection("Disconnected during transfer".into())
 }
 
+/// A message to a peer that could not be sent in time: its connection stopped taking data.
+fn sending_timed_out(what: &str, limit: Duration) -> Error {
+    Error::Timeout(format!(
+        "Could not send {what} to the peer within {} s",
+        limit.as_secs()
+    ))
+}
+
 fn rejected(reason: &str) -> Error {
     Error::TransferRejected(format!("Transfer rejected: {reason}"))
 }
@@ -894,7 +913,9 @@ impl SoulseekClient {
             result = async {
                 let peer = self.inner.peers.get_message_connection(self, username, &cancel).await?;
                 let response = self.inner.waiter.wait::<u32>(place_key(username, filename), Some(limit));
-                timeout(limit, peer.send(PlaceInQueueRequest { filename: filename.into() }.to_bytes())).await??;
+                timeout(limit, peer.send(PlaceInQueueRequest { filename: filename.into() }.to_bytes()))
+                    .await
+                    .map_err(|_| sending_timed_out("the queue position request", limit))??;
                 response.await
             } => result,
         }

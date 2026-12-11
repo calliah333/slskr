@@ -830,9 +830,9 @@ async fn request<T: Send + 'static>(
         .await?;
     cancellable(cancel, async {
         // Keyed by user: the reply may arrive on any of the user's connections.
-        let response = client.inner().waiter.wait_indefinitely(key);
+        let response = client.inner().waiter.wait(key, Some(timeout));
         conn.send(message).await?;
-        tokio::time::timeout(timeout, response).await?
+        response.await
     })
     .await
 }
@@ -874,7 +874,13 @@ impl SoulseekClient {
                 let started =
                     waiter.wait_indefinitely::<u64>(peer_handler::browse_start_key(username));
                 conn.send(BrowseRequest.to_bytes()).await?;
-                tokio::time::timeout(options.response_timeout, started).await??;
+                let limit = options.response_timeout;
+                tokio::time::timeout(limit, started).await.map_err(|_| {
+                    Error::Timeout(format!(
+                        "The peer did not start sending its shares within {} s",
+                        limit.as_secs()
+                    ))
+                })??;
                 response.await
             })
             .await

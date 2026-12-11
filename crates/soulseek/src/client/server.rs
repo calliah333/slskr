@@ -284,7 +284,13 @@ impl SoulseekClient {
             MESSAGE_TIMEOUT,
             self.wait_for_login(generation, &mut incoming),
         )
-        .await??;
+        .await
+        .map_err(|_| {
+            Error::Timeout(format!(
+                "The server did not answer the login within {} s",
+                MESSAGE_TIMEOUT.as_secs()
+            ))
+        })??;
         if !response.succeeded {
             return Err(Error::LoginRejected(format!(
                 "The server rejected login attempt: {}",

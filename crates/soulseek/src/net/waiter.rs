@@ -54,7 +54,8 @@ impl Waiter {
         key: WaitKey,
         timeout: Option<Duration>,
     ) -> impl Future<Output = Result<T>> + Send + 'static + use<T> {
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let deadline =
+            timeout.and_then(|timeout| Some((Instant::now().checked_add(timeout)?, timeout)));
         let (sender, receiver) = oneshot::channel();
         let (key, id) = {
             let mut pending = self.pending.locked();
@@ -125,9 +126,24 @@ struct Registration {
 }
 
 impl Registration {
-    async fn receive<T: Send + 'static>(mut self, deadline: Option<Instant>) -> Result<T> {
+    /// The reply, or an error naming what went unanswered once `deadline` (and the timeout
+    /// it ends) passes.
+    async fn receive<T: Send + 'static>(
+        mut self,
+        deadline: Option<(Instant, Duration)>,
+    ) -> Result<T> {
         let response = match deadline {
-            Some(deadline) => timeout_at(deadline, &mut self.receiver).await?,
+            Some((deadline, limit)) => {
+                timeout_at(deadline, &mut self.receiver)
+                    .await
+                    .map_err(|_| {
+                        Error::Timeout(format!(
+                            "No {} reply within {} s",
+                            self.key.0.replace(['_', '.'], " "),
+                            limit.as_secs_f64()
+                        ))
+                    })?
+            }
             None => (&mut self.receiver).await,
         };
         // Completion, failure, and disconnect all remove the sender first.
@@ -214,7 +230,8 @@ mod tests {
         let waiting = waiter.wait::<u32>(key.clone(), Some(Duration::from_secs(1)));
         advance(Duration::from_secs(2)).await;
 
-        assert_matches!(waiting.await, Err(Error::Timeout(_)));
+        // The message names what went unanswered.
+        assert_matches!(waiting.await, Err(Error::Timeout(message)) if message == "No response reply within 1 s");
         assert_eq!(start.elapsed(), Duration::from_secs(2));
         assert!(!waiter.complete(&key, 1_u32));
     }
