@@ -97,6 +97,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     };
     app.shutdown.cancel();
     app.disconnect("Application shut down").await;
+    // Its last writes: transfer progress and the upload backoff.
+    if tokio::time::timeout(Duration::from_secs(10), app.services.transfers.stopped())
+        .await
+        .is_err()
+    {
+        tracing::warn!("transfers did not stop within 10 s");
+    }
     client_events_done.cancel();
     client_events
         .await

@@ -223,12 +223,108 @@ impl UploadBackoff {
         }
     }
 
+    /// Every record, on the wall clock, to be kept across a restart ([`Self::restore`]):
+    /// otherwise a restart offers every held user and file again at once.
+    pub(super) fn save(&self) -> Vec<Saved> {
+        let files = self
+            .files
+            .iter()
+            .map(|((username, filename), strikes)| Saved {
+                username: username.clone(),
+                filename: Some(filename.clone()),
+                failures: strikes.failures,
+                refusals: 0,
+                aborts: strikes.aborts,
+                aborting_since: strikes.aborting_since.map(wall_clock),
+                reached: strikes.reached,
+                last: wall_clock(strikes.last),
+            });
+        let users = self.users.iter().map(|(username, streak)| Saved {
+            username: username.clone(),
+            filename: None,
+            failures: streak.failures,
+            refusals: streak.refusals,
+            aborts: 0,
+            aborting_since: None,
+            reached: 0,
+            // The delay runs from the monotonic time.
+            last: wall_clock(streak.last),
+        });
+        files.chain(users).collect()
+    }
+
+    /// Takes back the records [`Self::save`] kept; old ones are pruned as usual.
+    pub(super) fn restore(&mut self, saved: Vec<Saved>) {
+        for record in saved {
+            let Some(last) = monotonic(record.last) else {
+                continue;
+            };
+            match record.filename {
+                Some(filename) => {
+                    self.files.insert(
+                        (record.username, filename),
+                        Strikes {
+                            failures: record.failures,
+                            aborts: record.aborts,
+                            aborting_since: record.aborting_since.and_then(monotonic),
+                            last,
+                            reached: record.reached,
+                        },
+                    );
+                }
+                None => {
+                    self.users.insert(
+                        record.username,
+                        Streak {
+                            failures: record.failures,
+                            last,
+                            last_at: record.last,
+                            refusals: record.refusals,
+                        },
+                    );
+                }
+            }
+        }
+        self.prune();
+    }
+
     pub(super) fn prune(&mut self) {
         self.files
             .retain(|_, strikes| strikes.last.elapsed() < FORGET_AFTER);
         self.users
             .retain(|_, streak| streak.last.elapsed() < FORGET_AFTER);
     }
+}
+
+/// A record of [`UploadBackoff`] kept across a restart: a file's strikes, or (without a
+/// `filename`) a user's streak across files.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Saved {
+    pub username: String,
+    pub filename: Option<String>,
+    pub failures: u32,
+    pub refusals: u32,
+    pub aborts: u32,
+    pub aborting_since: Option<Timestamp>,
+    pub reached: u64,
+    pub last: Timestamp,
+}
+
+/// When `instant` was, on the wall clock.
+fn wall_clock(instant: Instant) -> Timestamp {
+    Timestamp::now()
+        .checked_sub(instant.elapsed())
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// `time` as an instant: as long before now as it was (now for a time ahead, after the
+/// clock went back); `None` before the monotonic clock began (the machine booted since).
+fn monotonic(time: Timestamp) -> Option<Instant> {
+    let ago = Timestamp::now()
+        .duration_since(time)
+        .try_into()
+        .unwrap_or(Duration::ZERO);
+    Instant::now().checked_sub(ago)
 }
 
 /// What is left of `wait` since `since`, if anything.
@@ -278,6 +374,42 @@ mod tests {
         assert_eq!(backoff(3), Some(Duration::from_secs(120)));
         assert_eq!(backoff(8), Some(Duration::from_secs(3600)));
         assert_eq!(backoff(u32::MAX), Some(Duration::from_secs(3600)));
+    }
+
+    /// A restart keeps held users and files held, as long as they were left to wait, and
+    /// forgets what was already old.
+    #[tokio::test(start_paused = true)]
+    async fn holds_survive_a_save_and_restore() {
+        let mut backoff = UploadBackoff::default();
+        for file in ["a", "b", "c", "d", "e", "f"] {
+            let t = ended(file, TransferState::Rejected);
+            backoff.record(&t, 0, false, false, true);
+        }
+        end(&mut backoff, TransferState::Errored, 0, 0);
+        end(&mut backoff, TransferState::Errored, 0, 0);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let held = (backoff.user_delay(USER), backoff.delay(USER, FILE));
+        assert!(held.0.is_some() && held.1.is_some());
+
+        let mut saved = backoff.save();
+        saved.push(Saved {
+            username: "old".into(),
+            filename: None,
+            failures: 50,
+            refusals: 0,
+            aborts: 0,
+            aborting_since: None,
+            reached: 0,
+            last: Timestamp::now() - FORGET_AFTER - Duration::from_secs(1),
+        });
+        let mut restored = UploadBackoff::default();
+        restored.restore(saved);
+        let secs = |delay: Option<Duration>| delay.map(|delay| delay.as_secs_f64().round());
+        assert_eq!(secs(restored.user_delay(USER)), secs(held.0));
+        assert_eq!(secs(restored.delay(USER, FILE)), secs(held.1));
+        assert_eq!(restored.user_delay("old"), None);
+        // The "Cancelled" refusals carry over too.
+        assert!(restored.refused(USER));
     }
 
     #[tokio::test(start_paused = true)]

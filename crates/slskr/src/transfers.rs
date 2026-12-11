@@ -77,6 +77,8 @@ struct Inner {
     writes: tokio::sync::Mutex<()>,
     upload_inserts: Mutex<inserts::UploadInserts>,
     ready: watch::Sender<Option<Result<(), String>>>,
+    /// Cancelled once the service's task has ended, after its last writes at shutdown.
+    stopped: CancellationToken,
     download_requests: Semaphore,
 }
 
@@ -317,18 +319,31 @@ impl TransferService {
             writes: tokio::sync::Mutex::new(()),
             upload_inserts: Mutex::default(),
             ready: watch::channel(None).0,
+            stopped: CancellationToken::new(),
             download_requests: Semaphore::new(2),
         })))
+    }
+
+    /// Waits until the service has ended after a shutdown, with its progress and upload
+    /// backoff saved.
+    pub async fn stopped(&self) {
+        self.0.stopped.cancelled().await;
     }
 
     pub fn start(&self, app: AppState) {
         let service = self.clone();
         tokio::spawn(async move {
+            let _stopped = service.0.stopped.clone().drop_guard();
             let initialized = store::initialize(service.database()).await;
             service.wrote(TransferDirection::Download);
             service.wrote(TransferDirection::Upload);
             match initialized {
                 Ok(recovered) => {
+                    // Before the queue starts: held users and files stay held.
+                    match store::load_backoff(service.database()).await {
+                        Ok(saved) => service.runtime().backoff.restore(saved),
+                        Err(error) => tracing::warn!(%error, "could not load the upload backoff"),
+                    }
                     service.recover(&app, recovered).await;
                     service.0.ready.send_replace(Some(Ok(())));
                     let pruner = service.clone();
@@ -349,7 +364,14 @@ impl TransferService {
             retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
-                    _ = service.0.core.shutdown.cancelled() => { service.flush_with(true).await; break; }
+                    _ = service.0.core.shutdown.cancelled() => {
+                        service.flush_with(true).await;
+                        let saved = service.runtime().backoff.save();
+                        if let Err(error) = store::save_backoff(service.database(), saved).await {
+                            tracing::warn!(%error, "could not save the upload backoff");
+                        }
+                        break;
+                    }
                     _ = progress.tick() => {
                         service.flush().await;
                         service.wake_held_uploads();

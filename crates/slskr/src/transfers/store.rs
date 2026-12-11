@@ -15,6 +15,7 @@ use slskr_types::{
 };
 use uuid::Uuid;
 
+use super::backoff;
 use crate::db::Database;
 
 /// Rows removed from the list are deleted this long after they ended. Their totals stay
@@ -69,6 +70,14 @@ CREATE INDEX ix_transfers_file ON transfers(direction, username, filename);
     include_str!("migrations/offline_errors.sql"),
     include_str!("migrations/list_counts.sql"),
     include_str!("migrations/list_matches.sql"),
+    // The upload backoff across a restart (`backoff::Saved`): a file's strikes, or with
+    // `filename` '' a user's streak. Times are nanoseconds.
+    "CREATE TABLE upload_backoff (
+        username TEXT NOT NULL, filename TEXT NOT NULL, failures INTEGER NOT NULL,
+        refusals INTEGER NOT NULL, aborts INTEGER NOT NULL, aborting_since INTEGER,
+        reached INTEGER NOT NULL, last INTEGER NOT NULL,
+        PRIMARY KEY (username, filename)
+    ) WITHOUT ROWID;",
 ];
 
 /// `error` with the IPv4 peer addresses in it (`a.b.c.d` or `a.b.c.d:port`) replaced by
@@ -619,6 +628,63 @@ pub(super) async fn initialize(db: &Database) -> anyhow::Result<Recovered> {
 
 /// Stores new transfers. Returns the ids of completed transfers of the same files that
 /// they superseded (now removed from the list).
+/// Replaces the saved upload backoff with `records` (at shutdown).
+pub(super) async fn save_backoff(
+    db: &Database,
+    records: Vec<backoff::Saved>,
+) -> anyhow::Result<()> {
+    db.call(move |db| {
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM upload_backoff", [])?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO upload_backoff VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for r in records {
+                insert.execute(params![
+                    r.username,
+                    r.filename.unwrap_or_default(),
+                    r.failures,
+                    r.refusals,
+                    r.aborts,
+                    r.aborting_since.map(timestamp),
+                    r.reached,
+                    timestamp(r.last),
+                ])?;
+            }
+        }
+        tx.commit()
+    })
+    .await
+}
+
+/// The upload backoff saved by [`save_backoff`], which is then cleared.
+pub(super) async fn load_backoff(db: &Database) -> anyhow::Result<Vec<backoff::Saved>> {
+    db.call(|db| {
+        let tx = db.transaction()?;
+        let records = tx
+            .prepare("SELECT * FROM upload_backoff")?
+            .query_map([], |row| {
+                let filename: String = row.get(1)?;
+                Ok(backoff::Saved {
+                    username: row.get(0)?,
+                    filename: (!filename.is_empty()).then_some(filename),
+                    failures: row.get(2)?,
+                    refusals: row.get(3)?,
+                    aborts: row.get(4)?,
+                    aborting_since: date(row, 5)?,
+                    reached: row.get(6)?,
+                    last: date(row, 7)?.ok_or(rusqlite::Error::InvalidQuery)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute("DELETE FROM upload_backoff", [])?;
+        tx.commit()?;
+        Ok(records)
+    })
+    .await
+}
+
 pub(super) async fn insert(db: &Database, transfers: Vec<Transfer>) -> anyhow::Result<Vec<String>> {
     db.call(move |db| {
         let tx = db.transaction()?;
@@ -1724,6 +1790,40 @@ mod tests {
             .await
             .unwrap();
         assert!(summary(None, true).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upload_backoff_is_saved_and_loaded_once() {
+        let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
+        let last = Timestamp::from_second(1_700_000_000).unwrap();
+        let records = vec![
+            backoff::Saved {
+                username: "peer".into(),
+                filename: Some("music\\a.flac".into()),
+                failures: 4,
+                refusals: 0,
+                aborts: 2,
+                aborting_since: Some(last - jiff::SignedDuration::from_mins(5)),
+                reached: 1234,
+                last,
+            },
+            backoff::Saved {
+                username: "peer".into(),
+                filename: None,
+                failures: 7,
+                refusals: 3,
+                aborts: 0,
+                aborting_since: None,
+                reached: 0,
+                last,
+            },
+        ];
+        save_backoff(&db, records.clone()).await.unwrap();
+        let mut loaded = load_backoff(&db).await.unwrap();
+        loaded.sort_by_key(|r| r.filename.is_none());
+        assert_eq!(loaded, records);
+        // Loading clears it: a later crash does not bring back what this run changed.
+        assert!(load_backoff(&db).await.unwrap().is_empty());
     }
 
     #[tokio::test]
