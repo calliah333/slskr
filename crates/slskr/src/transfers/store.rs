@@ -1,10 +1,11 @@
-use std::{borrow::Cow, sync::LazyLock, time::Duration};
+use std::{borrow::Cow, rc::Rc, sync::LazyLock, time::Duration};
 
 use jiff::Timestamp;
 use regex::Regex;
 use rusqlite::{
     Connection, OptionalExtension, Row, params,
     types::{Value, ValueRef},
+    vtab::array::Array,
 };
 use slskr_types::{
     config::RetentionConfig,
@@ -67,6 +68,7 @@ CREATE INDEX ix_transfers_file ON transfers(direction, username, filename);
     include_str!("migrations/error_messages.sql"),
     include_str!("migrations/offline_errors.sql"),
     include_str!("migrations/list_counts.sql"),
+    include_str!("migrations/list_matches.sql"),
 ];
 
 /// `error` with the IPv4 peer addresses in it (`a.b.c.d` or `a.b.c.d:port`) replaced by
@@ -217,6 +219,13 @@ macro_rules! select {
     };
 }
 
+/// The text filter tested on one row of `transfer_details`, as the filter is defined.
+macro_rules! text_test {
+    () => {
+        "(instr(lower(username), :query) > 0 OR instr(lower(filename), :query) > 0)"
+    };
+}
+
 /// Which transfers a list returns: every active one, and the completed ones `completed`
 /// selects (all of them in list order, or a page of the newest with `recent_completed`).
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -231,9 +240,142 @@ pub(crate) struct ListFilter {
     pub(crate) query: Option<String>,
 }
 
+/// The rows the text filter matches: those of the files whose path, or of the users whose
+/// name, contains the text (`instr(lower(..))`, as the filter always matched). Found
+/// through the interned paths and the per-user counts, not by testing every listed row
+/// (`migrations/list_matches.sql`).
+struct Matches {
+    files: Array,
+    users: Array,
+    /// Rows of the matched files, and of the matched users, in the list; a row can be both.
+    file_rows: u64,
+    user_rows: u64,
+}
+
+/// How the list reaches the matched rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Plan {
+    /// Test the text on each row of the list, without finding the [`Matches`] first: for
+    /// one user's rows, which are few, and to try the newest completed rows (`window`)
+    /// before anything else, which fills a page at once when most rows match.
+    Test { window: Option<u32> },
+    /// Look the matches up by file and user, then sort them: few rows match.
+    Lookup,
+    /// Walk the list in its order and test each row against the matches: many match, so
+    /// a page fills fast.
+    Scan,
+}
+
+impl Matches {
+    fn find(
+        db: &Connection,
+        direction: TransferDirection,
+        include_removed: bool,
+        query: &str,
+    ) -> rusqlite::Result<Self> {
+        // `LIKE` ignores ASCII case, as `lower` does, so it matches the lower-case text
+        // like `instr(lower(..))` once its wildcards are escaped, and twice as fast.
+        let pattern = format!(
+            "%{}%",
+            query
+                .replace('!', "!!")
+                .replace('%', "!%")
+                .replace('_', "!_")
+        );
+        let params = params![direction_name(direction), include_removed, pattern];
+        // A folder path ends with its separator, so text without one matches a path when
+        // it matches the folder or the file name: no need to join each path together.
+        let matched_files = if query.contains(['/', '\\']) {
+            "SELECT f.file_id FROM transfer_files f JOIN transfer_directories d USING (directory_id)
+             WHERE d.path || f.name LIKE ?3 ESCAPE '!'"
+        } else {
+            "SELECT file_id FROM transfer_files WHERE name LIKE ?3 ESCAPE '!'
+             UNION ALL SELECT file_id FROM transfer_files WHERE directory_id IN (
+                 SELECT directory_id FROM transfer_directories WHERE path LIKE ?3 ESCAPE '!')"
+        };
+        let (mut files, mut file_rows) = (Vec::new(), 0);
+        let mut found = db.prepare_cached(&format!(
+            "SELECT file_id, SUM(files) FROM transfer_file_counts
+             WHERE direction = ?1 AND (?2 OR removed = 0) AND file_id IN ({matched_files})
+             GROUP BY file_id"
+        ))?;
+        let mut rows = found.query(params)?;
+        while let Some(row) = rows.next()? {
+            files.push(Value::Integer(row.get(0)?));
+            file_rows += row.get::<_, u64>(1)?;
+        }
+        let (mut users, mut user_rows) = (Vec::new(), 0);
+        let mut found = db.prepare_cached(
+            "SELECT username, SUM(files) FROM transfer_user_counts
+             WHERE direction = ?1 AND (?2 OR removed = 0) AND username LIKE ?3 ESCAPE '!'
+             GROUP BY username",
+        )?;
+        let mut rows = found.query(params)?;
+        while let Some(row) = rows.next()? {
+            users.push(Value::Text(row.get(0)?));
+            user_rows += row.get::<_, u64>(1)?;
+        }
+        Ok(Self {
+            files: Rc::new(files),
+            users: Rc::new(users),
+            file_rows,
+            user_rows,
+        })
+    }
+
+    /// Looking up `rows` costs about this many rows scanned in list order.
+    const LOOKUP_COST: u64 = 4;
+
+    /// Whether to look the matches up or scan for them, to fill the first `wanted` rows of
+    /// a list of `listed` rows (`None`: all of them).
+    fn plan(&self, listed: u64, wanted: Option<u64>) -> Plan {
+        let matched = self.file_rows + self.user_rows;
+        // Matches are spread evenly through the list, as far as anything is known.
+        let scanned = wanted.map_or(listed, |wanted| {
+            (wanted.saturating_mul(listed) / matched.max(1)).min(listed)
+        });
+        if matched.saturating_mul(Self::LOOKUP_COST) < scanned {
+            Plan::Lookup
+        } else {
+            Plan::Scan
+        }
+    }
+
+    fn bind<'a>(&'a self, params: &mut Vec<(&'static str, &'a dyn rusqlite::ToSql)>) {
+        params.push((":files", &self.files));
+        params.push((":users", &self.users));
+    }
+}
+
+/// The newest completed rows the list tests the text on before finding the [`Matches`]
+/// (about 2 ms). When most rows match, the page is among them. Tests use a window
+/// smaller than their lists.
+const PROBE_WINDOW: u32 = if cfg!(test) { 30 } else { 2000 };
+
+/// Listed rows in a direction (removed ones too with `include_removed`), from the counts.
+fn listed(
+    db: &Connection,
+    direction: TransferDirection,
+    include_removed: bool,
+) -> rusqlite::Result<u64> {
+    db.prepare_cached(
+        "SELECT coalesce(SUM(files), 0) FROM transfer_list_counts
+         WHERE direction = ?1 AND (?2 OR removed = 0)",
+    )?
+    .query_row(params![direction_name(direction), include_removed], |row| {
+        row.get(0)
+    })
+}
+
 impl ListFilter {
-    /// The `WHERE` clause every part of the list shares, with its parameters.
-    fn base(&self, direction: TransferDirection) -> (String, Vec<(&'static str, Value)>) {
+    /// The `WHERE` clause every part of the list shares, with its parameters. With a text
+    /// filter, `plan` says how the clause reaches the [`Matches`] (bound with
+    /// [`Matches::bind`]).
+    fn base(
+        &self,
+        direction: TransferDirection,
+        plan: Plan,
+    ) -> (String, Vec<(&'static str, Value)>) {
         let mut sql = String::from("WHERE direction = :direction AND (:removed OR NOT removed)");
         let mut params = vec![
             (":direction", Value::Text(direction_name(direction).into())),
@@ -244,18 +386,31 @@ impl ListFilter {
             params.push((":username", Value::Text(username.clone())));
         }
         if let Some(query) = &self.query {
-            sql.push_str(
-                " AND (instr(lower(username), :query) > 0 OR instr(lower(filename), :query) > 0)",
-            );
-            params.push((":query", Value::Text(query.clone())));
+            sql.push_str(match plan {
+                Plan::Test { .. } => {
+                    params.push((":query", Value::Text(query.clone())));
+                    concat!(" AND ", text_test!())
+                }
+                Plan::Lookup => {
+                    " AND seq IN (SELECT rowid FROM transfers WHERE file_id IN rarray(:files)
+                     UNION SELECT rowid FROM transfers WHERE username IN rarray(:users))"
+                }
+                // `+` keeps SQLite from looking up every match by index: here there are
+                // too many, and the list's own order finds a page sooner.
+                Plan::Scan => " AND (+file_id IN rarray(:files) OR +username IN rarray(:users))",
+            });
         }
         (sql, params)
     }
 
     /// The list query. The completed part keeps `(state & 16) != 0` so that SQLite can
     /// page through the partial `ix_transfers_recent` index.
-    fn sql(&self, direction: TransferDirection) -> (String, Vec<(&'static str, Value)>) {
-        let (base, mut params) = self.base(direction);
+    fn sql(
+        &self,
+        direction: TransferDirection,
+        plan: Plan,
+    ) -> (String, Vec<(&'static str, Value)>) {
+        let (base, mut params) = self.base(direction, plan);
         let columns = select!("");
         let completed = match self.completed {
             CompletedFilter::All => Some("(state & 16) != 0"),
@@ -271,11 +426,32 @@ impl ListFilter {
             (Some(limit), Some(completed)) => {
                 params.push((":limit", Value::Integer(limit.into())));
                 params.push((":offset", Value::Integer(self.completed_offset.into())));
-                format!(
-                    "{columns}{base} AND (state & 16) = 0 UNION ALL SELECT * FROM \
-                     ({columns}{base} AND {completed} \
-                     ORDER BY ended_at DESC, seq DESC LIMIT :limit OFFSET :offset)"
-                )
+                match plan {
+                    // The newest rows of the list, in its order, tested until the page is
+                    // full: a nested query, so SQLite stops reading rows there.
+                    Plan::Test {
+                        window: Some(window),
+                    } => {
+                        params.push((":window", Value::Integer(window.into())));
+                        let (plain, _) = ListFilter {
+                            query: None,
+                            ..self.clone()
+                        }
+                        .base(direction, plan);
+                        format!(
+                            "{columns}{base} AND (state & 16) = 0 UNION ALL SELECT * FROM \
+                             (SELECT * FROM ({columns}{plain} AND {completed} \
+                             ORDER BY ended_at DESC, seq DESC LIMIT :window) \
+                             WHERE {} LIMIT :limit OFFSET :offset)",
+                            text_test!()
+                        )
+                    }
+                    _ => format!(
+                        "{columns}{base} AND (state & 16) = 0 UNION ALL SELECT * FROM \
+                         ({columns}{base} AND {completed} \
+                         ORDER BY ended_at DESC, seq DESC LIMIT :limit OFFSET :offset)"
+                    ),
+                }
             }
         };
         (sql, params)
@@ -493,10 +669,42 @@ pub(super) async fn list(
     filter: ListFilter,
 ) -> anyhow::Result<Vec<Transfer>> {
     db.call(move |db| {
-        let (sql, params) = filter.sql(direction);
-        db.prepare_cached(&sql)?
-            .query_map(named(&params).as_slice(), transfer)?
-            .collect()
+        let run = |plan: Plan, matches: Option<&Matches>| {
+            let (sql, params) = filter.sql(direction, plan);
+            let mut params = named(&params);
+            if let Some(matches) = matches {
+                matches.bind(&mut params);
+            }
+            db.prepare_cached(&sql)?
+                .query_map(params.as_slice(), transfer)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        let Some(query) = filter.query.as_deref() else {
+            return run(Plan::Scan, None);
+        };
+        // A user's own rows are few enough to test one by one.
+        if filter.username.is_some() {
+            return run(Plan::Test { window: None }, None);
+        }
+        let wanted = filter
+            .recent_completed
+            .map(|limit| (limit, u64::from(limit) + u64::from(filter.completed_offset)));
+        if let Some((limit, wanted)) = wanted
+            && wanted <= u64::from(PROBE_WINDOW)
+            && filter.completed != CompletedFilter::None
+        {
+            let window = Some(PROBE_WINDOW);
+            let rows = run(Plan::Test { window }, None)?;
+            if rows.iter().filter(|t| t.state.is_complete()).count() >= limit as usize {
+                return Ok(rows);
+            }
+        }
+        let matches = Matches::find(db, direction, filter.include_removed, query)?;
+        let plan = matches.plan(
+            listed(db, direction, filter.include_removed)?,
+            wanted.map(|(_, wanted)| wanted),
+        );
+        run(plan, Some(&matches))
     })
     .await
 }
@@ -520,12 +728,28 @@ pub(super) async fn summary(
             )?
             .collect::<rusqlite::Result<_>>()?
         } else {
-            let (base, params) = filter.base(direction);
-            db.prepare_cached(&format!(
-                "SELECT state, COUNT(*), SUM(size) FROM transfer_details {base} GROUP BY state"
-            ))?
-            .query_map(named(&params).as_slice(), |row| row.try_into())?
-            .collect::<rusqlite::Result<_>>()?
+            let matches = filter
+                .query
+                .as_deref()
+                .map(|query| Matches::find(db, direction, filter.include_removed, query))
+                .transpose()?;
+            match matches {
+                Some(matches) if filter.username.is_none() => {
+                    matched_summary(db, direction, filter.include_removed, &matches)?
+                }
+                matches => {
+                    let (base, params) = filter.base(direction, Plan::Scan);
+                    let mut params = named(&params);
+                    if let Some(matches) = &matches {
+                        matches.bind(&mut params);
+                    }
+                    db.prepare_cached(&format!(
+                        "SELECT state, COUNT(*), SUM(size) FROM transfer_details {base} GROUP BY state"
+                    ))?
+                    .query_map(params.as_slice(), |row| row.try_into())?
+                    .collect::<rusqlite::Result<_>>()?
+                }
+            }
         };
         // Several stored bit patterns can mean one state.
         let mut states = std::collections::BTreeMap::<TransferState, (u64, u64)>::new();
@@ -544,6 +768,132 @@ pub(super) async fn summary(
             .collect())
     })
     .await
+}
+
+/// One side of the text filter: the files or the users.
+struct Side {
+    column: &'static str,
+    counts: &'static str,
+}
+
+const FILES: Side = Side {
+    column: "file_id",
+    counts: "transfer_file_counts",
+};
+const USERS: Side = Side {
+    column: "username",
+    counts: "transfer_user_counts",
+};
+
+/// Per-state counts of the rows of the [`Matches`] (the rows of matched files and of matched
+/// users), in whichever of these ways looks up the fewest rows by index:
+///
+/// - one side's counts, plus the other side's rows that the first does not hold;
+/// - every listed row's counts, less the rows of one side's unmatched keys that the other
+///   side does not hold (when nearly everything matches).
+///
+/// When each way looks up too many, every listed row is tested instead.
+fn matched_summary(
+    db: &Connection,
+    direction: TransferDirection,
+    include_removed: bool,
+    matches: &Matches,
+) -> rusqlite::Result<Vec<(u32, u64, u64)>> {
+    let listed = listed(db, direction, include_removed)?;
+    let sides = [
+        (&FILES, &matches.files, matches.file_rows),
+        (&USERS, &matches.users, matches.user_rows),
+    ];
+    // (whether to subtract the unmatched keys' rows from every listed row, the side looked
+    // up, the rows looked up)
+    let (complement, looked_up, rows) = [
+        (false, 1, sides[1].2),
+        (false, 0, sides[0].2),
+        (true, 0, listed.saturating_sub(sides[0].2)),
+        (true, 1, listed.saturating_sub(sides[1].2)),
+    ]
+    .into_iter()
+    .min_by_key(|way| way.2)
+    .expect("ways");
+    let direction = direction_name(direction);
+    let mut totals = std::collections::BTreeMap::<u32, (i64, i64)>::new();
+    let mut add = |sql: &str, params: &[(&str, &dyn rusqlite::ToSql)], sign: i64| {
+        let mut statement = db.prepare_cached(sql)?;
+        let mut rows = statement.query(params)?;
+        while let Some(row) = rows.next()? {
+            let total = totals.entry(row.get(0)?).or_default();
+            total.0 += sign * row.get::<_, i64>(1)?;
+            total.1 += sign * row.get::<_, i64>(2)?;
+        }
+        rusqlite::Result::<()>::Ok(())
+    };
+    if rows.saturating_mul(Matches::LOOKUP_COST) > listed {
+        add(
+            "SELECT state, COUNT(*), SUM(size) FROM transfers
+             WHERE direction = :direction AND (:removed OR NOT removed)
+                 AND (+file_id IN rarray(:files) OR +username IN rarray(:users)) GROUP BY state",
+            &[
+                (":direction", &direction),
+                (":removed", &include_removed),
+                (":files", &matches.files),
+                (":users", &matches.users),
+            ],
+            1,
+        )?;
+    } else {
+        let (side, keys, _) = sides[looked_up];
+        let (other, other_keys, _) = sides[1 - looked_up];
+        let (counts, keys, sign) = if complement {
+            // The listed keys of the side that did not match.
+            let unmatched = db
+                .prepare_cached(&format!(
+                    "SELECT {0} FROM {1} WHERE direction = ?1 AND (?2 OR removed = 0)
+                             AND {0} NOT IN rarray(?3) GROUP BY {0}",
+                    side.column, side.counts
+                ))?
+                .query_map(params![direction, include_removed, keys], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<Value>>>()?;
+            ("transfer_list_counts", Rc::new(unmatched), -1)
+        } else {
+            (other.counts, Rc::clone(keys), 1)
+        };
+        let mut params: Vec<(&str, &dyn rusqlite::ToSql)> =
+            vec![(":direction", &direction), (":removed", &include_removed)];
+        let only_counted = if complement {
+            String::new()
+        } else {
+            params.push((":other", other_keys));
+            format!(" AND {} IN rarray(:other)", other.column)
+        };
+        add(
+            &format!(
+                "SELECT state, SUM(files), SUM(bytes) FROM {counts}
+                 WHERE direction = :direction AND (:removed OR removed = 0){only_counted}
+                 GROUP BY state"
+            ),
+            &params,
+            1,
+        )?;
+        add(
+            &format!(
+                "SELECT state, COUNT(*), SUM(size) FROM transfers
+                 WHERE {} IN rarray(:keys) AND direction = :direction
+                     AND (:removed OR NOT removed) AND {} NOT IN rarray(:other) GROUP BY state",
+                side.column, other.column
+            ),
+            &[
+                (":direction", &direction),
+                (":removed", &include_removed),
+                (":keys", &keys),
+                (":other", other_keys),
+            ],
+            sign,
+        )?;
+    }
+    Ok(totals
+        .into_iter()
+        .map(|(state, (files, bytes))| (state, files.max(0) as u64, bytes.max(0) as u64))
+        .collect())
 }
 
 pub(super) async fn find(
@@ -724,6 +1074,285 @@ mod tests {
 
     fn upload(user: &str, file: &str, size: u64) -> Transfer {
         new_transfer(TransferDirection::Upload, user, file.into(), size, None)
+    }
+
+    /// The text filter's results as the filter defined them, testing every row.
+    fn reference(
+        db: &Connection,
+        direction: TransferDirection,
+        filter: &ListFilter,
+    ) -> (Vec<String>, Vec<(u32, u64, u64)>) {
+        let query = filter.query.clone().unwrap();
+        let unfiltered = ListFilter {
+            query: None,
+            ..filter.clone()
+        };
+        let (base, mut params) = unfiltered.base(direction, Plan::Scan);
+        let base = format!("{base} AND {}", text_test!());
+        params.push((":query", Value::Text(query)));
+        let ListFilter {
+            recent_completed: limit,
+            completed_offset: offset,
+            ..
+        } = *filter;
+        let columns = select!("");
+        let list = match limit {
+            Some(limit) => format!(
+                "{columns}{base} AND (state & 16) = 0 UNION ALL SELECT * FROM ({columns}{base}
+                 AND (state & 16) != 0 ORDER BY ended_at DESC, seq DESC LIMIT {limit} OFFSET {offset})"
+            ),
+            None => format!("{columns}{base} ORDER BY seq"),
+        };
+        let ids = db
+            .prepare(&list)
+            .unwrap()
+            .query_map(named(&params).as_slice(), |row| id(row, 0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let summary = db
+            .prepare(&format!(
+                "SELECT state, COUNT(*), SUM(size) FROM transfer_details {base} GROUP BY state"
+            ))
+            .unwrap()
+            .query_map(named(&params).as_slice(), |row| row.try_into())
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (ids, summary)
+    }
+
+    /// The text filter returns what testing every row returns, whichever way it takes:
+    /// queries matching a few rows, nearly all rows, many users or many files, text with
+    /// a separator or `LIKE` wildcards, removed rows and one user's rows.
+    #[tokio::test]
+    async fn text_filter_matches_testing_every_row() {
+        let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
+        for i in 0..400_u64 {
+            let user = format!(
+                "{}user{}",
+                ["Ann", "bob", "Cé_", "dan%"][i as usize % 4],
+                i % 37
+            );
+            // Some outside `music`, and some artists in `Band` folders: queries that
+            // match every user but not every file, or half of each.
+            let file = format!(
+                "{}\\{} {}\\Album_{}\\{:02} Track.flac",
+                if i % 10 == 0 { "other" } else { "music" },
+                if i % 7 < 3 { "Band" } else { "Artist" },
+                i % 7,
+                i % 13,
+                i % 41
+            );
+            let mut t = upload(&user, &file, i);
+            insert(&db, vec![t.clone()]).await.unwrap();
+            if i % 5 != 0 {
+                t.state = [TransferState::Succeeded, TransferState::Errored][i as usize % 2];
+                t.ended_at =
+                    Some(Timestamp::from_second(1_700_000_000 + (i * 7919 % 400) as i64).unwrap());
+                t.removed = i % 11 == 0;
+                save(&db, vec![t.clone()]).await.unwrap();
+            }
+        }
+        let queries = [
+            "zzz",
+            "us",
+            "n",
+            "ann",
+            "user3",
+            "user1",
+            "artist 3",
+            "album_1",
+            "\\album_1",
+            "k\\",
+            "t",
+            "a",
+            "e",
+            "_",
+            "%",
+            "é",
+            "flac",
+            "!",
+        ];
+        for query in queries {
+            for (include_removed, username, recent, offset) in [
+                (false, None, Some(20), 0),
+                (false, None, Some(20), 40),
+                (true, None, None, 0),
+                (false, Some("bobuser1"), Some(5), 0),
+            ] {
+                let filter = ListFilter {
+                    include_removed,
+                    username: username.map(Into::into),
+                    recent_completed: recent,
+                    completed_offset: offset,
+                    query: Some(query.into()),
+                    ..ListFilter::default()
+                };
+                let listed = list(&db, TransferDirection::Upload, filter.clone())
+                    .await
+                    .unwrap();
+                let counted = summary(&db, TransferDirection::Upload, filter.clone())
+                    .await
+                    .unwrap();
+                let check = filter.clone();
+                let (ids, expected) = db
+                    .call(move |db| Ok(reference(db, TransferDirection::Upload, &check)))
+                    .await
+                    .unwrap();
+                let context = format!("{query:?} {filter:?}");
+                assert_eq!(
+                    listed.into_iter().map(|t| t.id).collect::<Vec<_>>(),
+                    ids,
+                    "{context}"
+                );
+                let mut states = std::collections::BTreeMap::<TransferState, (u64, u64)>::new();
+                for (bits, files, bytes) in expected {
+                    let total = states.entry(state_from_bits(bits)).or_default();
+                    total.0 += files;
+                    total.1 += bytes;
+                }
+                let expected: Vec<_> = states
+                    .into_iter()
+                    .map(|(state, (files, bytes))| TransferStateCount {
+                        state,
+                        files,
+                        bytes,
+                    })
+                    .collect();
+                assert_eq!(counted, expected, "{context}");
+            }
+        }
+        // The counts follow deletes too.
+        db.call(|db| db.execute("DELETE FROM transfers WHERE rowid % 3 = 0", []))
+            .await
+            .unwrap();
+        let (files, users): (i64, i64) = db
+            .call(|db| {
+                db.query_row(
+                    "SELECT (SELECT SUM(files) FROM transfer_file_counts),
+                        (SELECT SUM(files) FROM transfer_user_counts)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!((files, users), (267, 267));
+    }
+
+    /// Times inserting uploads one at a time and saving four state changes of each, as a
+    /// transfer goes from queued to done, on a copy of a real database:
+    /// `SLSKR_BENCH_DB=<copy> cargo test --release -p slskr write_benchmark -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn write_benchmark() {
+        use std::time::{Duration, Instant};
+        let path = std::env::var("SLSKR_BENCH_DB").expect("SLSKR_BENCH_DB");
+        let db = Database::open(Path::new(&path), MIGRATIONS).unwrap();
+        let (mut inserting, mut saving) = (Duration::ZERO, Duration::ZERO);
+        const N: usize = 2000;
+        for i in 0..N {
+            let mut t = upload(
+                &format!("bench{}", i % 50),
+                &format!("music\\Bench {}\\{i:04} track.flac", i % 200),
+                1000,
+            );
+            let started = Instant::now();
+            insert(&db, vec![t.clone()]).await.unwrap();
+            inserting += started.elapsed();
+            for state in [
+                TransferState::Initializing,
+                TransferState::InProgress,
+                TransferState::Succeeded,
+            ] {
+                t.state = state;
+                t.ended_at = state.is_complete().then(Timestamp::now);
+                let started = Instant::now();
+                save(&db, vec![t.clone()]).await.unwrap();
+                saving += started.elapsed();
+            }
+            t.removed = true;
+            let started = Instant::now();
+            save(&db, vec![t]).await.unwrap();
+            saving += started.elapsed();
+        }
+        println!(
+            "insert {:.1?}/op, save {:.1?}/op",
+            inserting / N as u32,
+            saving / (4 * N) as u32
+        );
+    }
+
+    /// Compares the text filter with [`reference`] on a copy of a real database, timing
+    /// both: `SLSKR_BENCH_DB=<copy of transfers.db> cargo test --release -p slskr
+    /// text_filter_benchmark -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn text_filter_benchmark() {
+        use std::time::Instant;
+        let path = std::env::var("SLSKR_BENCH_DB").expect("SLSKR_BENCH_DB");
+        let db = Database::open(Path::new(&path), MIGRATIONS).unwrap();
+        let queries = [
+            "zzzqqq", "sophie", "kevin", "music\\", "flac", "a", "_", "%", "!",
+        ];
+        for query in queries {
+            let filter = ListFilter {
+                recent_completed: Some(200),
+                query: Some(query.into()),
+                ..ListFilter::default()
+            };
+            let started = Instant::now();
+            let listed = list(&db, TransferDirection::Upload, filter.clone())
+                .await
+                .unwrap();
+            let list_time = started.elapsed();
+            let started = Instant::now();
+            let counted = summary(&db, TransferDirection::Upload, filter.clone())
+                .await
+                .unwrap();
+            let summary_time = started.elapsed();
+            let started = Instant::now();
+            let found = db
+                .call(move |db| {
+                    let started = Instant::now();
+                    let matches = Matches::find(db, TransferDirection::Upload, false, query)?;
+                    Ok((started.elapsed(), matches.file_rows, matches.user_rows))
+                })
+                .await
+                .unwrap();
+            let check = filter.clone();
+            let (ids, rows) = db
+                .call(move |db| Ok(reference(db, TransferDirection::Upload, &check)))
+                .await
+                .unwrap();
+            let reference_time = started.elapsed();
+            assert_eq!(
+                listed.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                ids,
+                "{query}"
+            );
+            let mut expected = std::collections::BTreeMap::<TransferState, (u64, u64)>::new();
+            for (bits, files, bytes) in rows {
+                let total = expected.entry(state_from_bits(bits)).or_default();
+                total.0 += files;
+                total.1 += bytes;
+            }
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(state, (files, bytes))| TransferStateCount {
+                    state,
+                    files,
+                    bytes,
+                })
+                .collect();
+            assert_eq!(counted, expected, "{query}");
+            println!(
+                "{query:>8}: list {list_time:>10.2?} summary {summary_time:>10.2?} \
+                 (matching {:>9.2?}, {} file rows, {} user rows) reference {reference_time:.2?}",
+                found.0, found.1, found.2
+            );
+        }
     }
 
     #[tokio::test]

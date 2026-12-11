@@ -199,6 +199,8 @@ impl Database {
 
 /// Per-connection settings shared by the writer and readers.
 fn tune(connection: &Connection) -> rusqlite::Result<()> {
+    // `rarray(?)`: a bound list of values as a table.
+    rusqlite::vtab::array::load_module(connection)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "temp_store", "MEMORY")?;
     connection.pragma_update(None, "cache_size", -CACHE_KIB)?;
