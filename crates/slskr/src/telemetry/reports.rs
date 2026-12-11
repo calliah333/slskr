@@ -15,6 +15,10 @@ use slskr_types::telemetry::{
     UserDirectionTransferSummary, UserTransferReport,
 };
 use slskr_types::transfers::{TransferDirection, TransferState};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
 
 /// The completed transfer state bits, spliced into constant SQL with `concat!`.
 macro_rules! completed_states {
@@ -146,14 +150,31 @@ impl Page {
     }
 }
 
+/// Read connections for the reports, taken in turn. A connection runs one statement at a
+/// time, and the Overview asks for its five reports at once: five in turn are five
+/// connections.
+const READERS: usize = 5;
+
 #[derive(Clone)]
 pub struct ReportsService {
-    database: Database,
+    readers: Arc<[Database]>,
+    next: Arc<AtomicUsize>,
 }
 
 impl ReportsService {
-    pub fn new(database: Database) -> Self {
-        Self { database }
+    /// Reports read `database` through their own connections.
+    pub fn new(database: &Database) -> anyhow::Result<Self> {
+        Ok(Self {
+            readers: (0..READERS)
+                .map(|_| database.reader())
+                .collect::<anyhow::Result<_>>()?,
+            next: Arc::default(),
+        })
+    }
+
+    /// The next read connection, in turn.
+    fn database(&self) -> &Database {
+        &self.readers[self.next.fetch_add(1, Relaxed) % self.readers.len()]
     }
 
     pub async fn summary(
@@ -166,7 +187,7 @@ impl ReportsService {
         let split = Split::new(start, end);
         let direction = direction.map(str::to_owned);
         let username = username.map(str::to_owned);
-        self.database.call(move |db| {
+        self.database().call(move |db| {
             let mut stmt = db.prepare_cached(&format!(
                 "SELECT direction, state, SUM(bytes), SUM(files), COUNT(DISTINCT username), {USER_AVERAGES}
                  FROM ({}) WHERE (?7 IS NULL OR direction = ?7) AND (?8 IS NULL OR username = ?8)
@@ -192,7 +213,7 @@ impl ReportsService {
         seconds: i64,
     ) -> anyhow::Result<TransferHistogram> {
         let split = Split::new(start, end);
-        self.database
+        self.database()
             .call(move |db| {
                 let mut histogram = empty_histogram(start, end, seconds);
                 let mut stmt = db.prepare_cached(&format!(
@@ -234,7 +255,7 @@ impl ReportsService {
             LeaderboardSortBy::AverageSpeed => "average_speed",
         };
         let ordering = sql_order(order);
-        self.database
+        self.database()
             .call(move |db| {
                 let sql = format!(
                     "SELECT username, SUM(bytes) AS total_bytes, SUM(files) AS count,
@@ -282,7 +303,7 @@ impl ReportsService {
             timestamp(end),
             username.map(str::to_owned),
         );
-        self.database.call(move |db| {
+        self.database().call(move |db| {
             let sql = format!("SELECT id, username, direction, filename, size, state, requested_at, enqueued_at, started_at, ended_at, bytes_transferred, average_speed, exception FROM transfer_details WHERE (state & ~48) != 0 AND direction=?1 AND ended_at IS NOT NULL AND ended_at >= ?2 AND ended_at <= ?3 AND (?4 IS NULL OR username=?4) ORDER BY ended_at {} LIMIT ?5 OFFSET ?6", sql_order(order));
             let mut stmt = db.prepare_cached(&sql)?;
             let mut rows = stmt.query(rusqlite::params![direction, start, end, username, limit, offset])?;
@@ -314,7 +335,7 @@ impl ReportsService {
             Split::new(start, end),
             username.map(str::to_owned),
         );
-        self.database
+        self.database()
             .call(move |db| {
                 let mut stmt = db.prepare_cached(&format!(
                     "SELECT NULLIF(error, ''), SUM(files), COUNT(DISTINCT username) FROM ({})
@@ -408,7 +429,7 @@ impl ReportsService {
     ) -> anyhow::Result<Vec<TransferDirectorySummary>> {
         let Page { limit, offset } = page;
         let (split, username) = (Split::new(start, end), username.map(str::to_owned));
-        self.database.call(move |db| {
+        self.database().call(move |db| {
             let mut stmt = db.prepare_cached(&format!(
                 "SELECT directory, SUM(files), COUNT(DISTINCT username) FROM ({})
                  WHERE ?7 IS NULL OR username = ?7 GROUP BY directory
@@ -581,7 +602,7 @@ async fn chart(
     let (mut start, end) = q.charted_bounds()?;
     if start < GENESIS {
         start = reports
-            .database
+            .database()
             .call(|db| {
                 db.query_row("SELECT MIN(hour) FROM transfer_chart_hours", [], |row| {
                     row.get::<_, Option<i64>>(0)
@@ -736,7 +757,8 @@ mod tests {
 
     /// Report data written by the text-timestamp schema, then converted by the
     /// integer-times migration, so every report test also covers that migration.
-    fn fixture() -> (ReportsService, tempfile::TempDir) {
+    /// The reports, and the database they read for writing to it.
+    fn fixture() -> (ReportsService, Database, tempfile::TempDir) {
         use crate::transfers::TRANSFER_MIGRATIONS as MIGRATIONS;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("transfers.db");
@@ -765,7 +787,7 @@ mod tests {
                  '2026-01-01T00:00:00.000000000Z',NULL,NULL,'2026-01-01T00:01:01.000000000Z',70,7,NULL);
         "#).unwrap();
         let database = Database::open(&path, MIGRATIONS).unwrap();
-        (ReportsService::new(database), directory)
+        (ReportsService::new(&database).unwrap(), database, directory)
     }
 
     /// The stored form of an RFC 3339 time.
@@ -805,7 +827,7 @@ mod tests {
 
     #[tokio::test]
     async fn chart_keeps_exact_edges_and_tracks_transfer_changes() {
-        let (reports, _directory) = fixture();
+        let (reports, database, _directory) = fixture();
         let start = START - SignedDuration::from_mins(5);
         let end = START + SignedDuration::from_hours(2) + SignedDuration::from_mins(2);
         let (download, upload) = (TransferDirection::Download, TransferDirection::Upload);
@@ -832,8 +854,7 @@ mod tests {
             file("five.flac"),
             stored("2026-01-01T01:59:59.999999999Z"),
         );
-        reports
-            .database
+        database
             .call(move |db| db.execute_batch(&changes))
             .await
             .unwrap();
@@ -846,7 +867,7 @@ mod tests {
 
     #[tokio::test]
     async fn summary_matches_direction_state_and_window() {
-        let (reports, _directory) = fixture();
+        let (reports, _database, _directory) = fixture();
         let summary = reports
             .summary(START, END, Some("Download"), None)
             .await
@@ -871,7 +892,7 @@ mod tests {
 
     #[tokio::test]
     async fn dashboard_lists_and_user_details_use_transfer_history() {
-        let (reports, _directory) = fixture();
+        let (reports, _database, _directory) = fixture();
         for (sort, user) in [
             (LeaderboardSortBy::TotalBytes, "bob"),
             (LeaderboardSortBy::AverageSpeed, "alice"),
@@ -965,7 +986,7 @@ mod tests {
 
     #[tokio::test]
     async fn report_hours_follow_transfer_changes() {
-        let (reports, _directory) = fixture();
+        let (reports, database, _directory) = fixture();
         let hour = |h: i64| stored("2026-01-01T00:00:00Z") + h * 3_600_000_000_000;
         let files = [
             r"music\other\a.flac",
@@ -997,8 +1018,7 @@ mod tests {
             a = hour(1) + 5_000_000_000,
             b = hour(2) + 1,
         );
-        let tables = reports
-            .database
+        let tables = database
             .call(move |db| {
                 let before = rollups(db);
                 db.execute_batch(&changes)?;
