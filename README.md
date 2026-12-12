@@ -1,8 +1,7 @@
 # slskr
 
 slskr is a self-hosted [Soulseek](https://www.slsknet.org) client: a daemon that stays
-connected to the Soulseek network, shares your files, and lets you search, download and
-chat from a web UI. It is a single binary with the UI built in, written in Rust.
+connected to the Soulseek network. It is a single binary with the UI built in, written in Rust.
 
 **This is intended to be deployed on a server.**
 
@@ -19,9 +18,8 @@ These screenshots are anonymized.
 
 ## Performance
 
-Numbers from one real instance (i7-8700K, NixOS) sharing 29,978 files (0.57 TiB), taken from
-slskr's own profiling numbers (the `slskr_profile_*` Prometheus metrics). Over 16.5 hours on
-2026-11-26 it finished 4,280 uploads (100.6 GiB):
+Numbers from my personal instance (i7-8700K, NixOS) sharing 29,978 files (0.57 TiB), taken from
+slskr's own profiling numbers. Over 16.5 hours on 2026-11-26 it finished 4,280 uploads (100.6 GiB):
 
 | | |
 |---|---|
