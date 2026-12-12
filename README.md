@@ -1,7 +1,6 @@
 # slskr
 
-slskr is a self-hosted [Soulseek](https://www.slsknet.org) client: a daemon that stays
-connected to the Soulseek network. It is a single binary with the UI built in, written in Rust.
+slskr is a self-hosted [Soulseek](https://www.slsknet.org) daemon client. It is a single binary with the UI built in, written in Rust.
 
 **This is intended to be deployed on a server.**
 
