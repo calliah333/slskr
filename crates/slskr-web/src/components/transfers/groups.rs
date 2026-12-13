@@ -445,7 +445,7 @@ fn folder_status(counts: Counts, is_download: bool) -> impl IntoView + use<> {
         .into_iter()
         .filter(|&(count, .., label)| count > 0 && label != "Succeeded")
         .map(|(count, variant, icon, label)| {
-            // Several states share the narrow column on one line: icon and count, with
+            // Several states share the narrow column: icon and count, with
             // the words in the tooltip.
             if present == 1 {
                 view! { <Badge variant=variant icon=icon text=label.to_owned()/> }

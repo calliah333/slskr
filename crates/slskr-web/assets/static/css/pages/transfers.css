@@ -66,15 +66,20 @@
 .transfer-group.is-folded .transfer-group__header { border-radius: var(--radius); }
 
 /* ----- the file table ----- */
-/* Fixed columns; below ~56rem the table scrolls inside its card and the name keeps 16rem. */
-.transfer-table { min-width: 56rem; table-layout: fixed; }
+/* Leave the remaining width to the name, with at least 16rem before the card scrolls. */
+.transfer-table { min-width: 53rem; table-layout: fixed; }
 .transfer-table .check-col { width: 2.5rem; }
 /* Left-aligned like the columns beside it; tabular figures keep sizes readable. */
-.transfer-table .transfer-table__size { width: 8.5rem; text-align: left; }
-.transfer-table__progress { width: 13rem; }
-.transfer-table__status { width: 10rem; }
+.transfer-table .transfer-table__size { width: 7rem; text-align: left; }
+.transfer-table__progress { width: 10rem; }
+.transfer-table__status { width: 9.5rem; }
 .transfer-table th.actions,
 .transfer-table .actions { width: 8rem; }
+/* Folded folders only show file counts and have no row actions. */
+.transfer-table:not(:has(.transfer-row)) { min-width: 40rem; }
+.transfer-table:not(:has(.transfer-row)) .transfer-table__progress { width: 6.5rem; }
+.transfer-table:not(:has(.transfer-row)) .transfer-table__status { width: 7.5rem; }
+.transfer-table:not(:has(.transfer-row)) .actions { display: none; }
 
 .transfer-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
 .transfer-actions .btn--action { width: 2rem; height: 2rem; padding: 0; }
@@ -107,7 +112,7 @@
 .transfer-dir__parent:empty { display: none; }
 .transfer-dir__icon { color: hsl(var(--warning)); flex-shrink: 0; }
 .transfer-dir__count { font-size: 0.8125rem; font-weight: 400; }
-.transfer-dir__status { flex-wrap: nowrap; gap: var(--space-1); }
+.transfer-dir__status { gap: var(--space-1); }
 
 /* File rows. */
 .transfer-row > td { padding-top: 0.5rem; padding-bottom: 0.5rem; }
