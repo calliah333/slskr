@@ -115,6 +115,24 @@ pub async fn run(cli: Cli) -> Result<()> {
             Err(_) => server.abort(),
         }
     }
+    // HTTP and client event producers have stopped. Drain their writes before
+    // releasing the data directory lock or replacing the process on restart.
+    let drain = async {
+        let (events, sessions) =
+            tokio::join!(app.services.events.stop(), app.auth.sessions().flush(),);
+        if let Err(error) = events {
+            tracing::error!(%error, "event writer failed during shutdown");
+        }
+        if let Err(error) = sessions {
+            tracing::error!(%error, "could not flush sessions during shutdown");
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(10), drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!("event and session writers did not finish within 10 s");
+    }
     exit?;
     if app.restart_requested() {
         // The new process takes the lock over.

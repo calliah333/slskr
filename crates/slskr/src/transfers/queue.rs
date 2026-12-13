@@ -24,7 +24,7 @@ fn group_options<'a>(settings: &'a Config, group: &str) -> &'a GroupConfig {
 }
 
 /// Looks up each user's group once per queue walk: a queue holds many files per user,
-/// and search responses walk it.
+/// and dispatch may walk it once per available slot.
 struct Groups<'a> {
     users: &'a UserService,
     known: HashMap<String, Arc<str>>,
@@ -75,6 +75,9 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct UploadQueue {
     pending: Vec<Pending>,
+    // Search replies forecast the queue frequently. Count files once on each
+    // transition, but look up current group membership at forecast time.
+    waiting: HashMap<String, usize>,
     // Group membership is pinned for the life of a slot, even on a config reload.
     running: HashMap<String, (String, Arc<str>)>,
     rotation: HashMap<String, u64>,
@@ -86,6 +89,7 @@ pub(super) struct UploadQueue {
 impl UploadQueue {
     pub(super) fn push(&mut self, transfer: &Transfer) -> oneshot::Receiver<()> {
         let (start, receiver) = oneshot::channel();
+        *self.waiting.entry(transfer.username.clone()).or_default() += 1;
         self.pending.push(Pending {
             id: transfer.id.clone(),
             username: transfer.username.clone(),
@@ -94,6 +98,19 @@ impl UploadQueue {
             ready: false,
         });
         receiver
+    }
+
+    fn remove_pending(&mut self, index: usize) -> Pending {
+        let pending = self.pending.remove(index);
+        let count = self
+            .waiting
+            .get_mut(&pending.username)
+            .expect("queued user");
+        *count -= 1;
+        if *count == 0 {
+            self.waiting.remove(&pending.username);
+        }
+        pending
     }
 
     pub(super) fn ready(&mut self, id: &str) {
@@ -106,11 +123,11 @@ impl UploadQueue {
         let user = if let Some((user, _)) = self.running.remove(id) {
             user
         } else if let Some(index) = self.pending.iter().position(|p| p.id == id) {
-            self.pending.remove(index).username
+            self.remove_pending(index).username
         } else {
             return;
         };
-        if !self.pending.iter().any(|p| p.username == user)
+        if !self.waiting.contains_key(&user)
             && !self.running.values().any(|(name, _)| *name == user)
         {
             self.rotation.remove(&user);
@@ -128,16 +145,13 @@ impl UploadQueue {
     ) {
         let slots = slots as usize;
         let mut groups = Groups::new(users);
-        let mut checked = HashSet::<&str>::new();
         let mut wake = None::<Instant>;
         let mut skip = HashSet::<String>::new();
-        for p in &self.pending {
-            if checked.insert(&p.username)
-                && let Some(delay) = held(&p.username)
-            {
+        for username in self.waiting.keys() {
+            if let Some(delay) = held(username) {
                 let at = Instant::now() + delay;
                 wake = Some(wake.map_or(at, |wake| wake.min(at)));
-                skip.insert(p.username.clone());
+                skip.insert(username.clone());
             }
         }
         self.wake = wake;
@@ -186,11 +200,13 @@ impl UploadQueue {
                 })
                 .min();
             let Some((_, group, _, i)) = best else { break };
-            let p = self.pending.remove(i);
+            let p = self.remove_pending(i);
             if p.start.send(()).is_ok() {
                 self.turn += 1;
                 self.rotation.insert(p.username.clone(), self.turn);
                 self.running.insert(p.id, (p.username, group));
+            } else if !self.waiting.contains_key(&p.username) {
+                self.rotation.remove(&p.username);
             }
         }
     }
@@ -228,15 +244,11 @@ impl UploadQueue {
                 .iter()
                 .filter(|p| p.username == username)
                 .count();
-            let mut counts = HashMap::<&str, usize>::new();
-            for p in &self.pending {
-                if p.username != username && groups.of(&p.username) == group {
-                    *counts.entry(&p.username).or_default() += 1;
-                }
-            }
-            own + counts
-                .values()
-                .map(|count| (*count).min(own + 1))
+            own + self
+                .waiting
+                .iter()
+                .filter(|(user, _)| user.as_str() != username && users.group(user) == group)
+                .map(|(_, count)| (*count).min(own + 1))
                 .sum::<usize>()
         };
         Some(position.min(u32::MAX as usize) as u32)
@@ -249,8 +261,7 @@ impl UploadQueue {
         global: u32,
         username: &str,
     ) -> (u32, u32, bool) {
-        let mut groups = Groups::new(users);
-        let group = groups.of(username);
+        let group = users.group(username);
         if &*group == "blacklisted" {
             return (0, 0, false);
         }
@@ -275,18 +286,13 @@ impl UploadQueue {
         if free {
             return (slots as u32, 0, true);
         }
-        let waiting = self
-            .pending
+        let by_file = &*group == "privileged" || fifo(settings);
+        let position: usize = self
+            .waiting
             .iter()
-            .filter(|p| groups.of(&p.username) == group);
-        let position = if &*group == "privileged" || fifo(settings) {
-            waiting.count()
-        } else {
-            waiting
-                .map(|p| p.username.as_str())
-                .collect::<HashSet<_>>()
-                .len()
-        };
+            .filter(|(user, _)| user.as_str() == username || users.group(user) == group)
+            .map(|(_, count)| if by_file { *count } else { 1 })
+            .sum();
         (slots as u32, position.min(u32::MAX as usize) as u32, false)
     }
 }
@@ -533,6 +539,35 @@ mod tests {
         assert_eq!(second, 1_024);
         assert!(next >= ready + Duration::from_millis(100));
         assert_eq!(bandwidth.grant(&cfg, Some("privileged"), 8_192).0, 8_192);
+    }
+
+    #[tokio::test]
+    async fn forecasts_track_queued_users_and_files_through_dispatch_and_release() {
+        let (_, app, _dir) = test_service(OFFLINE).await;
+        let users = &app.services.users;
+        let mut cfg = Config::default();
+        let mut queue = UploadQueue::default();
+        let mut entries = Vec::new();
+        for (user, name) in [("a", "one"), ("a", "two"), ("b", "three"), ("b", "four")] {
+            let t = new_transfer(TransferDirection::Upload, user, name.into(), 1, None);
+            entries.push((t.id.clone(), queue.push(&t)));
+            queue.ready(&t.id);
+        }
+        assert_eq!(queue.forecast(users, &cfg, 0, "a").1, 2);
+        assert_eq!(queue.position(users, &cfg, "a", "two"), Some(3));
+        cfg.groups.default.strategy = QueueStrategy::FirstInFirstOut;
+        assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 4);
+        assert_eq!(queue.position(users, &cfg, "a", "two"), Some(1));
+        queue.dispatch(users, &cfg, 1, |_| None);
+        assert!(entries[0].1.try_recv().is_ok());
+        assert_eq!(queue.forecast(users, &cfg, 1, "other").1, 3);
+        queue.release(&entries[1].0);
+        queue.release(&entries[0].0);
+        cfg.groups.default.strategy = QueueStrategy::RoundRobin;
+        assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 1);
+        queue.release(&entries[2].0);
+        queue.release(&entries[3].0);
+        assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 0);
     }
 
     #[tokio::test]

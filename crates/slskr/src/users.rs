@@ -23,7 +23,7 @@ use tokio::{sync::broadcast, time::Instant};
 use crate::{
     app::{AppState, Core},
     auth::{Authenticated, RequireAdminSession, RequireReadWrite, ip::IpRange},
-    http::{ApiError, ApiResult, Json, Path, Query, Routes},
+    http::{ApiError, ApiResult, Json, Path, Query, Routes, blocking},
 };
 
 static DEFAULT_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| "default".into());
@@ -334,10 +334,7 @@ impl UserService {
         Ok(value)
     }
 
-    pub(crate) async fn browse_peer(
-        &self,
-        username: &str,
-    ) -> soulseek::Result<Arc<BrowseResponse>> {
+    pub(crate) async fn browse_peer(&self, username: &str) -> ApiResult<Arc<BrowseResponse>> {
         let id = {
             let mut cache = self.cache.writing();
             if let Some(browse) = cache.browses.get(username) {
@@ -348,7 +345,8 @@ impl UserService {
                     None => {
                         return Err(soulseek::Error::DuplicateToken(format!(
                             "A browse of {username} is already in progress"
-                        )));
+                        ))
+                        .into());
                     }
                     _ => {}
                 }
@@ -383,18 +381,21 @@ impl UserService {
                 self.core.shutdown.child_token(),
             )
             .await?;
-        let response = Arc::new(BrowseResponse {
-            directories: remote
-                .directories
-                .into_iter()
-                .map(convert_directory)
-                .collect(),
-            locked_directories: remote
-                .locked_directories
-                .into_iter()
-                .map(convert_directory)
-                .collect(),
-        });
+        let response = blocking(move || {
+            Ok(Arc::new(BrowseResponse {
+                directories: remote
+                    .directories
+                    .into_iter()
+                    .map(convert_directory)
+                    .collect(),
+                locked_directories: remote
+                    .locked_directories
+                    .into_iter()
+                    .map(convert_directory)
+                    .collect(),
+            }))
+        })
+        .await?;
         let mut cache = self.cache.writing();
         if let Some(browse) = cache
             .browses
@@ -477,16 +478,26 @@ pub(crate) fn convert_directory(directory: soulseek::Directory) -> Directory {
 }
 
 pub(crate) fn convert_file(file: soulseek::File) -> slskr_types::users::File {
-    slskr_types::users::File {
-        bit_rate: file.bit_rate(),
-        bit_depth: file.bit_depth(),
-        sample_rate: file.sample_rate(),
-        duration_ms: file.length().map(|seconds| u64::from(seconds) * 1000),
-        is_variable_bit_rate: file.is_variable_bit_rate(),
+    use soulseek::FileAttributeType as Kind;
+    let mut result = slskr_types::users::File {
         filename: file.filename,
         size: file.size,
         extension: file.extension,
+        ..Default::default()
+    };
+    // Read each attribute once. As with the protocol accessors, the first
+    // value wins when a peer repeats an attribute.
+    for attr in file.attributes.iter().rev() {
+        match attr.kind {
+            Kind::BitRate => result.bit_rate = Some(attr.value),
+            Kind::BitDepth => result.bit_depth = Some(attr.value),
+            Kind::SampleRate => result.sample_rate = Some(attr.value),
+            Kind::Duration => result.duration_ms = Some(u64::from(attr.value) * 1000),
+            Kind::VariableBitRate => result.is_variable_bit_rate = Some(attr.value != 0),
+            Kind::Encoder | Kind::Unknown(_) => {}
+        }
     }
+    result
 }
 
 pub fn routes() -> Routes {
@@ -528,7 +539,7 @@ async fn browse(
 ) -> ApiResult<Response> {
     ensure_lookup(&s, &u)?;
     let response = s.services.users.browse_peer(&u).await?;
-    Ok(Json(response.as_ref()).into_response())
+    blocking(move || Ok(Json(response.as_ref()).into_response())).await
 }
 
 async fn browse_status(
@@ -593,7 +604,7 @@ async fn directory(
     State(s): State<AppState>,
     Path(u): Path<String>,
     Query(query): Query<DirectoryQuery>,
-) -> ApiResult<Json<Vec<Directory>>> {
+) -> ApiResult<Response> {
     if query.path.is_empty() {
         return Err(ApiError::bad_request("path must not be empty"));
     }
@@ -603,7 +614,11 @@ async fn directory(
         .client
         .get_directory_contents(&u, &query.path, None, s.core.shutdown.child_token())
         .await?;
-    Ok(Json(dirs.into_iter().map(convert_directory).collect()))
+    blocking(move || {
+        let directories: Vec<_> = dirs.into_iter().map(convert_directory).collect();
+        Ok(Json(directories).into_response())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -678,9 +693,13 @@ mod tests {
                 soulseek::FileAttribute::new(soulseek::FileAttributeType::SampleRate, 48_000),
                 soulseek::FileAttribute::new(soulseek::FileAttributeType::Duration, 180),
                 soulseek::FileAttribute::new(soulseek::FileAttributeType::Unknown(99), 0),
+                soulseek::FileAttribute::new(soulseek::FileAttributeType::SampleRate, 96_000),
+                soulseek::FileAttribute::new(soulseek::FileAttributeType::VariableBitRate, 2),
+                soulseek::FileAttribute::new(soulseek::FileAttributeType::VariableBitRate, 0),
             ],
         });
         assert_eq!(file.duration_ms, Some(180_000));
         assert_eq!(file.sample_rate, Some(48_000));
+        assert_eq!(file.is_variable_bit_rate, Some(true));
     }
 }

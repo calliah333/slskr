@@ -387,18 +387,22 @@ fn recent_messages(
     username: &str,
     unacknowledged: bool,
 ) -> rusqlite::Result<Vec<PrivateMessage>> {
+    // Walk the history index newest first. Apply the unread filter only
+    // inside this window, then reverse in memory instead of sorting in SQL.
     let mut stmt = db.prepare_cached(
         "SELECT timestamp,id,username,direction,message,is_acknowledged,was_replayed
-         FROM (SELECT rowid,* FROM private_messages WHERE username = ?1
-               ORDER BY timestamp DESC, rowid DESC LIMIT ?2)
-         WHERE (?3 = 0 OR is_acknowledged = 0)
-         ORDER BY timestamp, rowid",
+         FROM private_messages WHERE username = ?1
+         ORDER BY timestamp DESC, rowid DESC LIMIT ?2",
     )?;
-    stmt.query_map(
-        params![username, HISTORY_LIMIT as u32, unacknowledged],
-        read_message,
-    )?
-    .collect()
+    let mut rows = stmt.query(params![username, HISTORY_LIMIT as u32])?;
+    let mut messages = Vec::new();
+    while let Some(row) = rows.next()? {
+        if !unacknowledged || !row.get::<_, bool>(5)? {
+            messages.push(read_message(row)?);
+        }
+    }
+    messages.reverse();
+    Ok(messages)
 }
 
 fn unacknowledged_messages(
@@ -417,13 +421,25 @@ fn unacknowledged_messages(
     if !known {
         return Ok(None);
     }
-    db.prepare_cached(
-        "SELECT rowid, id, revision FROM private_messages
-         WHERE username = ?1 AND (?2 IS NULL OR id = ?2) AND is_acknowledged = 0",
-    )?
-    .query_map(params![username, id], |row| row.try_into())?
-    .collect::<rusqlite::Result<_>>()
-    .map(Some)
+    // Keep both columns of the partial unread index usable for a single ACK.
+    let select = |sql: &str, params: &[&dyn rusqlite::ToSql]| {
+        db.prepare_cached(sql)?
+            .query_map(params, |row| row.try_into())?
+            .collect::<rusqlite::Result<_>>()
+            .map(Some)
+    };
+    match id {
+        Some(id) => select(
+            "SELECT rowid, id, revision FROM private_messages
+             WHERE username = ?1 AND id = ?2 AND is_acknowledged = 0",
+            params![username, id],
+        ),
+        None => select(
+            "SELECT rowid, id, revision FROM private_messages
+             WHERE username = ?1 AND is_acknowledged = 0",
+            params![username],
+        ),
+    }
 }
 
 /// Marks the selected rows acknowledged, skipping any a replay reset after selection.

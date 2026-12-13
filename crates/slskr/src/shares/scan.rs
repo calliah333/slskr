@@ -5,21 +5,23 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
 use jiff::Timestamp;
-use lofty::file::FileType;
 use regex::{RegexSet, RegexSetBuilder};
 use sha1::{Digest, Sha1};
 use tokio_util::sync::CancellationToken;
-use walkdir::WalkDir;
+use walkdir::cursor::Cursor;
 
-use super::{
-    ScanOptions, ShareContents, ShareFile, Snapshot, audio, count, valid_remote_component,
-};
+use crate::sync::Locked as _;
+
+use super::{ScanOptions, ShareContents, ShareFile, Snapshot, audio, valid_remote_component};
 
 #[derive(Debug)]
 pub(super) struct ShareSpec<'a> {
@@ -154,8 +156,8 @@ pub(super) fn scan_roots(
         excludes: &excludes,
         filters: &filters,
     };
-    let mut scanned = Vec::new();
-    let mut reads = Vec::new();
+    let mut shares = BTreeMap::new();
+    let mut pending = 0u32;
     let mut resolved = 0_u32;
     for (spec, root) in includes {
         ensure!(!cancel.is_cancelled(), "share scan cancelled");
@@ -163,30 +165,22 @@ pub(super) fn scan_roots(
             continue;
         }
         let walk = Walk {
-            share: scanned.len(),
             skip: &skip,
             previous: &previous,
             cancel,
         };
-        let pending = reads.len();
-        let contents = walk.root(&spec, root, &mut reads, |count| {
+        let (contents, ready) = walk.root(&spec, root, |count| {
             progress(resolved.saturating_add(count));
         })?;
-        let walked = contents.file_count - count(reads.len() - pending);
-        resolved = resolved.saturating_add(walked);
-        scanned.push((spec.alias, contents));
+        resolved = resolved.saturating_add(ready);
+        pending = pending.saturating_add(contents.file_count - ready);
+        shares.insert(spec.alias.to_owned(), contents);
     }
+    drop(previous); // Release the moved-file lookup before probing audio.
     progress(resolved);
-    read_headers(&mut scanned, &reads, cancel, |done| {
+    read_headers(&mut shares, pending, cancel, |done| {
         progress(resolved.saturating_add(done));
     })?;
-    let mut shares = BTreeMap::new();
-    for (alias, mut contents) in scanned {
-        for files in contents.directories.values_mut() {
-            files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        }
-        shares.insert(alias.into(), contents);
-    }
     Ok(Snapshot {
         options,
         scanned_at,
@@ -276,50 +270,38 @@ impl<'a> Previous<'a> {
     }
 }
 
-/// A shared audio file whose properties must be read from its header.
-struct HeaderRead {
-    share: usize,
-    directory: String,
-    slot: usize,
-    path: PathBuf,
-    kind: FileType,
-}
-
-struct Walk<'a> {
-    /// This share's position in the scanned list.
-    share: usize,
+struct Walk<'a, 'snapshot> {
     skip: &'a Skip<'a>,
-    previous: &'a Previous<'a>,
+    previous: &'a Previous<'snapshot>,
     cancel: &'a CancellationToken,
 }
 
-impl Walk<'_> {
-    /// Lists one share root. Audio files without reusable properties are added
-    /// to `reads`; `progress` gets the count of the other files.
+impl Walk<'_, '_> {
+    /// Lists one share root and counts files that need no header read.
     fn root(
         &self,
         spec: &ShareSpec<'_>,
         root: PathBuf,
-        reads: &mut Vec<HeaderRead>,
         progress: impl Fn(u32),
-    ) -> Result<ShareContents> {
+    ) -> Result<(ShareContents, u32)> {
         let mut directories = BTreeMap::<String, Vec<ShareFile>>::new();
         let mut file_count = 0u32;
         let mut resolved = 0u32;
         let mut parents = Vec::<(String, Option<&[ShareFile]>)>::new();
-        let mut entries = WalkDir::new(&root)
+        let mut entries = Cursor::builder()
             .follow_links(false)
             .follow_root_links(false)
-            .into_iter();
+            .build(&root);
         while let Some(entry) = entries.next() {
             ensure!(!self.cancel.is_cancelled(), "share scan cancelled");
-            let entry = match entry {
+            let current = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::warn!(%error, "skipping inaccessible share entry");
                     continue;
                 }
             };
+            let entry = current.dir_entry();
             let depth = entry.depth();
             let path = entry.path();
             let file_type = entry.file_type();
@@ -367,7 +349,9 @@ impl Walk<'_> {
             else {
                 continue;
             };
-            let metadata = match entry.metadata() {
+            // With no max_open limit, only the traversal root lacks a parent.
+            let directory = current.parent().context("missing share directory handle")?;
+            let metadata = match directory.symlink_metadata(entry.file_name()) {
                 Ok(metadata) => metadata,
                 Err(error) => {
                     tracing::warn!(%error, "skipping inaccessible shared file");
@@ -391,15 +375,8 @@ impl Walk<'_> {
                 .expect("scanned parent directory");
             let kind = audio::file_type(&extension);
             let reused = kind.and_then(|_| self.previous.file(*cached, name, size, modified));
-            match (kind, reused) {
-                (Some(kind), None) => reads.push(HeaderRead {
-                    share: self.share,
-                    directory: parent.clone(),
-                    slot: files.len(),
-                    path: path.to_owned(),
-                    kind,
-                }),
-                _ => resolved = resolved.saturating_add(1),
+            if kind.is_none() || reused.is_some() {
+                resolved = resolved.saturating_add(1);
             }
             files.push(ShareFile {
                 name: name.into(),
@@ -414,12 +391,18 @@ impl Walk<'_> {
                 progress(resolved);
             }
         }
-        Ok(ShareContents {
-            root,
-            configured_root: spec.local.to_owned(),
-            directories,
-            file_count,
-        })
+        for files in directories.values_mut() {
+            files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        }
+        Ok((
+            ShareContents {
+                root,
+                configured_root: spec.local.to_owned(),
+                directories,
+                file_count,
+            },
+            resolved,
+        ))
     }
 }
 
@@ -430,64 +413,61 @@ const READERS: usize = 32;
 /// Reads audio properties into the scanned files; `progress` gets the number of
 /// reads done.
 fn read_headers(
-    scanned: &mut [(&str, ShareContents)],
-    reads: &[HeaderRead],
+    shares: &mut BTreeMap<String, ShareContents>,
+    pending: u32,
     cancel: &CancellationToken,
     progress: impl Fn(u32) + Sync,
 ) -> Result<()> {
-    if reads.is_empty() {
+    if pending == 0 {
         return Ok(());
     }
-    // Opened once per root and never left, so no file is reached through a symlink.
-    let directories: Vec<_> = scanned
-        .iter()
-        .map(|(_, contents)| Dir::open_ambient_dir(&contents.root, ambient_authority()).ok())
+    // Hand each worker a distinct mutable file. Only paths for active reads
+    // need storage, and results go directly into the snapshot.
+    let roots: Vec<_> = shares
+        .values()
+        .map(|contents| Dir::open_ambient_dir(&contents.root, ambient_authority()).ok())
         .collect();
-    let next = AtomicUsize::new(0);
+    let jobs = Mutex::new(shares.values_mut().zip(&roots).flat_map(|(share, root)| {
+        share.directories.iter_mut().flat_map(move |(name, files)| {
+            // The first component is the alias. All others were validated by the walk.
+            let parent: PathBuf = name.split('\\').skip(1).collect();
+            files.iter_mut().filter_map(move |file| {
+                if file.probed() {
+                    return None;
+                }
+                let kind = audio::file_type(&file.extension)?;
+                Some((root, parent.join(&file.name), kind, file))
+            })
+        })
+    }));
     let done = AtomicU32::new(0);
     let read = || {
-        let mut results = Vec::new();
         while !cancel.is_cancelled() {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(file) = reads.get(index) else { break };
-            let root = &scanned[file.share].1.root;
-            let attributes = directories[file.share]
+            let Some((root, relative, kind, file)) = jobs.locked().next() else {
+                break;
+            };
+            // A file that could not be opened is read again next scan.
+            if let Some(attributes) = root
                 .as_ref()
-                .and_then(|directory| audio::read(directory, root, &file.path, file.kind));
-            results.push((index, attributes));
+                .and_then(|dir| audio::read(dir, &relative, kind))
+            {
+                file.unreadable = attributes.is_empty();
+                file.attributes = attributes;
+            }
             let done = done.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(128) {
                 progress(done);
             }
         }
-        results
     };
-    let results = std::thread::scope(|scope| {
-        let workers: Vec<_> = (1..READERS.min(reads.len()))
-            .map(|_| scope.spawn(read))
-            .collect();
-        let mut results = read();
-        for worker in workers {
-            results.extend(worker.join().expect("header reader panicked"));
+    std::thread::scope(|scope| {
+        for _ in 1..READERS.min(pending as usize) {
+            scope.spawn(read);
         }
-        results
+        read();
     });
     ensure!(!cancel.is_cancelled(), "share scan cancelled");
-    for (index, attributes) in results {
-        // A file that could not be opened is read again next scan.
-        let Some(attributes) = attributes else {
-            continue;
-        };
-        let read = &reads[index];
-        let file = &mut scanned[read.share]
-            .1
-            .directories
-            .get_mut(&read.directory)
-            .expect("scanned directory")[read.slot];
-        file.unreadable = attributes.is_empty();
-        file.attributes = attributes;
-    }
-    progress(count(reads.len()));
+    progress(pending);
     Ok(())
 }
 
@@ -507,6 +487,68 @@ fn is_filtered(path: &Path, root: &Path, configured_root: &Path, filters: &Regex
 mod tests {
     use super::*;
     use crate::shares::{Attribute, AttributeType, NamedAttribute};
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_directory_during_the_walk_cannot_redirect_metadata_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("share");
+        let album = root.join("album");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&album).unwrap();
+        fs::create_dir(&outside).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(album.join(name), b"one").unwrap();
+            fs::write(outside.join(name), b"private").unwrap();
+        }
+        let snapshot = scan_roots(
+            ScanOptions::shared(vec![format!("[music]{}", root.display())]),
+            None,
+            &CancellationToken::new(),
+            |count| {
+                if count == 1 && !album.is_symlink() {
+                    fs::rename(&album, temp.path().join("moved")).unwrap();
+                    std::os::unix::fs::symlink(&outside, &album).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(album.is_symlink());
+        let files = snapshot.files("music\\album");
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|file| file.size == 3));
+    }
+
+    #[test]
+    fn header_workers_use_the_correct_root_and_relative_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut specs = Vec::new();
+        for alias in ["z", "a"] {
+            let root = temp.path().join(alias);
+            fs::create_dir_all(root.join("album/disc")).unwrap();
+            specs.push(format!("[{alias}]{}", root.display()));
+            for path in ["track.wav", "album/disc/track.wav"] {
+                if (alias == "a") == path.contains('/') {
+                    fs::write(root.join(path), audio::wav()).unwrap();
+                } else {
+                    fs::write(root.join(path), b"broken").unwrap();
+                }
+            }
+        }
+        let snapshot = scan_roots(
+            ScanOptions::shared(specs),
+            None,
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        for directory in ["a", "z\\album\\disc"] {
+            assert!(snapshot.files(directory)[0].unreadable);
+        }
+        for directory in ["z", "a\\album\\disc"] {
+            assert_eq!(snapshot.files(directory)[0].attributes.len(), 3);
+        }
+    }
 
     #[test]
     fn rescans_reuse_audio_properties_until_files_change() {

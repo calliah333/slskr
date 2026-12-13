@@ -17,7 +17,7 @@ use slskr_types::{
 use crate::{
     app::AppState,
     auth::{Authenticated, RequireReadWrite},
-    http::{ApiError, ApiResult, Json, Path, Query, Routes},
+    http::{ApiError, ApiResult, Json, Path, Query, Routes, blocking},
 };
 
 #[derive(Deserialize)]
@@ -96,16 +96,6 @@ async fn remove(
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Runs file system work (a recursive listing or delete can take a while) off the async
-/// workers.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> ApiResult<T> + Send + 'static,
-) -> ApiResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| ApiError::Internal(error.into()))?
 }
 
 fn relative_path(path: &str) -> ApiResult<PathBuf> {

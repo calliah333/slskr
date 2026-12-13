@@ -26,7 +26,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 toml = "1"
 rusqlite = { version = "0.37", features = ["array", "bundled", "functions", "limits"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-walkdir = "2"
+walkdir = "3.1"
+itertools = "0.14"
 lofty = "0.25"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"

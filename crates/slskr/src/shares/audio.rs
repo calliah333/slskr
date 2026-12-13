@@ -33,16 +33,10 @@ pub(super) fn file_type(extension: &str) -> Option<FileType> {
     })
 }
 
-/// Reads the properties of `path` inside the share `root`, opened as
+/// Reads the properties of a relative path inside the share opened as
 /// `directory`, without following symlinks. `None` when the file could not be
 /// opened; empty when its header could not be parsed.
-pub(super) fn read(
-    directory: &Dir,
-    root: &Path,
-    path: &Path,
-    kind: FileType,
-) -> Option<Vec<Attribute>> {
-    let relative = path.strip_prefix(root).ok()?;
+pub(super) fn read(directory: &Dir, relative: &Path, kind: FileType) -> Option<Vec<Attribute>> {
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     let file = directory.open_with(relative, &options).ok()?;

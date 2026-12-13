@@ -189,3 +189,45 @@ fn rfc3339_text_keeps_the_stored_form() {
         assert_eq!(text.parse::<jiff::Timestamp>().unwrap(), time);
     }
 }
+
+#[test]
+fn queued_writes_survive_cancellation_without_tying_up_blocking_threads() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(2)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let db = Database::open(Path::new(":memory:"), &["CREATE TABLE item(value INTEGER)"])
+                .unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let first = tokio::spawn(db.call(move |_| {
+                started.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            }));
+            ready.await.unwrap();
+            let (written, done) = tokio::sync::oneshot::channel();
+            let mut queued = Box::pin(db.call(move |conn| {
+                conn.execute("INSERT INTO item VALUES (42)", [])?;
+                written.send(()).unwrap();
+                Ok(())
+            }));
+            assert!(futures::poll!(&mut queued).is_pending());
+            drop(queued);
+            tokio::task::yield_now().await;
+            // One thread is running the first write. The second must be free.
+            let free = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await;
+            release.send(()).unwrap();
+            free.expect("waiting write occupied the last blocking thread")
+                .unwrap();
+            first.await.unwrap().unwrap();
+            done.await.unwrap();
+            assert_eq!(value::<i64>(&db, "SELECT value FROM item").await, 42);
+        });
+}

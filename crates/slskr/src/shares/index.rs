@@ -3,12 +3,13 @@
 //! Every shared file gets an id in search order (shares, then directories,
 //! then files, as the snapshot's maps iterate), and every word of its full
 //! remote path maps to the sorted ids of the files containing it. A query
-//! intersects the postings of its required words and then confirms each
-//! candidate with the full [`soulseek::SearchMatcher`], so results and their
+//! intersects exact word postings or merges suffix matches. A full filename
+//! check handles constraints the index cannot prove, so results and their
 //! order are exactly those of a linear scan.
 
-use std::{borrow::Cow, collections::BTreeMap, collections::HashMap, fmt};
+use std::{collections::BTreeMap, collections::HashMap, fmt};
 
+use itertools::{Either, Itertools};
 use soulseek::{RequiredToken, SearchMatcher, SearchTokenizer};
 
 use super::ShareContents;
@@ -80,37 +81,34 @@ impl SearchIndex {
         })
     }
 
-    /// Sorted id lists whose intersection holds every file the matcher can
-    /// accept, or `None` when the query has no word the index can use.
-    ///
-    /// Exact words are looked up directly. Only when a query has none are its
-    /// `*` suffixes expanded through the vocabulary.
-    pub(super) fn candidates(&self, matcher: &SearchMatcher) -> Option<Vec<Cow<'_, [u32]>>> {
+    /// Candidate ids in search order. Exact words avoid scanning the vocabulary.
+    /// For wildcard-only queries, use the longest suffix to narrow the search
+    /// and let the matcher check the rest. Merge lazily so a small result limit
+    /// never requires sorting or copying every matching posting.
+    pub(super) fn candidates(&self, matcher: &SearchMatcher) -> impl Iterator<Item = u32> + '_ {
         let mut lists = Vec::new();
-        let mut suffixes = Vec::new();
+        let mut suffix = "";
         for token in matcher.required_tokens() {
             match token {
-                RequiredToken::Exact(word) => match self.postings.get(word) {
-                    Some(ids) => lists.push(Cow::Borrowed(ids.as_slice())),
-                    None => return Some(vec![Cow::Borrowed(&[][..])]),
-                },
-                RequiredToken::Suffix(word) => suffixes.push(word),
+                RequiredToken::Exact(word) => {
+                    let Some(ids) = self.postings.get(word) else {
+                        return Either::Left(intersect(Vec::new()));
+                    };
+                    lists.push(ids.as_slice());
+                }
+                RequiredToken::Suffix(word) if word.len() > suffix.len() => suffix = word,
+                RequiredToken::Suffix(_) => {}
             }
         }
-        if lists.is_empty() {
-            for suffix in suffixes {
-                let mut ids: Vec<u32> = self
-                    .postings
-                    .iter()
-                    .filter(|(word, _)| word.ends_with(suffix))
-                    .flat_map(|(_, ids)| ids.iter().copied())
-                    .collect();
-                ids.sort_unstable();
-                ids.dedup();
-                lists.push(Cow::Owned(ids));
-            }
+        if !lists.is_empty() || suffix.is_empty() {
+            return Either::Left(intersect(lists));
         }
-        (!lists.is_empty()).then_some(lists)
+        let matching = self
+            .postings
+            .iter()
+            .filter(|(word, _)| word.ends_with(suffix))
+            .map(|(_, ids)| ids.iter().copied());
+        Either::Right(matching.kmerge().dedup())
     }
 
     /// Finds the directory and file an id names.
@@ -180,15 +178,11 @@ fn add(postings: &mut HashMap<Box<str>, Vec<u32>>, word: &str, id: u32) {
 
 /// Ascending ids present in every list, read lazily so a caller that stops
 /// early pays only for the ids it consumed.
-pub(super) fn intersect<'a>(lists: &'a [Cow<'a, [u32]>]) -> impl Iterator<Item = u32> + 'a {
-    let mut sorted: Vec<&[u32]> = lists.iter().map(AsRef::as_ref).collect();
-    sorted.sort_unstable_by_key(|ids| ids.len());
-    let (lead, mut rest) = match sorted.split_first() {
-        Some((lead, rest)) => (*lead, rest.to_vec()),
-        None => (&[][..], Vec::new()),
-    };
+fn intersect(mut rest: Vec<&[u32]>) -> impl Iterator<Item = u32> {
+    rest.sort_unstable_by_key(|ids| std::cmp::Reverse(ids.len()));
+    let lead = rest.pop().unwrap_or_default();
     lead.iter().copied().filter(move |&id| {
-        rest.iter_mut().all(|ids| {
+        rest.iter_mut().rev().all(|ids| {
             *ids = &ids[gallop(ids, id)..];
             ids.first() == Some(&id)
         })
@@ -218,11 +212,11 @@ mod tests {
         let a: Vec<u32> = (0..100).collect();
         let b: Vec<u32> = (0..100).step_by(3).collect();
         let c = [3, 4, 9, 50, 51, 99];
-        let lists = [Cow::Owned(a), Cow::Owned(b), Cow::Borrowed(&c[..])];
-        assert_eq!(intersect(&lists).collect::<Vec<_>>(), [3, 9, 51, 99]);
-        let empty = [Cow::Borrowed(&[][..]), Cow::Borrowed(&c[..])];
-        assert_eq!(intersect(&empty).count(), 0);
-        assert_eq!(intersect(&[]).count(), 0);
+        let lists = vec![a.as_slice(), b.as_slice(), &c];
+        assert_eq!(intersect(lists).collect::<Vec<_>>(), [3, 9, 51, 99]);
+        let empty = vec![&[][..], &c];
+        assert_eq!(intersect(empty).count(), 0);
+        assert_eq!(intersect(vec![]).count(), 0);
         for (ids, target, below) in [
             (&[1, 2, 3][..], 0, 0),
             (&[1, 2, 3][..], 4, 3),

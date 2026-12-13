@@ -31,6 +31,14 @@ pub struct File {
     pub is_variable_bit_rate: Option<bool>,
 }
 
+impl File {
+    /// Whole seconds, capped at the largest duration the peer protocol can express.
+    pub fn duration_seconds(&self) -> Option<u32> {
+        self.duration_ms
+            .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX))
+    }
+}
+
 /// A shared directory and the files directly in it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -120,6 +128,16 @@ pub struct User {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_preserves_unknown_and_truncates_partial_seconds() {
+        let mut file = File::default();
+        assert_eq!(file.duration_seconds(), None);
+        file.duration_ms = Some(1999);
+        assert_eq!(file.duration_seconds(), Some(1));
+        file.duration_ms = Some(u64::MAX);
+        assert_eq!(file.duration_seconds(), Some(u32::MAX));
+    }
 
     #[test]
     fn file_and_endpoint_shapes() {

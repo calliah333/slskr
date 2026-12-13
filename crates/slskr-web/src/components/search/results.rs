@@ -50,12 +50,10 @@ struct File {
 }
 
 impl File {
-    fn new(file: users::File, is_locked: bool) -> Self {
+    fn new(file: &users::File, filename: String, is_locked: bool) -> Self {
         Self {
-            length: file
-                .duration_ms
-                .map(|ms| u32::try_from(ms / 1000).unwrap_or(u32::MAX)),
-            filename: file.filename,
+            length: file.duration_seconds(),
+            filename,
             size: file.size,
             bit_rate: file.bit_rate,
             bit_depth: file.bit_depth,
@@ -116,7 +114,7 @@ impl Filter {
         filter
     }
 
-    fn matches(&self, file: &File) -> bool {
+    fn matches(&self, file: &users::File) -> bool {
         let sample_rate = file.sample_rate.unwrap_or_default();
         let bit_depth = file.bit_depth.unwrap_or_default();
         if (self.cbr && file.is_variable_bit_rate != Some(false))
@@ -125,7 +123,9 @@ impl Filter {
             || (self.lossy && (sample_rate != 0 || bit_depth != 0))
             || file.bit_rate.is_some_and(|rate| rate < self.bitrate)
             || file.bit_depth.is_some_and(|depth| depth < self.depth)
-            || file.length.is_some_and(|length| length < self.length)
+            || file
+                .duration_seconds()
+                .is_some_and(|length| length < self.length)
             || file.size < self.size
         {
             return false;
@@ -149,7 +149,7 @@ struct Folder {
     /// The peer's folder path ("" for files at the share root).
     directory: String,
     /// Sorted by filename.
-    files: Vec<File>,
+    files: Arc<[File]>,
 }
 
 impl Folder {
@@ -226,18 +226,22 @@ fn folders(response: &SearchResponse, filter: &Filter, hide_locked: bool) -> Vec
     if count < filter.folder_files {
         return Vec::new();
     }
-    let mut dirs: BTreeMap<String, Vec<File>> = BTreeMap::new();
+    let mut dirs: BTreeMap<&str, Vec<File>> = BTreeMap::new();
     for (rows, locked) in [(&response.files, false), (&response.locked_files, true)] {
+        if locked && hide_locked {
+            continue;
+        }
         for file in rows {
-            let file = File::new(file.clone(), locked);
-            if (hide_locked && file.is_locked) || !filter.matches(&file) {
+            if !filter.matches(file) {
                 continue;
             }
             let directory = file
                 .filename
                 .rsplit_once(['\\', '/'])
                 .map_or("", |(path, _)| path);
-            dirs.entry(directory.to_owned()).or_default().push(file);
+            dirs.entry(directory)
+                .or_default()
+                .push(File::new(file, file.filename.clone(), locked));
         }
     }
     dirs.into_iter()
@@ -248,8 +252,8 @@ fn folders(response: &SearchResponse, filter: &Filter, hide_locked: bool) -> Vec
                 speed: response.upload_speed,
                 free_slot: response.has_free_upload_slot,
                 queue: response.queue_length.into(),
-                directory,
-                files,
+                directory: directory.to_owned(),
+                files: files.into(),
             }
         })
         .collect()
@@ -606,27 +610,31 @@ fn FolderCard(
     let navigate = StoredValue::new_local(use_navigate());
 
     let files = Memo::new(move |_| {
-        let mut files = row
+        let files = row
             .with(|row| row.as_ref().map(|row| row.files.clone()))
             .unwrap_or_default();
         extra.with(|extra| {
-            let known = files
-                .iter()
-                .map(|file| file.filename.clone())
-                .collect::<BTreeSet<_>>();
-            files.extend(
+            if extra.is_empty() {
+                return files;
+            }
+            let mut merged = files.to_vec();
+            merged.extend(
                 extra
                     .iter()
-                    .filter(|file| !known.contains(&file.filename))
+                    .filter(|file| {
+                        files
+                            .binary_search_by(|known| known.filename.cmp(&file.filename))
+                            .is_err()
+                    })
                     .cloned(),
             );
-        });
-        files.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
-        files
+            merged.sort_unstable_by(|a, b| a.filename.cmp(&b.filename));
+            merged.into()
+        })
     });
     // Indices change with the list: start over when it does.
     Effect::new(move |_| {
-        let len = files.with(Vec::len);
+        let len = files.with(|files| files.len());
         menu.set(None);
         selection.clear();
         selection.set_len(len);
@@ -731,10 +739,9 @@ fn FolderCard(
                     root.files
                         .into_iter()
                         .map(|file| {
-                            let mut file = File::new(file, false);
-                            file.filename =
+                            let filename =
                                 format!("{path}{separator}{}", util::get_file_name(&file.filename));
-                            file
+                            File::new(&file, filename, false)
                         })
                         .collect(),
                 ),
@@ -912,7 +919,7 @@ fn FolderCard(
                     <div class="file-list__rows" role="listbox" aria-multiselectable="true" id=list_id.clone()
                         aria-label=format!("Files in {}", name.get_value())
                         on:keydown=move |ev| {
-                            if selection.on_keydown(&ev, files.with_untracked(Vec::len)) == Some(ListAction::Activate) {
+                            if selection.on_keydown(&ev, files.with_untracked(|files| files.len())) == Some(ListAction::Activate) {
                                 if selection.count() == 0 {
                                     selection.click(selection.focused(), false, false);
                                 }
@@ -1000,6 +1007,27 @@ mod tests {
                 .collect(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn grouping_filters_before_copying_and_keeps_locked_files_distinct() {
+        let mut row = response("peer", &[r"music\z.flac", r"music\a.flac", "skip.mp3"]);
+        let data = Arc::make_mut(&mut row);
+        data.files[0].duration_ms = Some(9_999);
+        data.files[1].duration_ms = Some(10_000);
+        data.locked_files.push(users::File {
+            filename: "music/b.flac".into(),
+            ..Default::default()
+        });
+        let filter = Filter::parse("flac minlen:10");
+        let cards = folders(&row, &filter, false);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].files.len(), 2);
+        assert_eq!(cards[0].files[0].filename, "music/b.flac");
+        assert!(cards[0].files[0].is_locked);
+        let hidden = folders(&row, &filter, true);
+        assert_eq!(hidden[0].files.len(), 1);
+        assert_eq!(hidden[0].files[0].filename, r"music\a.flac");
     }
 
     #[test]

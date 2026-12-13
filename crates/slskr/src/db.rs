@@ -1,12 +1,12 @@
 //! SQLite database wrapper with ordered, transactional migrations.
 
-use crate::sync::Locked as _;
 use std::{
     panic::Location,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -33,7 +33,7 @@ pub struct Database {
 }
 
 struct Inner {
-    connection: Mutex<Slot>,
+    connection: Arc<Mutex<Slot>>,
     /// The database file; `None` in memory, where a second connection would be another
     /// database.
     path: Option<PathBuf>,
@@ -107,10 +107,10 @@ impl Database {
         release_free_pages(&connection)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                connection: Mutex::new(Slot {
+                connection: Arc::new(Mutex::new(Slot {
                     connection,
                     maintained_at: Some(Instant::now()),
-                }),
+                })),
                 path: (!in_memory).then(|| path.to_owned()),
                 label: label(path).into(),
             }),
@@ -131,10 +131,10 @@ impl Database {
         tune(&connection)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                connection: Mutex::new(Slot {
+                connection: Arc::new(Mutex::new(Slot {
                     connection,
                     maintained_at: None,
-                }),
+                })),
                 path: Some(path.clone()),
                 label: format!("{} (read)", self.inner.label).into(),
             }),
@@ -156,8 +156,8 @@ impl Database {
         let inner = Arc::clone(&self.inner);
         let called = Instant::now();
         async move {
-            tokio::task::spawn_blocking(move || {
-                let mut slot = inner.connection.locked();
+            let connection = inner.connection.clone();
+            let run = move |mut slot: OwnedMutexGuard<Slot>| {
                 let started = Instant::now();
                 let result = f(&mut slot.connection).map_err(anyhow::Error::from);
                 let (wait, run) = (started - called, started.elapsed());
@@ -178,9 +178,19 @@ impl Database {
                     }
                 }
                 result
-            })
-            .await
-            .map_err(anyhow::Error::from)?
+            };
+            // Only occupy a blocking thread once the connection is available.
+            // A submitted write must still run if its HTTP caller disconnects,
+            // so a contended call waits in an independent async task.
+            if let Ok(slot) = connection.clone().try_lock_owned() {
+                tokio::task::spawn_blocking(move || run(slot)).await?
+            } else {
+                tokio::spawn(async move {
+                    let slot = connection.lock_owned().await;
+                    tokio::task::spawn_blocking(move || run(slot)).await
+                })
+                .await??
+            }
         }
     }
 

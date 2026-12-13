@@ -775,46 +775,48 @@ pub(super) async fn list(
     .await
 }
 
-/// How many transfers the list holds per state, and their size. Without a user or text
-/// filter this reads the counts the triggers keep (`migrations/list_counts.sql`).
+/// How many transfers the list holds per state, and their size. Without a text filter this
+/// reads the per-list or per-user counts maintained by triggers.
 pub(super) async fn summary(
     db: &Database,
     direction: TransferDirection,
     filter: ListFilter,
 ) -> anyhow::Result<Vec<TransferStateCount>> {
     db.call(move |db| {
-        let rows: Vec<(u32, u64, u64)> = if filter.username.is_none() && filter.query.is_none() {
-            db.prepare_cached(
-                "SELECT state, SUM(files), SUM(bytes) FROM transfer_list_counts
+        let rows: Vec<(u32, u64, u64)> = match (&filter.username, &filter.query) {
+            (None, None) => db
+                .prepare_cached(
+                    "SELECT state, SUM(files), SUM(bytes) FROM transfer_list_counts
                  WHERE direction = ?1 AND (?2 OR removed = 0) GROUP BY state",
-            )?
-            .query_map(
-                params![direction_name(direction), filter.include_removed],
-                |row| row.try_into(),
-            )?
-            .collect::<rusqlite::Result<_>>()?
-        } else {
-            let matches = filter
-                .query
-                .as_deref()
-                .map(|query| Matches::find(db, direction, filter.include_removed, query))
-                .transpose()?;
-            match matches {
-                Some(matches) if filter.username.is_none() => {
-                    matched_summary(db, direction, filter.include_removed, &matches)?
-                }
-                matches => {
-                    let (base, params) = filter.base(direction, Plan::Scan);
-                    let mut params = named(&params);
-                    if let Some(matches) = &matches {
-                        matches.bind(&mut params);
-                    }
-                    db.prepare_cached(&format!(
-                        "SELECT state, COUNT(*), SUM(size) FROM transfer_details {base} GROUP BY state"
-                    ))?
-                    .query_map(params.as_slice(), |row| row.try_into())?
-                    .collect::<rusqlite::Result<_>>()?
-                }
+                )?
+                .query_map(
+                    params![direction_name(direction), filter.include_removed],
+                    |row| row.try_into(),
+                )?
+                .collect::<rusqlite::Result<_>>()?,
+            (Some(user), None) => db
+                .prepare_cached(
+                    "SELECT state, SUM(files), SUM(bytes) FROM transfer_user_counts
+                 WHERE username = ?1 AND direction = ?2 AND (?3 OR removed = 0) GROUP BY state",
+                )?
+                .query_map(
+                    params![user, direction_name(direction), filter.include_removed],
+                    |row| row.try_into(),
+                )?
+                .collect::<rusqlite::Result<_>>()?,
+            (None, Some(query)) => {
+                let matches = Matches::find(db, direction, filter.include_removed, query)?;
+                matched_summary(db, direction, filter.include_removed, &matches)?
+            }
+            (Some(_), Some(_)) => {
+                // As in list(), test just this user's indexed rows. Resolving all
+                // matching files first would scan unrelated users' paths.
+                let (base, params) = filter.base(direction, Plan::Test { window: None });
+                db.prepare_cached(&format!(
+                    "SELECT state, COUNT(*), SUM(size) FROM transfer_details {base} GROUP BY state"
+                ))?
+                .query_map(named(&params).as_slice(), |row| row.try_into())?
+                .collect::<rusqlite::Result<_>>()?
             }
         };
         // Several stored bit patterns can mean one state.
@@ -1246,6 +1248,7 @@ mod tests {
                 (false, None, Some(20), 40),
                 (true, None, None, 0),
                 (false, Some("bobuser1"), Some(5), 0),
+                (true, Some("dan%user3"), None, 0),
             ] {
                 let filter = ListFilter {
                     include_removed,
@@ -1305,6 +1308,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((files, users), (267, 267));
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn user_summary_benchmark() {
+        let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
+        let rows = (0..20_000)
+            .map(|i| {
+                upload(
+                    &format!("peer{}", i % 1000),
+                    &format!("music\\track{i}.flac"),
+                    10,
+                )
+            })
+            .collect();
+        insert(&db, rows).await.unwrap();
+        let filter = ListFilter {
+            query: Some("flac".into()),
+            username: Some("peer10".into()),
+            ..ListFilter::default()
+        };
+        let started = std::time::Instant::now();
+        for _ in 0..30 {
+            let counts = summary(&db, TransferDirection::Upload, filter.clone())
+                .await
+                .unwrap();
+            assert_eq!(counts[0].files, 20);
+        }
+        println!("30 user summaries in {:?}", started.elapsed());
     }
 
     /// Times inserting uploads one at a time and saving four state changes of each, as a
@@ -1748,6 +1780,17 @@ mod tests {
             assert_eq!(names(listed), expected, "{offset} {completed:?} {query:?}");
         }
 
+        let bob = |include_removed| {
+            summary(
+                &db,
+                TransferDirection::Upload,
+                ListFilter {
+                    username: Some("Bob".into()),
+                    include_removed,
+                    ..ListFilter::default()
+                },
+            )
+        };
         let summary = |query: Option<&str>, include_removed| {
             summary(
                 &db,
@@ -1779,6 +1822,8 @@ mod tests {
                 count(TransferState::Succeeded, 2)
             ]
         );
+        let before = bob(false).await.unwrap();
+        assert_eq!(before, summary(Some("bob"), false).await.unwrap());
         // Removing and deleting rows keeps the counts in step.
         remove(&db, TransferDirection::Upload, None).await.unwrap();
         assert_eq!(
@@ -1786,6 +1831,11 @@ mod tests {
             [count(TransferState::QueuedLocally, 1)]
         );
         assert_eq!(summary(None, true).await.unwrap().len(), 3);
+        assert_eq!(bob(true).await.unwrap(), before);
+        assert_eq!(
+            bob(false).await.unwrap(),
+            [count(TransferState::QueuedLocally, 1)]
+        );
         db.call(|db| db.execute("DELETE FROM transfers", []))
             .await
             .unwrap();

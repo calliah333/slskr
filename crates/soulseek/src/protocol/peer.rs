@@ -1,5 +1,7 @@
 //! Peer messages.
 
+use std::borrow::Borrow;
+
 use bytes::Bytes;
 
 use super::codec::{MessageBuilder, MessageReader, ProtocolError};
@@ -163,25 +165,33 @@ impl BrowseRequest {
 impl BrowseResponse {
     /// Encodes as a compressed SharesReply.
     pub fn to_bytes(&self) -> Bytes {
-        self.payload().compress().build()
+        Self::payload(&self.directories, &self.locked_directories)
+            .compress()
+            .build()
     }
 
     /// Encodes as a SharesReply at the highest compression level: slower, a few
     /// percent smaller. For a frame that is cached and sent to many peers.
     pub fn to_bytes_best(&self) -> Bytes {
-        self.payload().compress_best().build()
+        Self::payload(&self.directories, &self.locked_directories)
+            .compress_best()
+            .build()
     }
 
-    fn payload(&self) -> MessageBuilder {
+    /// Like [`Self::to_bytes_best`] for a public listing produced one directory
+    /// at a time. Each directory is dropped as soon as it is encoded.
+    pub fn encode_public_best(directories: impl IntoIterator<Item = Directory>) -> Bytes {
+        Self::payload(directories, &[]).compress_best().build()
+    }
+
+    fn payload(
+        directories: impl IntoIterator<Item = impl Borrow<Directory>>,
+        locked: &[Directory],
+    ) -> MessageBuilder {
         let mut b = builder(PeerCode::BrowseResponse);
-        b.u32(self.directories.len() as u32);
-        for d in &self.directories {
-            write_directory(&mut b, d);
-        }
-        b.u32(0).u32(self.locked_directories.len() as u32);
-        for d in &self.locked_directories {
-            write_directory(&mut b, d);
-        }
+        b.counted(directories, |b, dir| write_directory(b, dir.borrow()));
+        b.u32(0);
+        b.counted(locked, write_directory);
         b
     }
 
@@ -695,6 +705,19 @@ mod tests {
             PeerIncoming::BrowseResponse(m.clone())
         );
         assert_eq!(decode(m.to_bytes_best()), PeerIncoming::BrowseResponse(m));
+    }
+
+    #[test]
+    fn incremental_public_browse_matches_owned_listing() {
+        for directories in [vec![], vec![dir("x"), dir("y")]] {
+            let response = BrowseResponse {
+                directories,
+                locked_directories: vec![],
+            };
+            let expected = response.to_bytes_best();
+            let iter = response.directories.into_iter().filter(|_| true);
+            assert_eq!(BrowseResponse::encode_public_best(iter), expected);
+        }
     }
 
     #[test]

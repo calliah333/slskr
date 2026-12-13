@@ -193,18 +193,16 @@ impl Snapshot {
         let Some(index) = self.search_index() else {
             return self.search_linear(collect);
         };
-        let Some(lists) = index.candidates(&collect.matcher) else {
-            return self.search_linear(collect);
-        };
+        let exact = collect.matcher.exact_words_only();
         let mut directory = (usize::MAX, &[][..]);
-        for id in index::intersect(&lists) {
+        for id in index.candidates(&collect.matcher) {
             let located = index.locate(id);
             if located.directory != directory.0 {
                 directory = (located.directory, self.files(located.name));
                 collect.parent(located.name);
             }
             let file = &directory.1[located.file];
-            collect.file(&file.name, |filename| file.wire(filename));
+            collect.file(file, exact);
             if collect.is_full() {
                 break;
             }
@@ -215,10 +213,15 @@ impl Snapshot {
     /// compression level, since every browse of this snapshot sends the same bytes.
     fn browse_frame(&self) -> bytes::Bytes {
         self.browse
-            .get_or_init(|| self.browse_response().to_bytes_best())
+            .get_or_init(|| {
+                soulseek::BrowseResponse::encode_public_best(
+                    self.shares.values().flat_map(ShareContents::directories),
+                )
+            })
             .clone()
     }
 
+    #[cfg(test)]
     fn browse_response(&self) -> soulseek::BrowseResponse {
         soulseek::BrowseResponse {
             directories: self
@@ -239,7 +242,7 @@ impl Snapshot {
                 }
                 collect.parent(parent);
                 for file in files {
-                    collect.file(&file.name, |filename| file.wire(filename));
+                    collect.file(file, false);
                     if collect.is_full() {
                         return;
                     }
@@ -651,11 +654,11 @@ impl SearchMatches {
         self.filename.push('\\');
     }
 
-    fn file(&mut self, name: &str, wire: impl FnOnce(String) -> soulseek::File) {
+    fn file(&mut self, file: &ShareFile, exact: bool) {
         let prefix = self.filename.len();
-        self.filename.push_str(name);
-        if self.matcher.matches(&self.filename) {
-            self.matches.push(wire(self.filename.clone()));
+        self.filename.push_str(&file.name);
+        if exact || self.matcher.matches(&self.filename) {
+            self.matches.push(file.wire(self.filename.clone()));
         }
         self.filename.truncate(prefix);
     }
@@ -1175,6 +1178,7 @@ mod tests {
         let started = Instant::now();
         let best = response.to_bytes_best();
         let best_time = started.elapsed();
+        assert_eq!(best, snapshot.browse_frame());
         println!(
             "{} files: default {} bytes in {default_time:?}, best {} bytes in {best_time:?} ({:.1}% smaller)",
             snapshot_counts(&snapshot).1,
@@ -1182,6 +1186,27 @@ mod tests {
             best.len(),
             100.0 * (1.0 - best.len() as f64 / default.len() as f64)
         );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn indexed_query_benchmark() {
+        let snapshot = synthetic_snapshot(3, 4, 2_500, 20, 50_000);
+        let start = std::time::Instant::now();
+        snapshot.search_index().unwrap();
+        println!("build {:?}", start.elapsed());
+        for text in ["mp3", "pink floyd", "*3", "*o *3", "mp3 -live"] {
+            let query = soulseek::SearchQuery::parse(text);
+            assert_eq!(
+                run_search(&snapshot, &query, 100, false),
+                run_search(&snapshot, &query, 100, true)
+            );
+            let start = std::time::Instant::now();
+            let hits: usize = (0..100)
+                .map(|_| run_search(&snapshot, &query, 100, false).len())
+                .sum();
+            println!("{text} {hits} {:?}", start.elapsed());
+        }
     }
 
     /// Times 1000 searches over ~100k files:

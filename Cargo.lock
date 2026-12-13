@@ -1357,7 +1357,7 @@ dependencies = [
  "rstml",
  "serde",
  "syn 3.0.10",
- "walkdir",
+ "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -1623,7 +1623,7 @@ dependencies = [
  "notify-types",
  "objc2-core-foundation",
  "objc2-core-services",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-sys 0.61.2",
  "xxhash-rust",
 ]
@@ -2028,7 +2028,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "repo-checks"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "reqwest"
@@ -2380,7 +2380,7 @@ dependencies = [
 
 [[package]]
 name = "slskr"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2393,6 +2393,7 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.3",
+ "itertools",
  "jiff",
  "lofty",
  "notify",
@@ -2417,12 +2418,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "walkdir",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
 name = "slskr-types"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "jiff",
  "serde",
@@ -2431,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "slskr-web"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "console_error_panic_hook",
  "futures",
@@ -2468,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "soulseek"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -3003,6 +3004,18 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "walkdir"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

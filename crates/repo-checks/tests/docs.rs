@@ -1,7 +1,10 @@
 //! Markdown in the repository points at things that exist: relative links resolve to a
 //! file (and heading), and backticked repository paths name real files.
 
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use repo_checks::{check, read, rel, root};
 
@@ -28,14 +31,20 @@ fn slug(heading: &str) -> String {
         .collect()
 }
 
-fn anchors(text: &str) -> Vec<String> {
+fn anchors(text: &str) -> HashSet<String> {
     let mut in_code = false;
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
     for line in text.lines() {
         if line.starts_with("```") {
             in_code = !in_code;
         } else if !in_code && line.starts_with('#') {
-            out.push(slug(line.trim_start_matches('#')));
+            let base = slug(line.trim_start_matches('#'));
+            let mut heading = base.clone();
+            let mut suffix = 0;
+            while !out.insert(heading) {
+                suffix += 1;
+                heading = format!("{base}-{suffix}");
+            }
         }
     }
     out
@@ -56,7 +65,15 @@ fn links(text: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn duplicate_headings_have_numbered_anchors() {
+    let ids = anchors("# Title\n## Title\n```\n# Title\n```\n## Title");
+    assert_eq!(ids.len(), 3);
+    assert!(ids.contains("title") && ids.contains("title-1") && ids.contains("title-2"));
+}
+
+#[test]
 fn relative_links_resolve() {
+    let mut headings = HashMap::new();
     let mut violations = Vec::new();
     for path in markdown() {
         let text = read(&path);
@@ -76,7 +93,10 @@ fn relative_links_resolve() {
             }
             if !anchor.is_empty()
                 && file_path.extension().is_some_and(|e| e == "md")
-                && !anchors(&read(&file_path)).iter().any(|a| a == anchor)
+                && !headings
+                    .entry(file_path)
+                    .or_insert_with_key(|path| anchors(&read(path)))
+                    .contains(anchor)
             {
                 violations.push(format!("{}:{line}: {target} (no such heading)", rel(&path)));
             }

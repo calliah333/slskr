@@ -1,6 +1,6 @@
 //! Search model types: query, scope, state flags and search snapshot.
 
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 /// A search query: space-separated terms plus `-`-prefixed exclusions.
 ///
@@ -35,27 +35,19 @@ impl SearchQuery {
     /// Parses search text; tokens starting with `-` (and longer than one
     /// character) become distinct exclusions, everything else is a term.
     pub fn parse(search_text: &str) -> Self {
-        let tokens: Vec<&str> = search_text.split(' ').collect();
-        let excluded: Vec<&str> = tokens
-            .iter()
-            .copied()
-            .filter(|t| t.starts_with('-') && t.chars().count() > 1)
-            .collect();
-
-        let mut exclusions: Vec<String> = Vec::new();
-        for t in &excluded {
-            let e = t.trim_start_matches('-');
-            if !exclusions.iter().any(|x| x == e) {
-                exclusions.push(e.to_owned());
+        let mut terms = Vec::new();
+        let mut exclusions = Vec::new();
+        let mut seen = HashSet::new();
+        for token in search_text.split(' ') {
+            if token.starts_with('-') && token.len() > 1 {
+                let exclusion = token.trim_start_matches('-');
+                if seen.insert(exclusion) {
+                    exclusions.push(exclusion.to_owned());
+                }
+            } else {
+                terms.push(token.to_owned());
             }
         }
-
-        let terms = tokens
-            .iter()
-            .filter(|t| !excluded.contains(t))
-            .map(|t| (*t).to_owned())
-            .collect();
-
         Self::new(terms, exclusions)
     }
 
@@ -134,6 +126,17 @@ impl SearchMatcher {
                 }
             })
         })
+    }
+
+    /// Whether intersecting the postings for all exact words proves a match.
+    /// Phrases, wildcard terms and exclusions need the full filename check.
+    pub fn exact_words_only(&self) -> bool {
+        !self.is_empty()
+            && self.exclusions.is_empty()
+            && self
+                .terms
+                .iter()
+                .all(|(words, wildcard)| !wildcard && words.len() == 1)
     }
 
     /// Tests a filename against the prepared query.
@@ -215,14 +218,19 @@ fn tokenize_into<'a>(s: &str, words: &'a mut Vec<String>) -> &'a [String] {
             words.push(String::new());
         }
         let word = &mut words[count];
+        count += 1;
         word.clear();
+        if token.is_ascii() {
+            word.push_str(token);
+            word.make_ascii_lowercase();
+            continue;
+        }
         word.extend(
             token
                 .chars()
                 .flat_map(char::to_lowercase)
                 .map(fold_diacritic),
         );
-        count += 1;
     }
     &words[..count]
 }
@@ -453,6 +461,10 @@ mod tests {
         let q = SearchQuery::parse("-bar foo -baz -baz -bar");
         assert_eq!(q.search_text, "foo -bar -baz");
         assert_eq!(q.exclusions, strings(&["bar", "baz"]));
+
+        let q = SearchQuery::parse("-é foo --é - -- -é  foo");
+        assert_eq!(q.terms, strings(&["foo", "-", "", "foo"]));
+        assert_eq!(q.exclusions, strings(&["é", ""]));
 
         let q = SearchQuery::parse("foo --bar");
         assert_eq!(q.exclusions, strings(&["bar"]));

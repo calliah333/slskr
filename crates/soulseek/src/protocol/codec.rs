@@ -205,6 +205,23 @@ impl MessageBuilder {
         self
     }
 
+    /// Writes a count followed by entries without collecting an iterator to
+    /// learn its length. The count is filled in before payload compression.
+    pub(super) fn counted<T>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        write: impl Fn(&mut Self, T),
+    ) {
+        let offset = self.payload.len();
+        self.u32(0);
+        let mut count = 0u32;
+        for item in items {
+            write(self, item);
+            count += 1;
+        }
+        self.payload[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
+    }
+
     /// Writes a length-prefixed UTF-8 string.
     pub fn string(&mut self, v: &str) -> &mut Self {
         self.payload.put_u32_le(v.len() as u32);
@@ -311,11 +328,14 @@ impl MessageReader {
     /// to the code point of the same value), matching Soulseek.NET.
     pub fn string(&mut self) -> Result<String, ProtocolError> {
         let len = self.u32()? as usize;
-        let raw = self.bytes(len)?;
-        Ok(match std::str::from_utf8(&raw) {
+        self.need(len)?;
+        let raw = &self.buf[..len];
+        let text = match std::str::from_utf8(raw) {
             Ok(s) => s.to_owned(),
             Err(_) => raw.iter().map(|&b| char::from(b)).collect(),
-        })
+        };
+        self.buf.advance(len);
+        Ok(text)
     }
 
     /// Reads `n` raw bytes.

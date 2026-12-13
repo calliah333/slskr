@@ -20,7 +20,7 @@ use super::{DownloadContext, destination, folder, store, store::ListFilter};
 use crate::{
     app::AppState,
     auth::{Authenticated, RequireReadWrite},
-    http::{ApiError, ApiResult, Json, Path, Query, Routes, if_none_match},
+    http::{ApiError, ApiResult, Json, Path, Query, Routes, blocking, if_none_match},
     users::convert_directory,
 };
 
@@ -365,32 +365,38 @@ async fn enqueue_folder(
     let root = validate_folder(&request.path, "path")?.to_owned();
     let username = request.username;
     prepare_peer(&app, &username).await?;
-    let mut directories: Vec<_> = app
+    let directories: Vec<_> = app
         .client
         .get_directory_contents(&username, &root, None, app.shutdown.child_token())
         .await?
         .into_iter()
         .map(convert_directory)
         .collect();
-    if request.recursive && !folder::has_subfolders(&root, &directories) {
-        // Most clients list only the requested folder; the browse cache (or a new
-        // browse) has the folders below it.
-        let shares = app.services.users.browse_peer(&username).await?;
-        directories.extend(
-            shares
-                .directories
-                .iter()
-                .filter(|directory| destination::relative_to(&root, &directory.name).is_some())
-                .cloned(),
-        );
-    }
-    let plan = folder::plan(&root, request.recursive, directories)
-        .filter(|plan| !plan.files.is_empty() || !plan.rejected.is_empty())
-        .ok_or_else(|| {
-            ApiError::NotFound(format!(
-                "Folder {root} of user {username} does not exist or has no files"
-            ))
-        })?;
+    let browse = if request.recursive && !folder::has_subfolders(&root, &directories) {
+        // A browse supplements the folder response with descendants only.
+        Some(app.services.users.browse_peer(&username).await?)
+    } else {
+        None
+    };
+    let folder_root = root.clone();
+    let plan = blocking(move || {
+        let cached = browse
+            .as_ref()
+            .map_or(&[][..], |shares| shares.directories.as_slice());
+        Ok(folder::plan(
+            &folder_root,
+            request.recursive,
+            &directories,
+            cached,
+        ))
+    })
+    .await?
+    .filter(|plan| !plan.files.is_empty() || !plan.rejected.is_empty())
+    .ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "Folder {root} of user {username} does not exist or has no files"
+        ))
+    })?;
     let transfers = &app.services.transfers;
     let _permit = transfers.request_permit().ok_or_else(throttled)?;
     let mut response = if plan.files.is_empty() {

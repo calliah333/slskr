@@ -3,7 +3,11 @@
 //! Events are written in order by one task, several per transaction when they arrive
 //! together. The history keeps the newest `MAX_EVENTS` events of the last `MAX_AGE`.
 
-use std::{sync::Arc, time::Duration};
+use crate::sync::Locked as _;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     extract::State,
@@ -55,7 +59,12 @@ pub struct EventService(Arc<Inner>);
 
 struct Inner {
     database: Database,
-    writer: mpsc::UnboundedSender<Event>,
+    writer: Mutex<Option<Writer>>,
+}
+
+struct Writer {
+    sender: mpsc::UnboundedSender<Event>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Deserialize)]
@@ -74,15 +83,36 @@ impl EventService {
     pub fn new(core: &Core) -> anyhow::Result<Self> {
         let path = core.paths.db_dir.join("events.db");
         let database = Database::open(&path, MIGRATIONS)?;
-        let (writer, queue) = mpsc::unbounded_channel();
-        tokio::spawn(run_writer(database.clone(), queue));
-        Ok(Self(Arc::new(Inner { database, writer })))
+        Ok(Self::start(database))
+    }
+
+    fn start(database: Database) -> Self {
+        let (sender, queue) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_writer(database.clone(), queue));
+        Self(Arc::new(Inner {
+            database,
+            writer: Mutex::new(Some(Writer { sender, task })),
+        }))
+    }
+
+    /// Close admission across all service clones, then drain every accepted batch.
+    pub(crate) async fn stop(&self) -> anyhow::Result<()> {
+        let writer = self.0.writer.locked().take();
+        if let Some(Writer { sender, task }) = writer {
+            drop(sender);
+            task.await?;
+        }
+        Ok(())
     }
 
     /// Records an event in the history.
     pub fn raise(&self, data: EventData) {
         let event = Event::new(Uuid::new_v4().to_string(), Timestamp::now(), data);
-        let _ = self.0.writer.send(event);
+        if let Some(writer) = self.0.writer.locked().as_ref()
+            && writer.sender.send(event).is_err()
+        {
+            tracing::error!("event writer stopped unexpectedly");
+        }
     }
 }
 
@@ -91,14 +121,11 @@ async fn run_writer(database: Database, mut queue: mpsc::UnboundedReceiver<Event
     let mut prune_timer = tokio::time::interval(PRUNE_INTERVAL);
     prune_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
+        let mut batch = Vec::new();
         tokio::select! {
-            event = queue.recv() => {
-                let Some(event) = event else { break };
-                let mut batch = vec![event];
-                while batch.len() < WRITE_BATCH
-                    && let Ok(event) = queue.try_recv()
-                {
-                    batch.push(event);
+            received = queue.recv_many(&mut batch, WRITE_BATCH) => {
+                if received == 0 {
+                    break;
                 }
                 if let Err(error) = database.call(move |conn| insert(conn, &batch)).await {
                     tracing::error!(%error, "failed to persist events");
@@ -137,11 +164,12 @@ fn prune(conn: &Connection, now: Timestamp) -> rusqlite::Result<usize> {
     let expired = conn
         .prepare_cached("DELETE FROM events WHERE timestamp < ?1")?
         .execute([crate::db::rfc3339_text(cutoff)])?;
-    // The subquery is NULL, and nothing is deleted, while there are fewer events.
+    // Use the same tie-breaker as page(), even for a burst at one timestamp.
+    // The subquery is NULL while there are fewer events than the cap.
     let excess = conn
         .prepare_cached(
-            "DELETE FROM events WHERE timestamp <
-                (SELECT timestamp FROM events ORDER BY timestamp DESC LIMIT 1 OFFSET ?1 - 1)",
+            "DELETE FROM events WHERE (timestamp, rowid) <
+                (SELECT timestamp, rowid FROM events ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?1 - 1)",
         )?
         .execute([MAX_EVENTS])?;
     Ok(expired + excess)
@@ -153,23 +181,23 @@ fn page(conn: &Connection, offset: u32, limit: u32) -> rusqlite::Result<(Vec<Eve
         .prepare_cached("SELECT COUNT(*) FROM events")?
         .query_row([], |row| row.get(0))?;
     let mut stmt = conn.prepare_cached(
-        "SELECT id, timestamp, type, data FROM events ORDER BY timestamp DESC LIMIT ?1 OFFSET ?2",
+        "SELECT id, timestamp, type, data FROM events ORDER BY timestamp DESC, rowid DESC LIMIT ?1 OFFSET ?2",
     )?;
-    let rows = stmt.query_map(rusqlite::params![limit, offset], |row| {
-        <(String, String, String, Option<String>)>::try_from(row)
-    })?;
+    let mut rows = stmt.query(rusqlite::params![limit, offset])?;
     let mut events = Vec::new();
-    for row in rows {
-        let (id, timestamp, kind, data) = row?;
-        let (Ok(timestamp), Some(kind)) = (timestamp.parse::<Timestamp>(), EventType::parse(&kind))
-        else {
+    while let Some(row) = rows.next()? {
+        let timestamp = row.get_ref(1)?.as_str()?.parse::<Timestamp>();
+        let kind = EventType::parse(row.get_ref(2)?.as_str()?);
+        let (Ok(timestamp), Some(kind)) = (timestamp, kind) else {
             continue;
         };
-        let data = data
-            .and_then(|data| serde_json::from_str(&data).ok())
+        let data = row
+            .get_ref(3)?
+            .as_str_or_null()?
+            .and_then(|data| serde_json::from_str(data).ok())
             .unwrap_or_default();
         events.push(Event {
-            id,
+            id: row.get(0)?,
             timestamp,
             kind,
             data,
@@ -202,6 +230,37 @@ mod tests {
 
     fn event(at: Timestamp) -> Event {
         Event::new(Uuid::new_v4().to_string(), at, EventData::ServerConnected)
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_multiple_batches_while_producers_still_exist() {
+        let db = Database::open(std::path::Path::new(":memory:"), MIGRATIONS).unwrap();
+        let service = EventService::start(db.clone());
+        let producer = service.clone();
+        for _ in 0..WRITE_BATCH * 2 + 1 {
+            producer.raise(EventData::ServerConnected);
+        }
+        service.stop().await.unwrap();
+        producer.raise(EventData::ServerConnected);
+        let (_, count) = db.call(|conn| page(conn, 0, 1)).await.unwrap();
+        assert_eq!(count as usize, WRITE_BATCH * 2 + 1);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_events_paginate_and_prune_in_insertion_order() {
+        let db = Database::open(std::path::Path::new(":memory:"), MIGRATIONS).unwrap();
+        db.call(|conn| {
+            let now = Timestamp::now();
+            let events: Vec<_> = (0..MAX_EVENTS + 2).map(|_| event(now)).collect();
+            insert(conn, &events)?;
+            assert_eq!(prune(conn, now)?, 2);
+            let (last, count) = page(conn, MAX_EVENTS - 2, 3)?;
+            assert_eq!(count, i64::from(MAX_EVENTS));
+            assert_eq!(last, [events[3].clone(), events[2].clone()]);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
