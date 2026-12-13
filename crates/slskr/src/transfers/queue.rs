@@ -10,6 +10,7 @@ use slskr_types::{
     transfers::{Transfer, TransferState},
 };
 use tokio::{sync::oneshot, time::Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::users::UserService;
 
@@ -69,7 +70,14 @@ struct Pending {
     username: String,
     filename: String,
     start: oneshot::Sender<()>,
+    cancel: CancellationToken,
     ready: bool,
+}
+
+#[derive(Default)]
+struct Waiting {
+    files: usize,
+    file_holds: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -77,7 +85,7 @@ pub(super) struct UploadQueue {
     pending: Vec<Pending>,
     // Search replies forecast the queue frequently. Count files once on each
     // transition, but look up current group membership at forecast time.
-    waiting: HashMap<String, usize>,
+    waiting: HashMap<String, Waiting>,
     // Group membership is pinned for the life of a slot, even on a config reload.
     running: HashMap<String, (String, Arc<str>)>,
     rotation: HashMap<String, u64>,
@@ -87,14 +95,22 @@ pub(super) struct UploadQueue {
 }
 
 impl UploadQueue {
-    pub(super) fn push(&mut self, transfer: &Transfer) -> oneshot::Receiver<()> {
+    pub(super) fn push(
+        &mut self,
+        transfer: &Transfer,
+        cancel: CancellationToken,
+    ) -> oneshot::Receiver<()> {
         let (start, receiver) = oneshot::channel();
-        *self.waiting.entry(transfer.username.clone()).or_default() += 1;
+        self.waiting
+            .entry(transfer.username.clone())
+            .or_default()
+            .files += 1;
         self.pending.push(Pending {
             id: transfer.id.clone(),
             username: transfer.username.clone(),
             filename: transfer.filename.clone(),
             start,
+            cancel,
             ready: false,
         });
         receiver
@@ -102,15 +118,40 @@ impl UploadQueue {
 
     fn remove_pending(&mut self, index: usize) -> Pending {
         let pending = self.pending.remove(index);
-        let count = self
-            .waiting
-            .get_mut(&pending.username)
-            .expect("queued user");
-        *count -= 1;
-        if *count == 0 {
-            self.waiting.remove(&pending.username);
-        }
+        Self::decrement(&mut self.waiting, &pending);
         pending
+    }
+
+    fn decrement(waiting: &mut HashMap<String, Waiting>, p: &Pending) {
+        let count = waiting.get_mut(&p.username).expect("queued user");
+        count.file_holds.remove(&p.id);
+        count.files -= 1;
+        if count.files == 0 {
+            waiting.remove(&p.username);
+        }
+    }
+
+    pub(super) fn file_hold(&mut self, t: &Transfer, held: bool) {
+        if let Some(waiting) = self.waiting.get_mut(&t.username) {
+            if held {
+                waiting.file_holds.insert(t.id.clone());
+            } else {
+                waiting.file_holds.remove(&t.id);
+            }
+        }
+    }
+
+    /// Remove a cancelled batch in one pass, before peers ask for positions.
+    /// Running transfers keep their slots until the wire tasks finish.
+    pub(super) fn prune_cancelled(&mut self) {
+        for p in self.pending.extract_if(.., |p| p.cancel.is_cancelled()) {
+            Self::decrement(&mut self.waiting, &p);
+            if !self.waiting.contains_key(&p.username)
+                && !self.running.values().any(|(name, _)| *name == p.username)
+            {
+                self.rotation.remove(&p.username);
+            }
+        }
     }
 
     pub(super) fn ready(&mut self, id: &str) {
@@ -132,6 +173,10 @@ impl UploadQueue {
         {
             self.rotation.remove(&user);
         }
+    }
+
+    fn turn_of(&self, username: &str) -> u64 {
+        self.rotation.get(username).copied().unwrap_or(0)
     }
 
     /// Starts pending uploads while slots are free. Users for whom `held` returns a delay
@@ -169,6 +214,7 @@ impl UploadQueue {
                     || running_users.contains(p.username.as_str())
                     || skip.contains(&p.username)
                     || p.start.is_closed()
+                    || p.cancel.is_cancelled()
                 {
                     return None;
                 }
@@ -189,11 +235,7 @@ impl UploadQueue {
                 if running_groups.get(&*group).copied().unwrap_or(0) >= group_slots {
                     return None;
                 }
-                let turn = if fifo {
-                    0
-                } else {
-                    self.rotation.get(&p.username).copied().unwrap_or(0)
-                };
+                let turn = if fifo { 0 } else { self.turn_of(&p.username) };
                 Some((group, (priority, turn, i)))
             });
             let mut nominees = HashMap::new();
@@ -238,6 +280,7 @@ impl UploadQueue {
         cfg: &Config,
         username: &str,
         filename: &str,
+        held: impl Fn(&str) -> bool,
     ) -> Option<u32> {
         let target = self
             .pending
@@ -246,21 +289,38 @@ impl UploadQueue {
         let mut groups = Groups::new(users);
         let group = groups.of(username);
         let settings = group_options(cfg, &group);
+        // A paused file keeps its nominal place. For a ready file, omit
+        // requests the scheduler would skip until their holds expire.
+        let paused = held(&self.pending[target].id);
+        let eligible = |p: &Pending| paused || !held(&p.id);
         let position = if &*group == "privileged" || fifo(settings) {
             self.pending[..target]
                 .iter()
-                .filter(|p| groups.of(&p.username) == group)
+                .filter(|p| eligible(p) && groups.of(&p.username) == group)
                 .count()
         } else {
-            let own = self.pending[..target]
-                .iter()
-                .filter(|p| p.username == username)
-                .count();
-            own + self
-                .waiting
-                .iter()
-                .filter(|(user, _)| user.as_str() != username && users.group(user) == group)
-                .map(|(_, count)| (*count).min(own + 1))
+            // In each round, users go in order of last turn, breaking ties
+            // by first request. Count full rounds plus those ahead in this one.
+            let mut requests = HashMap::with_capacity(self.waiting.len());
+            let mut round = 0;
+            for (i, p) in self.pending.iter().enumerate() {
+                if !eligible(p) {
+                    continue;
+                }
+                let (_, count) = requests.entry(p.username.as_str()).or_insert((i, 0usize));
+                *count += 1;
+                if i < target && p.username == username {
+                    round += 1;
+                }
+            }
+            let target_order = (self.turn_of(username), requests[username].0);
+            requests
+                .into_iter()
+                .filter(|(user, _)| groups.of(user) == group)
+                .map(|(user, (first, count))| {
+                    let ahead = (self.turn_of(user), first) < target_order;
+                    count.min(round + usize::from(ahead))
+                })
                 .sum::<usize>()
         };
         Some(position.min(u32::MAX as usize) as u32)
@@ -272,6 +332,7 @@ impl UploadQueue {
         cfg: &Config,
         global: u32,
         username: &str,
+        held: impl Fn(&str) -> bool,
     ) -> (u32, u32, bool) {
         let group = users.group(username);
         if &*group == "blacklisted" {
@@ -292,7 +353,9 @@ impl UploadQueue {
             .values()
             .filter(|(_, name)| *name == group)
             .count();
-        let free = self.running.len() < global
+        let paused = held(username);
+        let free = !paused
+            && self.running.len() < global
             && used < slots
             && !self.running.values().any(|(user, _)| user == username);
         if free {
@@ -303,7 +366,16 @@ impl UploadQueue {
             .waiting
             .iter()
             .filter(|(user, _)| user.as_str() == username || users.group(user) == group)
-            .map(|(_, count)| if by_file { *count } else { 1 })
+            .map(|(user, count)| {
+                let files = if paused {
+                    count.files
+                } else if held(user) {
+                    0
+                } else {
+                    count.files - count.file_holds.len()
+                };
+                if by_file { files } else { files.min(1) }
+            })
             .sum();
         (slots as u32, position.min(u32::MAX as usize) as u32, false)
     }
@@ -354,7 +426,7 @@ impl UploadHistory {
 
     pub(super) fn check<'a>(
         &self,
-        active: impl Iterator<Item = &'a Transfer>,
+        user_uploads: impl Iterator<Item = &'a Transfer>,
         cfg: &Config,
         group: &str,
         username: &str,
@@ -373,7 +445,7 @@ impl UploadHistory {
         if queued.files.is_some() || queued.megabytes.is_some() {
             let mut files = 0;
             let mut bytes = 0_u64;
-            for t in active.filter(|t| t.username == username) {
+            for t in user_uploads {
                 files += 1;
                 bytes = bytes.saturating_add(t.size);
             }
@@ -453,10 +525,28 @@ fn exceeds(limit: &Limits, files: i64, bytes: u64, size: u64) -> (bool, bool) {
 
 #[derive(Default)]
 pub(super) struct Bandwidth {
-    groups: HashMap<String, Instant>,
+    groups: HashMap<String, Schedule>,
+}
+
+struct Schedule {
+    rate: u64,
+    next: Instant,
+    changed: CancellationToken,
+}
+
+impl Drop for Schedule {
+    fn drop(&mut self) {
+        self.changed.cancel();
+    }
 }
 
 impl Bandwidth {
+    pub(super) fn reload(&mut self, cfg: &Config) {
+        self.groups.retain(|group, schedule| {
+            rate(group_options(cfg, group).speed_limit) == Some(schedule.rate)
+        });
+    }
+
     // The client owns the global limit. This timeline serializes reservations
     // for transfers that share the same group limit.
     pub(super) fn grant(
@@ -464,26 +554,31 @@ impl Bandwidth {
         cfg: &Config,
         group: Option<&str>,
         bytes: usize,
-    ) -> (usize, Instant) {
+    ) -> (usize, Option<(Instant, CancellationToken)>) {
         let now = Instant::now();
         let Some(group) = group.filter(|group| *group != "privileged") else {
-            return (bytes, now);
+            return (bytes, None);
         };
         let Some(rate) = rate(group_options(cfg, group).speed_limit) else {
             self.groups.remove(group);
-            return (bytes, now);
+            return (bytes, None);
         };
         let bytes = bytes.min((rate as usize / 10).max(1));
         let duration = Duration::from_secs_f64(bytes as f64 / rate as f64);
-        let ready = if let Some(next) = self.groups.get_mut(group) {
-            *next = now.max(*next) + duration;
-            *next
-        } else {
-            let next = now + duration;
-            self.groups.insert(group.into(), next);
-            next
-        };
-        (bytes, ready)
+        // A sender can see new settings before the reload loop does.
+        if self.groups.get(group).is_none_or(|s| s.rate != rate) {
+            self.groups.insert(
+                group.into(),
+                Schedule {
+                    rate,
+                    next: now,
+                    changed: CancellationToken::new(),
+                },
+            );
+        }
+        let schedule = self.groups.get_mut(group).expect("group schedule");
+        schedule.next = now.max(schedule.next) + duration;
+        (bytes, Some((schedule.next, schedule.changed.clone())))
     }
 }
 
@@ -549,8 +644,122 @@ mod tests {
         assert_eq!(first, 1_024);
         let (second, next) = bandwidth.grant(&cfg, Some("default"), 8_192);
         assert_eq!(second, 1_024);
-        assert!(next >= ready + Duration::from_millis(100));
+        let (ready, changed) = ready.unwrap();
+        assert!(next.unwrap().0 >= ready + Duration::from_millis(100));
+        bandwidth.reload(&cfg);
+        assert!(!changed.is_cancelled());
+        cfg.groups.default.speed_limit = 20;
+        bandwidth.reload(&cfg);
+        assert!(changed.is_cancelled());
         assert_eq!(bandwidth.grant(&cfg, Some("privileged"), 8_192).0, 8_192);
+    }
+
+    #[test]
+    fn only_changed_groups_retry_pending_bandwidth_requests() {
+        let mut cfg = Config::default();
+        cfg.groups.default.speed_limit = 20;
+        cfg.groups.leechers.speed_limit = 5;
+        let mut bandwidth = Bandwidth::default();
+        let (_, other) = bandwidth.grant(&cfg, Some("leechers"), 8192);
+        let (_, pending) = bandwidth.grant(&cfg, Some("default"), 8192);
+        cfg.groups.default.speed_limit = 10;
+        // A new request can arrive before the options watcher runs.
+        let (bytes, replacement) = bandwidth.grant(&cfg, Some("default"), 8192);
+        assert_eq!(bytes, 1024);
+        assert!(pending.unwrap().1.is_cancelled());
+        let (_, changed) = replacement.unwrap();
+        bandwidth.reload(&cfg);
+        assert!(!changed.is_cancelled());
+        cfg.groups.default.speed_limit = 0;
+        bandwidth.reload(&cfg);
+        assert!(changed.is_cancelled());
+        assert!(!other.unwrap().1.is_cancelled());
+        assert_eq!(bandwidth.grant(&cfg, Some("default"), 8192).0, 8192);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_batch_updates_peer_estimates_but_keeps_running_slots() {
+        let (_, app, _dir) = test_service(OFFLINE).await;
+        let users = &app.services.users;
+        let mut cfg = Config::default();
+        let mut queue = UploadQueue::default();
+        let cancel = CancellationToken::new();
+        let mut receivers = Vec::new();
+        for (user, name) in [("a", "sending"), ("a", "one"), ("b", "two"), ("c", "next")] {
+            let t = new_transfer(TransferDirection::Upload, user, name.into(), 1, None);
+            let token = if user == "c" {
+                CancellationToken::new()
+            } else {
+                cancel.clone()
+            };
+            receivers.push(queue.push(&t, token));
+            queue.ready(&t.id);
+        }
+        queue.dispatch(users, &cfg, 1, |_| None);
+        receivers[0].try_recv().unwrap();
+        cancel.cancel();
+        queue.prune_cancelled();
+        assert_eq!(queue.slots_used(), 1);
+        assert_eq!(queue.position(users, &cfg, "a", "one", |_| false), None);
+        for strategy in [QueueStrategy::RoundRobin, QueueStrategy::FirstInFirstOut] {
+            cfg.groups.default.strategy = strategy;
+            assert_eq!(queue.position(users, &cfg, "c", "next", |_| false), Some(0));
+            assert_eq!(
+                queue.forecast(users, &cfg, 1, "other", |_| false),
+                (1, 1, false)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_upload_skips_its_turn_before_the_receiver_closes() {
+        let (_, app, _dir) = test_service(OFFLINE).await;
+        let mut queue = UploadQueue::default();
+        let file = |user| new_transfer(TransferDirection::Upload, user, "f".into(), 1, None);
+        let first = file("first");
+        let next = file("next");
+        let cancel = CancellationToken::new();
+        let mut cancelled = queue.push(&first, cancel.clone());
+        let mut waiting = queue.push(&next, CancellationToken::new());
+        queue.ready(&first.id);
+        queue.ready(&next.id);
+
+        // The wire task hasn't observed cancellation yet and still owns its receiver.
+        cancel.cancel();
+        queue.dispatch(&app.services.users, &Config::default(), 1, |_| None);
+        waiting.try_recv().unwrap();
+        assert!(cancelled.try_recv().is_err());
+        queue.release(&first.id);
+        assert_eq!(queue.slots_used(), 1);
+        queue.release(&next.id);
+        assert_eq!(queue.slots_used(), 0);
+    }
+
+    #[tokio::test]
+    async fn forecasts_skip_user_and_file_holds_for_ready_peers() {
+        let (_, app, _dir) = test_service(OFFLINE).await;
+        let users = &app.services.users;
+        let mut cfg = Config::default();
+        let mut queue = UploadQueue::default();
+        let mut entries = Vec::new();
+        for (user, name) in [("a", "one"), ("a", "two"), ("a", "three"), ("b", "four")] {
+            let t = new_transfer(TransferDirection::Upload, user, name.into(), 1, None);
+            let slot = queue.push(&t, CancellationToken::new());
+            entries.push((t, slot));
+        }
+        let held = |user: &str| user == "b";
+        queue.file_hold(&entries[0].0, true);
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", held).1, 1);
+        cfg.groups.default.strategy = QueueStrategy::FirstInFirstOut;
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", held).1, 2);
+        assert_eq!(queue.forecast(users, &cfg, 1, "b", held), (1, 4, false));
+        queue.release(&entries[0].0.id);
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", held).1, 2);
+        queue.file_hold(&entries[1].0, true);
+        queue.file_hold(&entries[2].0, true);
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", held).1, 0);
+        queue.file_hold(&entries[1].0, false);
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", held).1, 1);
     }
 
     #[tokio::test]
@@ -562,27 +771,45 @@ mod tests {
         let mut entries = Vec::new();
         for (user, name) in [("a", "one"), ("a", "two"), ("b", "three"), ("b", "four")] {
             let t = new_transfer(TransferDirection::Upload, user, name.into(), 1, None);
-            entries.push((t.id.clone(), queue.push(&t)));
+            entries.push((t.id.clone(), queue.push(&t, CancellationToken::new())));
             queue.ready(&t.id);
         }
-        assert_eq!(queue.forecast(users, &cfg, 0, "a").1, 2);
-        assert_eq!(queue.position(users, &cfg, "a", "two"), Some(3));
+        assert_eq!(queue.forecast(users, &cfg, 0, "a", |_| false).1, 2);
+        assert_eq!(
+            queue.forecast(users, &cfg, 1, "a", |user| user == "a"),
+            (1, 2, false)
+        );
+        assert_eq!(queue.forecast(users, &cfg, 1, "a", |_| false), (1, 0, true));
+        assert_eq!(queue.position(users, &cfg, "a", "one", |_| false), Some(0));
+        assert_eq!(
+            queue.position(users, &cfg, "b", "three", |_| false),
+            Some(1)
+        );
+        assert_eq!(queue.position(users, &cfg, "a", "two", |_| false), Some(2));
         cfg.groups.default.strategy = QueueStrategy::FirstInFirstOut;
-        assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 4);
-        assert_eq!(queue.position(users, &cfg, "a", "two"), Some(1));
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", |_| false).1, 4);
+        assert_eq!(queue.position(users, &cfg, "a", "two", |_| false), Some(1));
         queue.dispatch(users, &cfg, 1, |_| None);
         assert_eq!(queue.slots_used(), 1);
         assert!(entries[0].1.try_recv().is_ok());
-        assert_eq!(queue.forecast(users, &cfg, 1, "other").1, 3);
+        assert_eq!(queue.forecast(users, &cfg, 1, "other", |_| false).1, 3);
+        cfg.groups.default.strategy = QueueStrategy::RoundRobin;
+        assert_eq!(
+            queue.position(users, &cfg, "b", "three", |_| false),
+            Some(0)
+        );
+        assert_eq!(queue.position(users, &cfg, "a", "two", |_| false), Some(1));
+        assert_eq!(queue.position(users, &cfg, "b", "four", |_| false), Some(2));
         queue.release(&entries[1].0);
         assert_eq!(queue.slots_used(), 1);
         queue.release(&entries[0].0);
         assert_eq!(queue.slots_used(), 0);
-        cfg.groups.default.strategy = QueueStrategy::RoundRobin;
-        assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 1);
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", |_| false).1, 1);
+        queue.dispatch(users, &cfg, 1, |_| None);
+        assert!(entries[2].1.try_recv().is_ok());
         queue.release(&entries[2].0);
         queue.release(&entries[3].0);
-        assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 0);
+        assert_eq!(queue.forecast(users, &cfg, 0, "other", |_| false).1, 0);
     }
 
     #[tokio::test]
@@ -599,7 +826,7 @@ mod tests {
             .enumerate()
         {
             let t = new_transfer(TransferDirection::Upload, user, i.to_string(), 1, None);
-            entries.push((t.id.clone(), queue.push(&t)));
+            entries.push((t.id.clone(), queue.push(&t, CancellationToken::new())));
             queue.ready(&t.id);
         }
         // First wins over alphabetically earlier alpha. Zebra then nominates
@@ -612,6 +839,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn positions_skip_paused_files_without_losing_their_place() {
+        let (_, app, _dir) = test_service(OFFLINE).await;
+        let users = &app.services.users;
+        let mut cfg = Config::default();
+        let mut queue = UploadQueue::default();
+        let mut entries = Vec::new();
+        for (user, name) in [("a", "one"), ("b", "two"), ("a", "three"), ("b", "four")] {
+            let t = new_transfer(TransferDirection::Upload, user, name.into(), 1, None);
+            entries.push((t.id.clone(), queue.push(&t, CancellationToken::new())));
+        }
+        let held = |id: &str| id == entries[0].0 || id == entries[1].0;
+        for strategy in [QueueStrategy::RoundRobin, QueueStrategy::FirstInFirstOut] {
+            cfg.groups.default.strategy = strategy;
+            assert_eq!(queue.position(users, &cfg, "b", "two", held), Some(1));
+            assert_eq!(queue.position(users, &cfg, "a", "three", held), Some(0));
+            assert_eq!(queue.position(users, &cfg, "b", "four", held), Some(1));
+            assert_eq!(queue.position(users, &cfg, "b", "four", |_| false), Some(3));
+        }
+    }
+
+    #[tokio::test]
     async fn held_users_wait_while_others_start() {
         let (_, app, _dir) = test_service(OFFLINE).await;
         let cfg = Config::default();
@@ -619,7 +867,7 @@ mod tests {
         let mut started = Vec::new();
         for user in ["held", "free"] {
             let t = new_transfer(TransferDirection::Upload, user, "f".into(), 1, None);
-            started.push(queue.push(&t));
+            started.push(queue.push(&t, CancellationToken::new()));
             queue.ready(&t.id);
         }
         let hold = |user: &str| (user == "held").then_some(Duration::from_millis(50));

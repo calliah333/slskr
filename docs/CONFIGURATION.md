@@ -122,6 +122,11 @@ allow = ["0.0.0.0/0", "::/0"] # networks allowed to use the key
 | `uploads.speed_limit` | `0` | `SLSKR_UPLOADS_SPEED_LIMIT` | | KiB/s; 0 is unlimited. |
 
 Per-user limits; 0 is unlimited. A group's own non-zero limits take precedence.
+Privileged users bypass these limits. Queue limits include uploads already in progress.
+Daily and weekly limits use rolling 24-hour and 7-day windows based on start time.
+File and megabyte totals for those windows count successful uploads. Megabyte limits
+use the full file size even for resumes, since the peer requests a resume offset
+only after the file leaves the queue. One megabyte is 1,000,000 bytes.
 
 | Key | Default | Environment | Restart | Description |
 | --- | --- | --- | --- | --- |
@@ -150,8 +155,14 @@ changed files.
 
 Upload queue groups. Privileged users always go first, then lower `priority` numbers.
 At equal priority, each group picks a file by its strategy and the oldest of those
-requests goes first. Each user can occupy one slot. Group speed limits apply across
-the group's uploads and take effect on running transfers when changed.
+requests goes first. Each user can occupy one slot. Queue positions reported to peers
+are estimates within their group. They assume one slot and no new arrivals. With
+multiple slots, another user may start sooner while a file is already sending.
+Ready peers skip paused requests in file positions and in the queue lengths
+reported in search results and user information. A paused file keeps its
+estimated place in the full queue. A user paused after repeated failures sees no
+free slot until the pause ends. Group speed limits apply across the group's uploads
+and take effect on running transfers when changed.
 Users in no group are in `default`; users sharing too little are in `leechers`. Any other
 `[groups.<name>]` is user-defined. `groups.default.*` and `groups.leechers.*` can be set
 from the environment (`SLSKR_GROUPS_DEFAULT_PRIORITY`, `SLSKR_GROUPS_LEECHERS_SLOTS`);

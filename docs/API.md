@@ -228,6 +228,12 @@ slots, including connections being established. Queued and held files do not occ
 slots. `upload_slots.limit` is the effective global limit, capped at the startup setting.
 Lowering the limit lets existing uploads finish, so usage may temporarily exceed it.
 Group limits and the one-slot-per-user rule can leave slots idle while files wait.
+`uploads.queued` includes held files and excludes cancelled requests even while the
+daemon is still notifying the peer.
+
+`uploads.completed.bytes` counts bytes sent by successful uploads since startup.
+For resumed uploads it excludes the bytes the peer already had. The individual
+transfer's `bytes_transferred` includes those bytes so it reflects file progress.
 
 ### Query parameters
 
