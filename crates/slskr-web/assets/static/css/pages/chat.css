@@ -92,7 +92,7 @@
   font-size: 0.75rem;
   text-align: left;
 }
-.buffers__empty--action { cursor: pointer; }
+.buffers__empty--action { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; color: hsl(var(--primary)); }
 .buffers__empty--action:hover { background: hsl(var(--accent)); color: hsl(var(--foreground)); }
 .buffer-item {
   position: relative;

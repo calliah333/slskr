@@ -14,6 +14,17 @@ use crate::transfers::{TransferDirection, TransferState};
 pub struct CurrentMetrics {
     pub downloads: DirectionMetrics,
     pub uploads: DirectionMetrics,
+    pub upload_slots: UploadSlots,
+}
+
+/// Current daemon-wide upload capacity, independent of list filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UploadSlots {
+    /// Slots assigned by the scheduler, including connections being established.
+    pub used: u32,
+    /// Effective concurrency limit. Lowering it leaves existing transfers running.
+    pub limit: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

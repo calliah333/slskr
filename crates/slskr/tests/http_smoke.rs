@@ -391,6 +391,8 @@ async fn daemon_http_smoke() {
     let patch = |body: Value| client.patch(format!("{api}/settings")).json(&body);
     let changed: Value = patch(json!({"uploads": {"slots": 3}})).ok_json().await;
     assert_eq!(changed["values"]["uploads"]["slots"], 3);
+    let metrics = client.get(format!("{api}/metrics")).ok_json().await;
+    assert_eq!(metrics["upload_slots"], json!({"used": 0, "limit": 3}));
     assert_eq!(changed["pending_restart"], true);
     let store: Value = serde_json::from_str(
         &std::fs::read_to_string(data_dir.path().join("settings.json")).unwrap(),

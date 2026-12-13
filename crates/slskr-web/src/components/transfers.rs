@@ -24,7 +24,6 @@ use slskr_types::transfers::{
 };
 
 use crate::{
-    components::app::AppContext,
     config,
     services::{
         api,
@@ -33,6 +32,7 @@ use crate::{
     },
     ui::{
         Alert, Badge, Button, DropdownMenu, EmptyState, Icon, Loading, Modal, ModalAction, Pager,
+        Stat,
     },
 };
 
@@ -109,6 +109,14 @@ impl Filter {
         }
     }
 
+    fn display_label(self, is_download: bool) -> &'static str {
+        if !is_download && self == Self::Retrying {
+            "On hold"
+        } else {
+            self.label()
+        }
+    }
+
     /// Which completed transfers the daemon pages through for this filter. Active and
     /// Queued load the newest page of all of them, so the files their users just
     /// finished stay listed next to the rest.
@@ -164,6 +172,7 @@ pub(crate) struct Entry {
     removed: bool,
     /// When a queued transfer is next tried, if it waits for a set time.
     retry_at: Option<Timestamp>,
+    requested_at: Timestamp,
     ended_at: Option<Timestamp>,
     error: Option<String>,
     /// Lower-case `username\nfilename` for the text filter.
@@ -181,6 +190,7 @@ impl Entry {
             state: file.state,
             removed: file.removed,
             retry_at: file.next_attempt_at,
+            requested_at: file.requested_at,
             ended_at: file.ended_at,
             error: file.error.clone(),
             haystack: format!("{}\n{}", file.username, file.filename).to_lowercase(),
@@ -202,6 +212,7 @@ impl Entry {
             && self.size == file.size
             && self.state == file.state
             && self.removed == file.removed
+            && self.requested_at == file.requested_at
             && self.retry_at == file.next_attempt_at
             && self.ended_at == file.ended_at
             && self.error == file.error
@@ -297,6 +308,9 @@ struct UserLayout {
     username: String,
     directories: Vec<DirLayout>,
     counts: Counts,
+    /// The single sending file for an upload peer. Progress stays in its row signal.
+    sending: Option<String>,
+    oldest_queued: Option<Timestamp>,
     /// The earliest time a listed file waits for (see [`Category::Retrying`]).
     retry_at: Option<Timestamp>,
     /// The error of the listed file that failed last.
@@ -339,6 +353,8 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
                     username: entry.username.clone(),
                     directories: Vec::new(),
                     counts: Counts::default(),
+                    sending: None,
+                    oldest_queued: None,
                     retry_at: None,
                     last_error: None,
                 });
@@ -348,6 +364,16 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
         let layout = &mut users[user];
         layout.counts.add(entry);
         if !entry.removed {
+            if entry.state == State::InProgress {
+                layout.sending = Some(entry.id.clone());
+            }
+            if entry.category() == Category::Queued {
+                layout.oldest_queued = Some(
+                    layout
+                        .oldest_queued
+                        .map_or(entry.requested_at, |at| at.min(entry.requested_at)),
+                );
+            }
             if entry.category() == Category::Retrying {
                 layout.retry_at = layout.retry_at.min(entry.retry_at).or(entry.retry_at);
             }
@@ -458,9 +484,20 @@ impl Page {
         username: Option<&str>,
         keep: impl Fn(&Entry) -> bool,
     ) -> Vec<Entry> {
+        let shown = (operation == Operation::Remove).then(|| {
+            self.layout.with_untracked(|users| {
+                users
+                    .iter()
+                    .flat_map(|user| &user.directories)
+                    .flat_map(|dir| &dir.files)
+                    .map(|file| file.id.clone())
+                    .collect::<HashSet<_>>()
+            })
+        });
         self.index.with_untracked(|index| {
             index
                 .iter()
+                .filter(|entry| shown.as_ref().is_none_or(|ids| ids.contains(&entry.id)))
                 .filter(|entry| username.is_none_or(|name| entry.username == name))
                 .filter(|entry| operation.allows(self.direction, entry) && keep(entry))
                 .cloned()
@@ -487,8 +524,7 @@ fn transfer_url(direction: TransferDirection, id: &str) -> String {
 
 #[component]
 pub fn Transfers(direction: TransferDirection) -> impl IntoView {
-    let state = expect_context::<AppContext>().state;
-    let connected = Signal::derive(move || state.with(|state| state.server.state.is_connected()));
+    let connected = super::app::use_connected();
     let rows = StoredValue::new(HashMap::<String, ArcRwSignal<Transfer>>::new());
     let index = RwSignal::new(Vec::<Entry>::new());
     let speed = RwSignal::new(0.0_f64);
@@ -507,14 +543,16 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         },
         Filter::All,
     );
-    let query = RwSignal::new(String::new());
+    crate::ui::form::use_search_shortcut(".transfers-toolbar input[type=search]");
+    let query = util::session_filter(format!("slskr.{}-query", direction.collection()));
+    let confirm_clear = RwSignal::new(false);
     let confirm_cancel = RwSignal::new(false);
     let is_download = direction == TransferDirection::Download;
     let noun = if is_download { "download" } else { "upload" };
 
     // The text filter applies to the loaded rows at once, and to the daemon's list (so
     // that pages hold only matches) once typing pauses.
-    let server_query = RwSignal::new(String::new());
+    let server_query = RwSignal::new(query.with_untracked(|q| q.trim().to_lowercase()));
     let query_edits = StoredValue::new(0_u64);
     Effect::new(move |_| {
         let text = query.get().trim().to_lowercase();
@@ -558,7 +596,17 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     // Every active transfer is listed, and one page of the completed ones (newest first):
     // retention keeps completed transfers forever by default.
     const PAGE: u32 = 200;
-    let page_index = RwSignal::new(0_u32);
+    let page_key = format!("slskr.{}-page", direction.collection());
+    let page_index = RwSignal::new(
+        util::session_item(&page_key)
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or_default(),
+    );
+    Effect::new(move |_| util::set_session_item(&page_key, &page_index.get().to_string()));
+    util::remember_scroll(
+        format!("slskr.{}-scroll", direction.collection()),
+        Signal::derive(move || !loading.get() && load_error.with(Option::is_none)),
+    );
     let pages = Signal::derive(move || {
         let completed = counts.with(|c| match filter.get() {
             Filter::All => c.succeeded + c.failed + c.cancelled,
@@ -569,6 +617,11 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             .unwrap_or(u32::MAX)
             .div_ceil(PAGE)
             .max(1)
+    });
+    Effect::new(move |_| {
+        if summary.with(Option::is_some) && page_index.get() >= pages.get() {
+            page_index.set(pages.get() - 1);
+        }
     });
     // Another view starts at its first page.
     Effect::new(move |previous: Option<()>| {
@@ -581,7 +634,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
 
     // Actions run in the page's owner, not the clicked control's: a menu, the selection
     // bar or a row can unmount while the requests are still running.
-    let owner = StoredValue::new(Owner::current().expect("the page has an owner"));
+    let owner = StoredValue::new(Owner::current().expect("the page has an owner").downgrade());
 
     // The list is fetched on load, on reconnect and every 30 s; the `transfers` topic
     // keeps it current in between. A hidden page keeps the list but renders it when shown.
@@ -722,11 +775,15 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         _ => {}
     });
     let socket = events.status();
-    spawn_local_scoped_with_cancellation(async move {
+    // A scoped future would keep the page owner alive for the entire polling loop.
+    leptos::task::spawn_local(async move {
         let mut ticks = 0_u32;
         let mut since_fetch = 0_u32;
         loop {
             util::sleep(1_000).await;
+            if stale.try_get_value().is_none() {
+                break;
+            }
             if document().hidden() {
                 continue;
             }
@@ -822,6 +879,15 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let has_open = Signal::derive(move || counts.with(|c| c.active + c.queued + c.retrying > 0));
     let has_completed =
         Signal::derive(move || counts.with(|c| c.succeeded + c.failed + c.cancelled > 0));
+    let shown = Memo::new(move |_| {
+        layout.with(|users| {
+            let mut counts = Counts::default();
+            for user in users {
+                counts.merge(&user.counts);
+            }
+            counts
+        })
+    });
     let header_actions = move || {
         view! {
             {is_download.then(|| view! {
@@ -837,13 +903,13 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 on_click=Callback::new(move |_| confirm_cancel.set(true))/>
             <DropdownMenu label="Clear finished transfers" text=Signal::stored("Clear".to_owned()) icon="trash-2" align="end">
                 <button type="button" class="menu__item" role="menuitem"
-                    disabled=move || busy.get() || counts.with(|c| c.succeeded == 0)
+                    disabled=move || busy.get() || shown.with(|c| c.succeeded == 0)
                     on:click=move |_| change.run((Operation::Remove,
                         page.targets(Operation::Remove, None, |entry| entry.state == State::Succeeded)))>
                     <Icon name="circle-check"/>"Clear shown succeeded"
                 </button>
                 <button type="button" class="menu__item" role="menuitem"
-                    disabled=move || busy.get() || counts.with(|c| c.failed + c.cancelled == 0)
+                    disabled=move || busy.get() || shown.with(|c| c.failed + c.cancelled == 0)
                     on:click=move |_| change.run((Operation::Remove,
                         page.targets(Operation::Remove, None, |entry| entry.state.is_failed())))>
                     <Icon name="circle-alert"/>"Clear shown failed and cancelled"
@@ -851,7 +917,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 <div class="menu__separator"></div>
                 <button type="button" class="menu__item" role="menuitem"
                     disabled=move || busy.get() || !has_completed.get()
-                    on:click=move |_| clear_completed()>
+                    on:click=move |_| confirm_clear.set(true)>
                     <Icon name="trash-2"/>"Clear all completed"
                 </button>
             </DropdownMenu>
@@ -861,6 +927,8 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let title = if is_download { "Downloads" } else { "Uploads" };
     let filter_value = Signal::derive(move || filter.get().label().to_lowercase());
     let empty = Signal::derive(move || index.with(Vec::is_empty));
+    let filtering =
+        Signal::derive(move || filter.get() != Filter::All || query.with(|q| !q.trim().is_empty()));
     let no_matches = Signal::derive(move || layout.with(Vec::is_empty));
     let base = page.base();
     let (empty_title, empty_href, empty_icon, empty_action) = if is_download {
@@ -881,14 +949,15 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
 
     view! {
         <div class="transfers stack" class:transfers--busy=busy class:transfers--compact=compact>
+            {(!is_download).then(|| view! { <UploadStats/> })}
             <div class="page-header transfers-header">
                 <div class="stack stack--sm">
                     <h1 class="sr-only">{title}</h1>
                     <div class="cluster transfers-summary" aria-live="polite">
-                        {move || counts.with(|c| summary_badges(*c, speed.get(), is_download))}
+                        {move || counts.with(|c| summary_badges(*c, if is_download { speed.get() } else { 0.0 }))}
                     </div>
                 </div>
-                <div class="page-header__actions">{header_actions}</div>
+                <Show when=move || !empty.get()><div class="page-header__actions">{header_actions()}</div></Show>
             </div>
 
             <div class="card card--compact transfers-toolbar">
@@ -896,20 +965,21 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                     <div class="input-icon grow">
                         <Icon name="search"/>
                         <input class="input" type="search" aria-label=format!("Filter {noun}s")
-                            placeholder="Filter by user or file name"
+                            placeholder="Filter by user or file name" aria-keyshortcuts="/" title="Press / to filter"
                             prop:value=query on:input=move |event| query.set(event_target_value(&event))/>
                     </div>
                     <div class="tabs transfers-filter" role="group" aria-label="Filter by state">
                         {Filter::ALL.into_iter().map(|option| {
+                            let label = option.display_label(is_download);
                             let selected = Memo::new(move |_| filter.get() == option);
                             let count = move || counts.with(|c| option.count(c));
                             view! {
                                 <button type="button" class="tabs__tab" class:is-active=selected
                                     data-filter=option.label().to_lowercase()
-                                    title=move || format!("{} {}", util::group_digits(count()), option.label().to_lowercase())
+                                    title=move || format!("{} {}", util::group_digits(count()), label.to_lowercase())
                                     aria-pressed=move || selected.get().to_string()
                                     on:click=move |_| filter.set(option)>
-                                    {option.label()}
+                                    {label}
                                     <span class="transfers-tab-count tabular">{move || util::short_count(count())}</span>
                                 </button>
                             }
@@ -936,17 +1006,20 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
 
             {move || if loading.get() {
                 view! { <div class="card"><Loading label=format!("Loading {noun}s") show_label=true/></div> }.into_any()
-            } else if empty.get() && load_error.with(Option::is_none) {
+            } else if empty.get() && !filtering.get() && load_error.with(Option::is_none) {
                 let href = empty_href.clone();
                 view! {
                     <div class="card transfers-empty">
                         <EmptyState icon=if is_download { "download" } else { "upload" }
                             title=empty_title>
+                            {(!is_download).then(|| view! {
+                                <p class="muted text-sm">"Uploads start when another user requests a file you share."</p>
+                            })}
                             <Button variant="primary" icon=empty_icon text=empty_action href=href/>
                         </EmptyState>
                     </div>
                 }.into_any()
-            } else if no_matches.get() && !empty.get() {
+            } else if no_matches.get() && filtering.get() && load_error.with(Option::is_none) {
                 view! {
                     <div class="card transfers-empty">
                         <EmptyState icon="list-filter" title=format!("No {noun}s match")>
@@ -971,6 +1044,14 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             <Pager page=page_index pages label=format!("{} pages", title)/>
             <SelectionBar page/>
             <groups::DetailsDialog page/>
+            <Modal open=confirm_clear size="sm"
+                on_close=Callback::new(move |()| confirm_clear.set(false))
+                title=format!("Clear all completed {noun}s?")
+                content=format!("This removes successful, failed and cancelled {noun}s from every page, including those hidden by filters. Files stay on disk.")
+                actions=vec![
+                    ModalAction::new("Keep them"),
+                    ModalAction::new("Clear all completed").negative().on_click(clear_completed),
+                ]/>
             <Modal open=confirm_cancel size="sm"
                 on_close=Callback::new(move |()| confirm_cancel.set(false))
                 title=format!("Cancel all {noun}s?")
@@ -1042,22 +1123,39 @@ fn apply_snapshot(
     }
 }
 
+/// Live totals for the whole daemon, independent of the filters below.
+#[component]
+fn UploadStats() -> impl IntoView {
+    let metrics = expect_context::<super::app::AppContext>().metrics;
+    let value = move |f: fn(&slskr_types::telemetry::CurrentMetrics) -> String| {
+        Signal::derive(move || metrics.with(f))
+    };
+    view! {
+        <section class="stats" aria-label="All uploads">
+            <Stat label="Uploading" value=value(|m| util::format_speed(m.uploads.in_progress.total_speed))
+                hint=value(|m| util::plural(m.uploads.in_progress.users, "user", "users"))/>
+            <Stat label="Slots in use" value=value(|m| format!("{} / {}", m.upload_slots.used, m.upload_slots.limit))
+                hint="One per user"/>
+            <Stat label="Queued" value=value(|m| util::plural(m.uploads.queued.files, "file", "files"))
+                hint=value(|m| format!("{} · {}", util::format_bytes(m.uploads.queued.bytes as f64),
+                    util::plural(m.uploads.queued.users, "user", "users")))/>
+            <Stat label="Sent since startup" value=value(|m| util::format_bytes(m.uploads.completed.bytes as f64))
+                hint=value(|m| util::plural(m.uploads.completed.succeeded, "file", "files"))/>
+        </section>
+    }
+}
+
 /// The total and the current speed; the tabs below count each state.
-fn summary_badges(counts: Counts, speed: f64, is_download: bool) -> impl IntoView {
+fn summary_badges(counts: Counts, speed: f64) -> impl IntoView {
     let total = format!(
         "{} · {}",
         util::plural(counts.files, "file", "files"),
         util::format_bytes(counts.bytes as f64)
     );
-    let icon = if is_download {
-        "arrow-down"
-    } else {
-        "arrow-up"
-    };
     view! {
         {(counts.files > 0).then(|| view! { <Badge variant="outline" text=total/> })}
         {(speed > 0.0).then(|| view! {
-            <Badge variant="primary" icon=icon text=util::format_speed(speed) title="Current speed"/>
+            <Badge variant="primary" icon="arrow-down" text=util::format_speed(speed) title="Current speed"/>
         })}
     }
 }
@@ -1193,6 +1291,7 @@ mod tests {
             state,
             removed: false,
             retry_at: None,
+            requested_at: Timestamp::UNIX_EPOCH,
             ended_at: None,
             error: None,
             haystack: format!("{username}\n{filename}").to_lowercase(),
@@ -1288,6 +1387,31 @@ mod tests {
             rows(&build_layout(&index, Filter::Active, "b.mp3")),
             vec![row("bob", "@@a\\Dir", &["2"])]
         );
+    }
+
+    #[test]
+    fn peer_summary_tracks_the_sending_file_and_oldest_eligible_request() {
+        let at = |seconds| Timestamp::from_second(seconds).unwrap();
+        let queued = |id, seconds| Entry {
+            requested_at: at(seconds),
+            ..entry(id, "peer", "album", State::QueuedLocally)
+        };
+        let entries = [
+            entry("sending", "peer", "track", State::InProgress),
+            queued("recent", 40),
+            queued("old", 20),
+            Entry {
+                retry_at: Some(at(100)),
+                ..queued("held", 10)
+            },
+            Entry {
+                removed: true,
+                ..queued("gone", 5)
+            },
+        ];
+        let peers = build_layout(&entries, Filter::All, "");
+        assert_eq!(peers[0].sending.as_deref(), Some("sending"));
+        assert_eq!(peers[0].oldest_queued, Some(at(20)));
     }
 
     #[test]

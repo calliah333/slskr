@@ -303,10 +303,30 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
                     <span class="transfer-group__totals muted text-xs tabular">
                         {move || user.with(|user| user.as_ref().map(totals))}
                     </span>
-                    {move || user.with(|user| user.as_ref().and_then(|user| retry_note(user, page.now.get())))}
+                    {(!is_download).then(|| view! {
+                        {move || user.with(|user| {
+                            let at = user.as_ref()?.oldest_queued?;
+                            Some(view! {
+                                <span class="muted text-xs" title=date(Some(at))>
+                                    {format!("Oldest queued request {}", util::relative_time(at, page.now.get()))}
+                                </span>
+                            })
+                        })}
+                    })}
+                    {move || user.with(|user| user.as_ref().and_then(|user| retry_note(user, page.now.get(), is_download)))}
                 </div>
                 <div class="cluster transfer-group__badges">
-                    {move || user.with(|user| user.as_ref().map(group_badges))}
+                    {(!is_download).then(|| view! {
+                        {move || user.with(|user| {
+                            let id = user.as_ref()?.sending.as_ref()?;
+                            let file = page.rows.with_value(|rows| rows.get(id).cloned())?;
+                            Some(view! {
+                                <Badge variant="primary" icon="arrow-up" title="Upload speed"
+                                    text=Signal::derive(move || file.with(|file| util::format_speed(file.average_speed)))/>
+                            })
+                        })}
+                    })}
+                    {move || user.with(|user| user.as_ref().map(|u| group_badges(u, is_download)))}
                 </div>
                 <div class="transfer-group__menu">
                     <DropdownMenu label=format!("Actions for {username}") icon="ellipsis" variant="ghost" size="sm" align="end">
@@ -323,7 +343,7 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
                             <Icon name="circle-x"/>"Cancel all"
                         </button>
                         <button type="button" class="menu__item" role="menuitem"
-                            disabled=move || busy() || !has(Operation::Remove, |_| true)
+                            disabled=move || busy() || !user.with(|u| u.as_ref().is_some_and(|u| u.counts.succeeded + u.counts.failed + u.counts.cancelled > 0))
                             on:click=move |_| run(Operation::Remove, |_| true)>
                             <Icon name="trash-2"/>"Clear completed"
                         </button>
@@ -361,15 +381,33 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
 
 /// For a user with files waiting to be retried: when the next try is, and why the last
 /// one failed.
-fn retry_note(user: &UserLayout, now: Timestamp) -> Option<impl IntoView + use<>> {
-    let at = user.retry_at?;
-    let mut note = format!("Next try {}", util::relative_time(at, now));
-    if let Some((_, error)) = &user.last_error {
-        note.push_str(" · last failed: ");
-        note.push_str(error);
-    }
+fn retry_note(
+    user: &UserLayout,
+    now: Timestamp,
+    is_download: bool,
+) -> Option<impl IntoView + use<>> {
+    let (at, note) = if let Some(at) = user.retry_at {
+        let mut note = if is_download {
+            format!("Next try {}", util::relative_time(at, now))
+        } else {
+            upload_hold_note(at, now)
+        };
+        if let Some((_, error)) = &user.last_error {
+            note.push_str(" · last failure: ");
+            note.push_str(error);
+        }
+        (at, note)
+    } else if !is_download && user.counts.failed > 1 {
+        let (at, error) = user.last_error.as_ref()?;
+        (
+            *at,
+            format!("Last failure {} · {error}", util::relative_time(*at, now)),
+        )
+    } else {
+        return None;
+    };
     Some(
-        view! { <span class="transfer-group__totals muted text-xs" title=date(Some(at))>{note}</span> },
+        view! { <span class="transfer-group__totals muted text-xs break-all" title=date(Some(at))>{note}</span> },
     )
 }
 
@@ -388,11 +426,16 @@ fn totals(user: &UserLayout) -> String {
 
 /// A folder row's status: one badge when every file is in the same state, otherwise
 /// a count per unfinished, failed or cancelled state. Succeeded files get no badge.
-fn folder_status(counts: Counts) -> impl IntoView + use<> {
+fn folder_status(counts: Counts, is_download: bool) -> impl IntoView + use<> {
     let states = [
         (counts.active, "primary", "activity", "Active"),
         (counts.queued, "warning", "clock", "Queued"),
-        (counts.retrying, "purple", "rotate-cw", "Retrying"),
+        (
+            counts.retrying,
+            "purple",
+            "clock",
+            super::Filter::Retrying.display_label(is_download),
+        ),
         (counts.failed, "danger", "circle-alert", "Failed"),
         (counts.cancelled, "outline", "ban", "Cancelled"),
         (counts.succeeded, "success", "circle-check", "Succeeded"),
@@ -416,12 +459,12 @@ fn folder_status(counts: Counts) -> impl IntoView + use<> {
     view! { <div class="cluster transfer-dir__status">{badges}</div> }
 }
 
-fn group_badges(user: &UserLayout) -> impl IntoView + use<> {
+fn group_badges(user: &UserLayout, is_download: bool) -> impl IntoView + use<> {
     let counts = user.counts;
     [
         (counts.active, "primary", "active"),
         (counts.queued, "warning", "queued"),
-        (counts.retrying, "purple", "retrying"),
+        (counts.retrying, "purple", if is_download { "retrying" } else { "on hold" }),
         (counts.failed, "danger", "failed"),
     ]
     .into_iter()
@@ -503,7 +546,7 @@ fn TransferDirectory(
                 </td>
                 <td class="transfer-table__status">
                     {move || dir.with_value(|dir| folders.with(|folders| {
-                        folders.get(dir).map(|folder| folder_status(folder.counts))
+                        folders.get(dir).map(|folder| folder_status(folder.counts, page.direction == TransferDirection::Download))
                     }))}
                 </td>
                 <td class="actions"></td>
@@ -609,7 +652,7 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
         change.run((operation, vec![entry]));
     };
     // The request belongs to the row, not to the button (rebuilt when the state changes).
-    let owner = StoredValue::new(Owner::current().expect("the row has an owner"));
+    let owner = StoredValue::new(Owner::current().expect("the row has an owner").downgrade());
     let refresh_position = move || {
         if refreshing.get_untracked() || !connected.get_untracked() {
             return;
@@ -711,11 +754,18 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
                 {move || error.get().map(|error| view! { <div class="text-xs text-danger" role="alert">{error}</div> })}
             </td>
             <td class="num transfer-table__size">{size}</td>
-            <td class="transfer-table__progress">{progress}</td>
+            <td class="transfer-table__progress">{progress}
+                <Show when=move || is_download && Category::of(state.get()) == Category::Failed && !removed.get()>
+                    <span class="text-xs muted">"No automatic retry"</span>
+                </Show>
+            </td>
             <td class="transfer-table__status">
                 {move || {
                     // "Finished …" in the progress column already says it succeeded.
                     let state = state.get();
+                    if !is_download && state.is_queued() && file.with(|f| f.next_attempt_at.is_some()) {
+                        return Some(view! { <Badge variant="purple" icon="clock" text="On hold" class="transfer-state"/> });
+                    }
                     (state != State::Succeeded).then(|| {
                         let (variant, icon) = state_badge(state);
                         view! { <Badge variant=variant icon=icon text=state.label() class="transfer-state"/> }
@@ -760,10 +810,26 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     .into_any()
 }
 
+fn upload_hold_note(at: Timestamp, now: Timestamp) -> String {
+    if at <= now {
+        "Waiting for a slot".to_owned()
+    } else {
+        format!("Hold ends {}", util::relative_time(at, now))
+    }
+}
+
 fn waiting_note(file: &Transfer, refreshed: Option<u32>, now: Timestamp) -> String {
     let place = file.place_in_queue.or(refreshed).filter(|place| *place > 0);
     if let Some(at) = file.next_attempt_at.filter(|_| file.state.is_queued()) {
-        return format!("Next try {}", util::relative_time(at, now));
+        if file.direction == TransferDirection::Upload {
+            return upload_hold_note(at, now);
+        }
+        let action = "Automatic retry";
+        return if at <= now {
+            format!("{action} pending")
+        } else {
+            format!("{action} {}", util::relative_time(at, now))
+        };
     }
     let mut note = match (file.state, place) {
         (_, Some(place)) => format!("#{place} in queue"),
@@ -882,7 +948,20 @@ fn transfer_details(file: &Transfer) -> impl IntoView + use<> {
                 .map_or_else(|| "—".into(), |place| place.to_string()),
         ),
         ("Attempts", file.attempts.to_string()),
-        ("Next attempt", date(file.next_attempt_at)),
+        (
+            if file.direction == TransferDirection::Upload && file.next_attempt_at.is_some() {
+                "Hold ends"
+            } else {
+                "Next attempt"
+            },
+            if file.direction == TransferDirection::Download
+                && Category::of(file.state) == Category::Failed
+            {
+                "No automatic retry scheduled".to_owned()
+            } else {
+                date(file.next_attempt_at)
+            },
+        ),
         ("Error", file.error.clone().unwrap_or_else(|| "—".into())),
         ("ID", file.id.clone()),
     ];
@@ -892,6 +971,9 @@ fn transfer_details(file: &Transfer) -> impl IntoView + use<> {
                 <Badge variant=variant icon=icon text=file.state.label()/>
                 {file.removed.then(|| view! { <Badge variant="outline" text="Removed"/> })}
             </div>
+            {(file.direction == TransferDirection::Upload && file.next_attempt_at.is_some()).then(|| view! {
+                <p class="text-sm muted">"Repeated failures paused uploads to this user or requests for this file. After the hold ends, the file waits for an available slot."</p>
+            })}
             <dl class="dl">
                 {fields.into_iter().map(|(field, value)| view! {
                     <dt>{field}</dt><dd class="break-all">{value}</dd>

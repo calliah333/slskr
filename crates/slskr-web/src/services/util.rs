@@ -245,12 +245,14 @@ pub fn current_element(event: &web_sys::Event) -> Option<web_sys::Element> {
 /// Runs `task` in `owner` rather than the current (possibly short-lived) owner, cancelled
 /// when `owner` is disposed.
 pub fn spawn_in(
-    owner: leptos::prelude::StoredValue<leptos::prelude::Owner>,
+    owner: leptos::prelude::StoredValue<leptos::reactive::owner::WeakOwner>,
     task: impl Future<Output = ()> + 'static,
 ) {
     use leptos::prelude::WithValue;
     owner.with_value(|owner| {
-        owner.with(|| leptos::task::spawn_local_scoped_with_cancellation(task))
+        if let Some(owner) = owner.upgrade() {
+            owner.with(|| leptos::task::spawn_local_scoped_with_cancellation(task));
+        }
     });
 }
 
@@ -268,6 +270,56 @@ pub fn set_session_item(key: &str, value: &str) {
     if let Some(storage) = session_storage() {
         let _ = storage.set_item(key, value);
     }
+}
+
+/// Restore once after the list has rendered. Track scrolling in memory and only
+/// write on departure, before the next page's scroll events can overwrite it.
+pub fn remember_scroll(key: String, ready: leptos::prelude::Signal<bool>) {
+    use leptos::prelude::*;
+    let saved = session_item(&key)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or_default();
+    let position = StoredValue::new(saved);
+    let active = StoredValue::new(false);
+    Effect::new(move |_| {
+        if ready.get() && !active.get_value() {
+            request_animation_frame(move || {
+                if active.try_get_value() == Some(false) {
+                    if saved > 0.0 {
+                        window().scroll_to_with_x_and_y(0.0, saved);
+                    }
+                    active.set_value(true);
+                }
+            });
+        }
+    });
+    let scroll = window_event_listener(leptos::ev::scroll, move |_| {
+        if active.get_value() {
+            position.set_value(window().scroll_y().unwrap_or_default());
+        }
+    });
+    on_cleanup(move || {
+        scroll.remove();
+        set_session_item(&key, &position.get_value().to_string());
+    });
+}
+
+/// Remember a list's text filter for this browser tab only.
+pub fn session_filter(key: String) -> leptos::prelude::RwSignal<String> {
+    use leptos::prelude::{Effect, RwSignal, With};
+    let text = RwSignal::new(session_item(&key).unwrap_or_default());
+    Effect::new(move |_| {
+        text.with(|value| {
+            if value.is_empty() {
+                if let Some(storage) = session_storage() {
+                    let _ = storage.remove_item(&key);
+                }
+            } else {
+                set_session_item(&key, value);
+            }
+        })
+    });
+    text
 }
 
 /// A value [`stored`] can keep as text.

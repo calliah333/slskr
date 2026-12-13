@@ -39,6 +39,11 @@ pub struct AppContext {
     pub metrics: RwSignal<CurrentMetrics>,
 }
 
+pub fn use_connected() -> Signal<bool> {
+    let state = expect_context::<AppContext>().state;
+    Signal::derive(move || state.with(|state| state.server.state.is_connected()))
+}
+
 /// Lets pages end or re-check the session (e.g. after the web password changed).
 #[derive(Clone, Copy)]
 pub struct SessionControl {
@@ -371,6 +376,7 @@ fn NavLink(path: &'static str, icon: &'static str, label: &'static str) -> impl 
             let pathname = location.pathname.get();
             let search = location.search.get();
             if active.get() {
+                document().set_title(&format!("{label} · slskr"));
                 let relative = pathname.strip_prefix(base.as_str()).unwrap_or(&pathname);
                 let search = if search.is_empty() || search.starts_with('?') {
                     search
@@ -432,6 +438,12 @@ fn Navigation(passthrough: bool, logout: Callback<()>) -> impl IntoView {
                 .with(|current| is_current(current, &base, "/settings"))
         })
     };
+    Effect::new(move |_| {
+        if settings_active.get() {
+            document().set_title("Settings · slskr");
+        }
+    });
+    on_cleanup(|| document().set_title("slskr"));
     let info_href = format!("{base}/system/info");
     let settings_href = format!("{base}/settings");
     view! {
@@ -540,6 +552,9 @@ fn ConnectButton(state: RwSignal<State>) -> impl IntoView {
         });
     });
     let hint = move || {
+        if status.get().2 {
+            return "Connecting to Soulseek".to_owned();
+        }
         let action = if connected.get() {
             "click to disconnect"
         } else {
@@ -549,7 +564,7 @@ fn ConnectButton(state: RwSignal<State>) -> impl IntoView {
     };
     view! {
         <button type="button" class="btn connection" title=hint aria-label=hint
-            disabled=move || pending.get() on:click=move |_| {
+            disabled=move || pending.get() || status.get().2 on:click=move |_| {
                 error.set(None);
                 pending.set(true);
             }>

@@ -1017,7 +1017,8 @@ code:not(.code) {
   .app-header__actions .btn { min-width: 2.75rem; min-height: 2.75rem; }
   .connection-error { overflow-wrap: anywhere; }
   .app-nav-row { margin-top: var(--space-3); }
-  .app-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .app-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-1); }
+  .app-nav .tabs__tab.is-active { color: hsl(var(--primary)); font-weight: 600; }
   .app-nav .tabs__tab {
     flex-direction: column;
     justify-content: center;

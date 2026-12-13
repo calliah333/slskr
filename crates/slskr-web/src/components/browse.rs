@@ -59,6 +59,7 @@ pub fn Browse() -> impl IntoView {
     let query_user = Memo::new(move |_| query.with(|(user, _)| user.clone()));
     // `username` is the browsed user; `input` is the text box, applied only on submit.
     let username = RwSignal::new(String::new());
+    let connected = super::app::use_connected();
     let input = RwSignal::new(query_user.get_untracked());
     let results = RwSignal::new(None::<Arc<Shares>>);
     let info = RwSignal::new(BrowseInfo::default());
@@ -382,8 +383,15 @@ pub fn Browse() -> impl IntoView {
                             on:input=move |event| input.set(event_target_value(&event))/>
                     </div>
                     <Button variant="primary" button_type="submit" icon="folder-open" text="Browse"
-                        loading=loading/>
+                        loading=loading disabled=Signal::derive(move || input.with(|s| s.trim().is_empty()))/>
                 </form>
+                <Show when=move || query_user.with(String::is_empty)>
+                    <p class="muted">{move || if connected.get() {
+                        "Enter a username to explore their shared folders and files."
+                    } else {
+                        "Connect to Soulseek to browse new folders. Recent listings may still be available."
+                    }}</p>
+                </Show>
                 {progress_view}
                 {move || error.get().map(|(name, message)| view! {
                     <Alert variant="danger" title=format!("Could not browse {name}")>

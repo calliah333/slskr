@@ -76,6 +76,32 @@ impl Bound {
     }
 }
 
+/// Focus this page's search field without intercepting typing or dialog shortcuts.
+pub fn use_search_shortcut(selector: &'static str) {
+    let listener = window_event_listener(leptos::ev::keydown, move |event: KeyboardEvent| {
+        if event.key() != "/"
+            || event.default_prevented()
+            || event.ctrl_key()
+            || event.meta_key()
+            || event.alt_key()
+            || event.is_composing()
+            || document().active_element().is_some_and(|el| {
+                el.closest("input,textarea,select,[contenteditable],[role=dialog],[role=menu]")
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        {
+            return;
+        }
+        if document().query_selector(selector).ok().flatten().is_some() {
+            event.prevent_default();
+            focus_soon(selector);
+        }
+    });
+    on_cleanup(move || listener.remove());
+}
+
 /// Focuses the first element matching the CSS `selector` after the DOM has been updated.
 pub fn focus_soon(selector: impl Into<String>) {
     let selector = selector.into();

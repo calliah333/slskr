@@ -149,6 +149,9 @@ changed files.
 ## `[groups]`
 
 Upload queue groups. Privileged users always go first, then lower `priority` numbers.
+At equal priority, each group picks a file by its strategy and the oldest of those
+requests goes first. Each user can occupy one slot. Group speed limits apply across
+the group's uploads and take effect on running transfers when changed.
 Users in no group are in `default`; users sharing too little are in `leechers`. Any other
 `[groups.<name>]` is user-defined. `groups.default.*` and `groups.leechers.*` can be set
 from the environment (`SLSKR_GROUPS_DEFAULT_PRIORITY`, `SLSKR_GROUPS_LEECHERS_SLOTS`);

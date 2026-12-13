@@ -162,44 +162,51 @@ impl UploadQueue {
                 *running_groups.entry(group).or_default() += 1;
                 running_users.insert(user.as_str());
             }
-            let best = self
-                .pending
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    if !p.ready
-                        || running_users.contains(p.username.as_str())
-                        || skip.contains(&p.username)
-                        || p.start.is_closed()
-                    {
-                        return None;
-                    }
-                    let group = groups.of(&p.username);
-                    let options = group_options(cfg, &group);
-                    let (priority, group_slots, fifo) = match &*group {
-                        "blacklisted" => return None,
-                        "privileged" => (0, slots, true),
-                        _ => (
-                            options.priority.max(1),
-                            match options.slots {
-                                0 => slots,
-                                group_slots => group_slots as usize,
-                            },
-                            fifo(options),
-                        ),
-                    };
-                    if running_groups.get(&*group).copied().unwrap_or(0) >= group_slots {
-                        return None;
-                    }
-                    let turn = if fifo {
-                        0
-                    } else {
-                        self.rotation.get(&p.username).copied().unwrap_or(0)
-                    };
-                    Some((priority, group, turn, i))
-                })
-                .min();
-            let Some((_, group, _, i)) = best else { break };
+            // Each group nominates one eligible file using its own strategy.
+            // Break equal priorities by queue order, never by group name.
+            let candidates = self.pending.iter().enumerate().filter_map(|(i, p)| {
+                if !p.ready
+                    || running_users.contains(p.username.as_str())
+                    || skip.contains(&p.username)
+                    || p.start.is_closed()
+                {
+                    return None;
+                }
+                let group = groups.of(&p.username);
+                let options = group_options(cfg, &group);
+                let (priority, group_slots, fifo) = match &*group {
+                    "blacklisted" => return None,
+                    "privileged" => (0, slots, true),
+                    _ => (
+                        options.priority.max(1),
+                        match options.slots {
+                            0 => slots,
+                            group_slots => group_slots as usize,
+                        },
+                        fifo(options),
+                    ),
+                };
+                if running_groups.get(&*group).copied().unwrap_or(0) >= group_slots {
+                    return None;
+                }
+                let turn = if fifo {
+                    0
+                } else {
+                    self.rotation.get(&p.username).copied().unwrap_or(0)
+                };
+                Some((group, (priority, turn, i)))
+            });
+            let mut nominees = HashMap::new();
+            for (group, candidate) in candidates {
+                let best = nominees.entry(group).or_insert(candidate);
+                *best = (*best).min(candidate);
+            }
+            let Some((group, (_, _, i))) = nominees
+                .into_iter()
+                .min_by_key(|(_, (priority, _, index))| (*priority, *index))
+            else {
+                break;
+            };
             let p = self.remove_pending(i);
             if p.start.send(()).is_ok() {
                 self.turn += 1;
@@ -214,6 +221,11 @@ impl UploadQueue {
     /// Whether a held user's delay has passed, so [`Self::dispatch`] should run again.
     pub(super) fn wake_due(&self) -> bool {
         self.wake.is_some_and(|wake| wake <= Instant::now())
+    }
+
+    pub(super) fn slots_used(&self) -> u32 {
+        // Dispatch never admits more than a u32 slot limit.
+        self.running.len() as u32
     }
 
     pub(super) fn group(&self, id: &str) -> Option<&str> {
@@ -559,15 +571,44 @@ mod tests {
         assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 4);
         assert_eq!(queue.position(users, &cfg, "a", "two"), Some(1));
         queue.dispatch(users, &cfg, 1, |_| None);
+        assert_eq!(queue.slots_used(), 1);
         assert!(entries[0].1.try_recv().is_ok());
         assert_eq!(queue.forecast(users, &cfg, 1, "other").1, 3);
         queue.release(&entries[1].0);
+        assert_eq!(queue.slots_used(), 1);
         queue.release(&entries[0].0);
+        assert_eq!(queue.slots_used(), 0);
         cfg.groups.default.strategy = QueueStrategy::RoundRobin;
         assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 1);
         queue.release(&entries[2].0);
         queue.release(&entries[3].0);
         assert_eq!(queue.forecast(users, &cfg, 0, "other").1, 0);
+    }
+
+    #[tokio::test]
+    async fn equal_priorities_use_queue_order_after_each_group_picks_its_candidate() {
+        let config = format!(
+            "{OFFLINE}[groups.zebra]\nmembers = ['first', 'second']\n[groups.alpha]\nmembers = ['third']\nstrategy = 'firstinfirstout'\n"
+        );
+        let (_, app, _dir) = test_service(&config).await;
+        let cfg = app.core.options.get();
+        let mut queue = UploadQueue::default();
+        let mut entries = Vec::new();
+        for (i, user) in ["first", "first", "third", "second", "third"]
+            .into_iter()
+            .enumerate()
+        {
+            let t = new_transfer(TransferDirection::Upload, user, i.to_string(), 1, None);
+            entries.push((t.id.clone(), queue.push(&t)));
+            queue.ready(&t.id);
+        }
+        // First wins over alphabetically earlier alpha. Zebra then nominates
+        // second before first's next file, leaving third's older request ahead.
+        for i in [0, 2, 3, 1, 4] {
+            queue.dispatch(&app.services.users, &cfg, 1, |_| None);
+            assert!(entries[i].1.try_recv().is_ok(), "expected file {i}");
+            queue.release(&entries[i].0);
+        }
     }
 
     #[tokio::test]
@@ -583,6 +624,7 @@ mod tests {
         }
         let hold = |user: &str| (user == "held").then_some(Duration::from_millis(50));
         queue.dispatch(&app.services.users, &cfg, 2, hold);
+        assert_eq!(queue.slots_used(), 1);
         assert!(started[1].try_recv().is_ok());
         assert!(started[0].try_recv().is_err());
         assert!(!queue.wake_due());

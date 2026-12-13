@@ -40,6 +40,7 @@ pub fn Users() -> impl IntoView {
                 .unwrap_or_default()
         })
     });
+    let connected = super::app::use_connected();
     let input = RwSignal::new(username.get_untracked());
     let lookup = RwSignal::new(Lookup::Idle);
     let generation = RwSignal::new(0u64);
@@ -61,7 +62,7 @@ pub fn Users() -> impl IntoView {
         let navigate = navigate.clone();
         move |()| {
             let name = input.get_untracked().trim().to_owned();
-            if name.is_empty() {
+            if name.is_empty() || !connected.get_untracked() {
                 return;
             }
             if name == username.get_untracked() {
@@ -100,7 +101,8 @@ pub fn Users() -> impl IntoView {
                                 prop:value=move || input.get()
                                 on:input=move |event| input.set(event_target_value(&event))/>
                         </div>
-                        <Button variant="primary" button_type="submit" icon="search" text="Look up" loading=loading/>
+                        <Button variant="primary" button_type="submit" icon="search" text="Look up" loading=loading
+                            disabled=Signal::derive(move || !connected.get() || input.with(|s| s.trim().is_empty()))/>
                         <Show when=move || has_user.get()>
                             <Button icon="x" label="Clear" on_click=clear/>
                         </Show>
@@ -124,8 +126,12 @@ pub fn Users() -> impl IntoView {
                     Err(message) => view! { <Alert variant="danger" title="Could not ban user"><p>{message}</p></Alert> }.into_any(),
                 })}
             </Card>
+            <Show when=move || !connected.get()>
+                <p class="muted">"Connect to Soulseek for live profiles. You can still ban a user by name."</p>
+            </Show>
+            <Show when=move || input.with(|s| s.trim() == username.get())>
             {move || match lookup.get() {
-                Lookup::Idle => ().into_any(),
+                Lookup::Idle => view! { <Show when=move || connected.get()><p class="muted">"Enter a username to see their profile and shared file count."</p></Show> }.into_any(),
                 Lookup::Loading(name) => view! {
                     <Card><Loading label=format!("Looking up {name}…") show_label=true/></Card>
                 }.into_any(),
@@ -139,6 +145,7 @@ pub fn Users() -> impl IntoView {
                 }.into_any(),
                 Lookup::Found(profile) => view! { <UserProfile profile=*profile/> }.into_any(),
             }}
+            </Show>
         </div>
     }
 }

@@ -15,7 +15,7 @@ use leptos_router::{
 use slskr_types::search::{Search, SearchRequest, SearchResponse, SearchState};
 
 use crate::{
-    components::{app::AppContext, dashboard::time_ago},
+    components::dashboard::time_ago,
     config,
     services::{
         api,
@@ -76,8 +76,7 @@ fn complete(search: &Search) -> bool {
 
 #[component]
 pub fn Searches() -> impl IntoView {
-    let state = expect_context::<AppContext>().state;
-    let connected = Signal::derive(move || state.with(|state| state.server.state.is_connected()));
+    let connected = super::app::use_connected();
     let params = use_params_map();
     let route = Memo::new(move |_| params.with(|params| params.get("id")));
     let navigate = StoredValue::new_local(use_navigate());
@@ -136,7 +135,11 @@ pub fn Searches() -> impl IntoView {
     // Requests run under this page's owner, not the clicked view's: a `search_deleted`
     // event can dispose the row or detail view before the DELETE answers, which would drop
     // the task and leave `busy` set.
-    let owner = StoredValue::new(Owner::current().expect("Searches renders under an owner"));
+    let owner = StoredValue::new(
+        Owner::current()
+            .expect("Searches renders under an owner")
+            .downgrade(),
+    );
     let create = Callback::new(move |(text, open): (String, bool)| {
         let text = text.trim();
         if text.is_empty() || busy.get_untracked() || !connected.get_untracked() {
@@ -312,6 +315,7 @@ fn SearchBox(
     connected: Signal<bool>,
     create: Callback<(String, bool)>,
 ) -> impl IntoView {
+    crate::ui::form::use_search_shortcut(".search-box input:enabled");
     let blank = Signal::derive(move || query.with(|text| text.trim().is_empty()));
     let blocked = Signal::derive(move || busy.get() || !connected.get() || blank.get());
     let help = RwSignal::new(false);
@@ -321,7 +325,7 @@ fn SearchBox(
                 on:submit=move |event| { event.prevent_default(); create.run((query.get_untracked(), true)); }>
                 <div class="input-icon search-box__field">
                     <Icon name="search" size="lg"/>
-                    <input type="search" class="input" aria-label="Search phrase"
+                    <input type="search" class="input" aria-label="Search phrase" aria-keyshortcuts="/" title="Press / to focus search"
                         data-lpignore="true" autocomplete="off" autofocus
                         disabled=move || busy.get() || !connected.get()
                         placeholder=move || if connected.get() { "Artist, album, track…" } else { "Connect to the server to search" }
@@ -401,7 +405,7 @@ fn SearchHistory(
                         }.into_any()
                     } else {
                         view! {
-                            <EmptyState icon="search" title="No searches yet"/>
+                            <EmptyState icon="search" title="No searches yet" description="Try an artist or album. Add -live to exclude live recordings."/>
                         }.into_any()
                     }
                 } else {
@@ -409,11 +413,9 @@ fn SearchHistory(
                         <div class="table-wrap">
                             <table class="table search-history__table">
                                 <thead><tr>
-                                    <th class="shrink">"State"</th>
                                     <th>"Search"</th>
                                     <th class="num">"Files"</th>
                                     <th class="num hide-sm">"Locked"</th>
-                                    <th class="num hide-sm">"Responses"</th>
                                     <th class="hide-sm">"Started"</th>
                                     <th class="actions"><span class="sr-only">"Actions"</span></th>
                                 </tr></thead>
@@ -427,8 +429,7 @@ fn SearchHistory(
                                             let locked = search.locked_file_count;
                                             view! {
                                                 <tr class="search-row">
-                                                    <td class="shrink">{state_badge(search.state)}</td>
-                                                    <td class="search-row__query"><A href=path attr:class="search-row__link">{search.query}</A></td>
+                                                    <td class="search-row__query"><A href=path attr:class="search-row__link">{search.query}</A>{state_badge(search.state)}</td>
                                                     <td class="num">{search.file_count}</td>
                                                     <td class="num hide-sm">
                                                         {if locked > 0 {
@@ -437,7 +438,6 @@ fn SearchHistory(
                                                             view! { <span class="muted">"0"</span> }.into_any()
                                                         }}
                                                     </td>
-                                                    <td class="num hide-sm">{search.response_count}</td>
                                                     <td class="muted hide-sm">{time_ago(search.started_at)}</td>
                                                     <td class="actions">
                                                         <Button variant="action" class=if done { "is-danger" } else { "" }
@@ -504,35 +504,58 @@ fn SearchDetail(
         });
     });
 
-    // "Found 12 files (plus 3 locked) from 4 users", counting live responses while running.
+    // The header and the filtered list use the same unique peers. Prefer live
+    // updates while running and the saved snapshot once the search finishes.
+    let responses = Memo::new(move |_| {
+        let complete = done.get();
+        let mut rows: BTreeMap<_, _> = saved.with(|saved| {
+            saved
+                .iter()
+                .map(|row| (row.username.clone(), Arc::clone(row)))
+                .collect()
+        });
+        live.with(|live| {
+            if id.with_value(|id| id == &live.id) {
+                for (username, row) in &live.responses {
+                    if complete {
+                        rows.entry(username.clone())
+                            .or_insert_with(|| Arc::clone(row));
+                    } else {
+                        rows.insert(username.clone(), Arc::clone(row));
+                    }
+                }
+            }
+        });
+        rows.into_values().collect::<Vec<_>>()
+    });
     let found = move || {
         search.with(|search| {
             search.as_ref().map(|search| {
-                let (files, locked, users) = id.with_value(|id| {
-                    live.with(|live| {
-                        let responses = live.responses.values().filter(|_| &live.id == id);
-                        responses.fold((0, 0, 0), |(files, locked, users), row| {
-                            (
-                                files + row.files.len(),
-                                locked + row.locked_files.len(),
-                                users + 1,
-                            )
-                        })
+                let (files, locked, users) = responses.with(|rows| {
+                    rows.iter().fold((0, 0, 0), |(files, locked, users), row| {
+                        (
+                            files + row.files.len(),
+                            locked + row.locked_files.len(),
+                            users + 1,
+                        )
                     })
                 });
                 let files = files.max(search.file_count as usize);
                 let locked = locked.max(search.locked_file_count as usize);
-                let users = users.max(search.response_count as usize);
                 let locked = if locked > 0 {
                     format!(" (plus {locked} locked)")
                 } else {
                     String::new()
                 };
-                format!(
-                    "Found {files} {}{locked} from {users} {}",
-                    if files == 1 { "file" } else { "files" },
-                    if users == 1 { "user" } else { "users" }
-                )
+                let noun = if files == 1 { "file" } else { "files" };
+                let mut summary = format!("Found {files} {noun}{locked}");
+                if users > 0 {
+                    summary.push_str(&format!(
+                        " from {users} {}",
+                        if users == 1 { "user" } else { "users" }
+                    ));
+                }
+                summary
             })
         })
     };
@@ -592,7 +615,7 @@ fn SearchDetail(
                 <Alert variant="danger" title="Could not load the results">{error}</Alert>
             })}
             <Show when=move || known_completion.with(Option::is_some)>
-                <results::SearchResults id live saved connected done ready=Signal::derive(move || !fetching.get() && error.with(Option::is_none))/>
+                <results::SearchResults id responses connected done ready=Signal::derive(move || !fetching.get() && error.with(Option::is_none))/>
             </Show>
         </div>
     }

@@ -221,6 +221,14 @@ return a fresh snapshot without a tag. The daemon tracks its own writes to each 
 (downloads and uploads separately), so a change to one list leaves the other's tag valid.
 Stop the daemon before editing its transfer database directly.
 
+### Upload capacity
+
+In `GET /api/metrics` and the live `metrics` event, `upload_slots.used` counts assigned
+slots, including connections being established. Queued and held files do not occupy
+slots. `upload_slots.limit` is the effective global limit, capped at the startup setting.
+Lowering the limit lets existing uploads finish, so usage may temporarily exceed it.
+Group limits and the one-slot-per-user rule can leave slots idle while files wait.
+
 ### Query parameters
 
 `start` and `end` are RFC 3339 timestamps. `direction` is `download` or `upload`;

@@ -30,7 +30,7 @@ use slskr_types::{
     config::{Config, DownloadsConfig, OnConflict},
     events::{DirectoryComplete, EventData, FileComplete},
     realtime::{Event as LiveEvent, Topic},
-    telemetry::{CompletedMetrics, CurrentMetrics},
+    telemetry::{CompletedMetrics, CurrentMetrics, UploadSlots},
     transfers::{
         Batch, DownloadFile, EnqueueFailure, EnqueuedDownloads, Transfer, TransferDirection,
         TransferState, TransferStateCount,
@@ -102,9 +102,8 @@ struct Active {
     endpoint: Option<SocketAddr>,
     stored: bool,
     user_cancelled: bool,
-    /// `transfer.next_attempt_at` is the end of a hold on the whole user (see
-    /// [`Runtime::show_user_holds`]).
-    user_held: bool,
+    /// File-specific delay, independent of a hold on all uploads to the peer.
+    file_hold: Option<Timestamp>,
     /// Cancelled because the peer refused other files as no longer wanted.
     dropped: bool,
     /// A change other than byte progress waits to be persisted (on the next flush).
@@ -120,6 +119,14 @@ struct Active {
 }
 
 impl Active {
+    fn show_hold(&mut self, user_hold: Option<Timestamp>) {
+        let until = self.file_hold.max(user_hold);
+        if self.transfer.next_attempt_at != until {
+            self.transfer.next_attempt_at = until;
+            self.touch();
+        }
+    }
+
     /// Records a change that is persisted and published on the next flush.
     fn touch(&mut self) {
         self.dirty = true;
@@ -200,22 +207,7 @@ impl Runtime {
                     until
                 }
             };
-            match until {
-                Some(until)
-                    if t.next_attempt_at.is_none_or(|at| at < until)
-                        || entry.user_held && t.next_attempt_at != Some(until) =>
-                {
-                    entry.transfer.next_attempt_at = Some(until);
-                    entry.user_held = true;
-                    entry.touch();
-                }
-                None if entry.user_held => {
-                    entry.transfer.next_attempt_at = None;
-                    entry.user_held = false;
-                    entry.touch();
-                }
-                _ => {}
-            }
+            entry.show_hold(until);
         }
     }
 
@@ -261,7 +253,7 @@ impl Runtime {
                 stored,
                 done: CancellationToken::new(),
                 user_cancelled: false,
-                user_held: false,
+                file_hold: None,
                 dropped: false,
                 dirty: false,
                 progress: false,
@@ -536,8 +528,15 @@ impl TransferService {
     }
 
     pub fn metrics(&self) -> CurrentMetrics {
+        let limit = self.upload_slots(&self.0.core.options.get());
         let runtime = self.runtime();
-        let mut metrics = CurrentMetrics::default();
+        let mut metrics = CurrentMetrics {
+            upload_slots: UploadSlots {
+                used: runtime.uploads.slots_used(),
+                limit,
+            },
+            ..Default::default()
+        };
         let mut in_progress = [HashSet::new(), HashSet::new()];
         let mut queued = [HashSet::new(), HashSet::new()];
         for entry in runtime.active.values() {
@@ -619,6 +618,9 @@ impl TransferService {
                 runtime.insert(transfer.clone(), cancel.clone(), None, true);
                 upload_jobs.push((transfer, cancel, slot));
             }
+            // Schedule the wake-up for restored user holds even before login.
+            let cfg = self.0.core.options.get();
+            runtime.dispatch_uploads(&self.0.users, &cfg, self.upload_slots(&cfg));
         }
         if !upload_jobs.is_empty() {
             tracing::info!(
@@ -650,6 +652,8 @@ impl TransferService {
         slot: oneshot::Receiver<()>,
     ) {
         let result = async {
+            // Restored file delays run even while we wait for a new session.
+            self.hold_failing_upload(&t, &cancel).await;
             self.wait_for_login(&cancel).await?;
             let source = self.shared_source(&t, &cancel).await?;
             self.upload(&t, source, cancel, slot).await
@@ -807,10 +811,10 @@ impl TransferService {
             let Some(delay) = runtime.backoff.delay(&t.username, &t.filename) else {
                 return;
             };
+            let user_hold = runtime.backoff.user_held_until(&t.username);
             if let Some(entry) = runtime.active.get_mut(&t.id) {
-                entry.transfer.next_attempt_at = Timestamp::now().checked_add(delay).ok();
-                entry.user_held = false;
-                entry.touch();
+                entry.file_hold = Timestamp::now().checked_add(delay).ok();
+                entry.show_hold(user_hold);
             }
             delay
         };
@@ -823,11 +827,24 @@ impl TransferService {
             _ = tokio::time::sleep(delay) => {}
         }
         crate::profiling::UPLOADS_HOLDING.add(-1);
-        if let Some(entry) = self.runtime().active.get_mut(&t.id) {
-            entry.transfer.next_attempt_at = None;
-            entry.user_held = false;
-            entry.touch();
+        let mut runtime = self.runtime();
+        let user_hold = runtime.backoff.user_held_until(&t.username);
+        if let Some(entry) = runtime.active.get_mut(&t.id) {
+            entry.file_hold = None;
+            entry.show_hold(user_hold);
         }
+    }
+
+    fn upload_grant(&self, id: &str, bytes: usize) -> (usize, tokio::time::Instant) {
+        let cfg = self.0.core.options.get();
+        if !queue::has_group_speed_limit(&cfg) {
+            return (bytes, tokio::time::Instant::now());
+        }
+        let mut runtime = self.runtime();
+        let Runtime {
+            uploads, bandwidth, ..
+        } = &mut *runtime;
+        bandwidth.grant(&cfg, uploads.group(id), bytes)
     }
 
     async fn upload(
@@ -879,28 +896,18 @@ impl TransferService {
                     .map_err(|_| Error::Cancelled)
             })
         }));
-        if queue::has_group_speed_limit(&self.0.core.options.get()) {
-            let service = self.clone();
-            let id = t.id.clone();
-            options.governor = Some(Arc::new(move |_, bytes| {
-                let cfg = service.0.core.options.get();
-                let (granted, ready) = {
-                    let mut runtime = service.runtime();
-                    let Runtime {
-                        ref uploads,
-                        ref mut bandwidth,
-                        ..
-                    } = *runtime;
-                    bandwidth.grant(&cfg, uploads.group(&id), bytes)
-                };
-                Box::pin(async move {
-                    if ready > tokio::time::Instant::now() {
-                        tokio::time::sleep_until(ready).await;
-                    }
-                    granted
-                })
-            }));
-        }
+        // A limit may be enabled while this file is waiting or already sending.
+        let service = self.clone();
+        let id = t.id.clone();
+        options.governor = Some(Arc::new(move |_, bytes| {
+            let (granted, ready) = service.upload_grant(&id, bytes);
+            Box::pin(async move {
+                if ready > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(ready).await;
+                }
+                granted
+            })
+        }));
         // Cancelling tells the peer the upload was denied, after which it gives up on the
         // file. A daemon shutdown instead ends uploads by disconnecting, which tells the
         // peer nothing, so it still wants the file when the upload is requeued at startup.
@@ -1847,6 +1854,89 @@ mod tests {
         runtime.remove(&second_id);
         assert!(!runtime.has(TransferDirection::Upload, "peer", file));
         assert!(runtime.files[direction_index(TransferDirection::Upload)].is_empty());
+    }
+
+    #[tokio::test]
+    async fn running_upload_picks_up_the_first_group_limit_and_its_removal() {
+        let (service, app, _dir) = test_service(OFFLINE).await;
+        let t = upload("track");
+        {
+            let mut runtime = service.runtime();
+            let mut slot = runtime.uploads.push(&t);
+            runtime.uploads.ready(&t.id);
+            runtime.dispatch_uploads(&app.services.users, &service.0.core.options.get(), 1);
+            slot.try_recv().unwrap();
+        }
+        assert_eq!(service.upload_grant(&t.id, 8192).0, 8192);
+        for (limit, expected) in [(10, 1024), (20, 2048), (0, 8192)] {
+            service
+                .0
+                .core
+                .options
+                .patch(serde_json::json!({"groups":{"default":{"speed_limit":limit}}}))
+                .await
+                .unwrap();
+            assert_eq!(service.upload_grant(&t.id, 8192).0, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovered_upload_waits_out_its_file_hold_without_using_a_slot() {
+        let (service, _app, _dir) = test_service(OFFLINE).await;
+        let t = upload("track");
+        let id = t.id.clone();
+        let cancel = CancellationToken::new();
+        let slot = {
+            let mut runtime = service.runtime();
+            let mut failed = t.clone();
+            failed.state = TransferState::Errored;
+            for _ in 0..2 {
+                runtime.backoff.record(&failed, 0, false, false, false);
+            }
+            let slot = runtime.uploads.push(&t);
+            runtime.insert(t.clone(), cancel.clone(), None, true);
+            slot
+        };
+        let recovery = service.resume_upload(t, cancel.clone(), slot);
+        tokio::pin!(recovery);
+        assert!(futures::poll!(&mut recovery).is_pending());
+        assert!(
+            service.runtime().active[&id]
+                .transfer
+                .next_attempt_at
+                .is_some()
+        );
+        let metrics = service.metrics();
+        assert_eq!(metrics.upload_slots.used, 0);
+        assert_eq!(metrics.uploads.queued.files, 1);
+        cancel.cancel();
+        recovery.await;
+    }
+
+    #[test]
+    fn overlapping_upload_holds_keep_the_later_deadline_until_both_clear() {
+        let mut runtime = Runtime::default();
+        let t = upload("track");
+        let id = t.id.clone();
+        runtime.insert(t, CancellationToken::new(), None, true);
+        let entry = runtime.active.get_mut(&id).unwrap();
+        let early = Timestamp::now();
+        let late = early
+            .checked_add(std::time::Duration::from_secs(60))
+            .unwrap();
+        entry.file_hold = Some(early);
+        entry.show_hold(Some(late));
+        assert_eq!(entry.transfer.next_attempt_at, Some(late));
+        entry.show_hold(None);
+        assert_eq!(entry.transfer.next_attempt_at, Some(early));
+        entry.file_hold = Some(late);
+        entry.show_hold(Some(early));
+        assert_eq!(entry.transfer.next_attempt_at, Some(late));
+        entry.file_hold = None;
+        entry.show_hold(Some(early));
+        assert_eq!(entry.transfer.next_attempt_at, Some(early));
+        entry.show_hold(None);
+        assert_eq!(entry.transfer.next_attempt_at, None);
     }
 
     #[test]

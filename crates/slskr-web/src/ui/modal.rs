@@ -8,6 +8,40 @@ use wasm_bindgen::JsCast;
 
 use super::icon::Icon;
 
+// Re-evaluate on Tab because dialog controls can appear or become disabled while open.
+fn trap_tab(modal: &web_sys::HtmlElement, event: &KeyboardEvent) {
+    let Ok(nodes) = modal.query_selector_all(
+        "a[href],button,input,select,textarea,[tabindex],[contenteditable=true]",
+    ) else {
+        return;
+    };
+    let mut controls = (0..nodes.length())
+        .filter_map(|i| nodes.item(i)?.dyn_into::<web_sys::HtmlElement>().ok())
+        .filter(|el| {
+            el.tab_index() >= 0 && !el.matches(":disabled").unwrap_or(true) && el.offset_width() > 0
+        });
+    let Some(first) = controls.next() else {
+        event.prevent_default();
+        let _ = modal.focus();
+        return;
+    };
+    let last = controls.next_back().unwrap_or_else(|| first.clone());
+    let Some(active) = document().active_element() else {
+        return;
+    };
+    let target = if event.shift_key()
+        && (active.is_same_node(Some(&first)) || active.is_same_node(Some(modal)))
+    {
+        last
+    } else if !event.shift_key() && active.is_same_node(Some(&last)) {
+        first
+    } else {
+        return;
+    };
+    event.prevent_default();
+    let _ = target.focus();
+}
+
 /// A footer button that runs its callback and then closes the modal.
 #[derive(Clone, Debug, Default)]
 pub struct ModalAction {
@@ -92,14 +126,26 @@ pub fn Modal(
         if let Some(body) = document().body() {
             let _ = body.class_list().add_1("modal-open");
         }
-        let escape = window_event_listener(leptos::ev::keydown, move |ev: KeyboardEvent| {
-            if ev.key() == "Escape" {
+        let keyboard = window_event_listener(leptos::ev::keydown, move |ev: KeyboardEvent| {
+            let Some(modal) = modal_ref.try_get_untracked().flatten() else {
+                return;
+            };
+            if ev.default_prevented()
+                || !document()
+                    .active_element()
+                    .is_some_and(|el| modal.contains(Some(&el)))
+            {
+                return;
+            }
+            if ev.key() == "Tab" {
+                trap_tab(&modal, &ev);
+            } else if ev.key() == "Escape" {
                 close();
             }
         });
         let previous_focus = StoredValue::new_local(previous_focus);
         on_cleanup(move || {
-            escape.remove();
+            keyboard.remove();
             if let Some(body) = document().body() {
                 let _ = body.class_list().remove_1("modal-open");
             }

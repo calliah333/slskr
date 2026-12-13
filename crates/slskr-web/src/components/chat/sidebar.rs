@@ -86,9 +86,9 @@ pub(crate) fn BufferList(
     view! {
         <aside class="messenger__sidebar buffers" aria-label="Buffers">
             <h1 class="sr-only">{title}</h1>
-            {section("rooms", "Rooms", "Join room", "room-join-button", "No rooms joined",
+            {section("rooms", "Rooms", "Join room", "room-join-button", "Join a room",
                 rooms_loaded, Signal::derive(move || rooms.with(Vec::is_empty)), on_join, room_list)}
-            {section("queries", "Messages", "New message", "chat-new-button", "No conversations",
+            {section("queries", "Messages", "New message", "chat-new-button", "Start a conversation",
                 queries_loaded, Signal::derive(move || queries.with(Vec::is_empty)), on_new, query_list)}
         </aside>
     }
@@ -122,7 +122,7 @@ fn section<V: IntoView + 'static>(
             <Show when=move || loaded.get() fallback=|| view! { <p class="buffers__empty">"Loading\u{2026}"</p> }>
                 <Show when=move || !is_empty.get() fallback=move || view! {
                     <button type="button" class="buffers__empty buffers__empty--action" on:click=move |_| on_add.run(())>
-                        {empty}
+                        <Icon name="plus" size="sm"/>{empty}
                     </button>
                 }>
                     {list.with_value(|list| list())}

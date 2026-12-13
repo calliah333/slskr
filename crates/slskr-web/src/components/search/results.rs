@@ -28,8 +28,6 @@ use crate::{
     },
 };
 
-use super::LiveResponses;
-
 /// Folder cards shown per "Show more".
 const PAGE_SIZE: usize = 10;
 /// Local storage key: whether result folders start collapsed.
@@ -301,13 +299,13 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 #[component]
 pub(super) fn SearchResults(
     id: StoredValue<String>,
-    live: RwSignal<LiveResponses>,
-    saved: RwSignal<Vec<Arc<SearchResponse>>>,
+    responses: Memo<Vec<Arc<SearchResponse>>>,
     connected: Signal<bool>,
     done: Memo<bool>,
     ready: Signal<bool>,
 ) -> impl IntoView {
-    let text = RwSignal::new(String::new());
+    crate::ui::form::use_search_shortcut("#search-result-filter");
+    let text = util::session_filter(id.with_value(|id| format!("slskr.search-filter.{id}")));
     let filter = Memo::new(move |_| text.with(|text| Filter::parse(text)));
     // Remembered: a new search starts with the options and folders as last chosen.
     let hide_locked = util::stored("slskr-search-hide-locked", true);
@@ -315,7 +313,43 @@ pub(super) fn SearchResults(
     let collapsed = util::stored(COLLAPSED_KEY, false);
     let sort_by_queue = util::stored("slskr-search-sort-by-queue", false);
     let hidden = RwSignal::new(BTreeSet::<String>::new());
-    let limit = RwSignal::new(PAGE_SIZE);
+    let limit_key = id.with_value(|id| format!("slskr.search-limit.{id}"));
+    let limit = RwSignal::new(
+        util::session_item(&limit_key)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(PAGE_SIZE)
+            .max(PAGE_SIZE),
+    );
+    Effect::new(move |_| util::set_session_item(&limit_key, &limit.get().to_string()));
+    util::remember_scroll(
+        id.with_value(|id| format!("slskr.search-scroll.{id}")),
+        ready,
+    );
+
+    // Keep the displayed files and their indices stable once the user starts
+    // interacting. Live batches continue to update the search totals.
+    let held = RwSignal::new(None::<Vec<Arc<SearchResponse>>>);
+    let hold = move || {
+        if !done.get_untracked() && held.with_untracked(Option::is_none) {
+            held.set(Some(responses.get_untracked()));
+        }
+    };
+    let pending = Memo::new(move |_| {
+        held.with(|snapshot| {
+            snapshot
+                .as_ref()
+                .is_some_and(|snapshot| responses.with(|latest| latest != snapshot))
+        })
+    });
+    let displayed = Memo::new(move |_| held.get().unwrap_or_else(|| responses.get()));
+    let updates = move || {
+        view! {
+            <Show when=move || pending.get()>
+                <Button size="sm" icon="refresh-cw" text="Show updates"
+                    on_click=Callback::new(move |_| held.set(None))/>
+            </Show>
+        }
+    };
     // Folder cards per response, kept while the response, the filter and `hide_locked` stay
     // the same: a live batch then only groups the responses it added or replaced.
     let grouped = StoredValue::new(FolderCache::default());
@@ -324,49 +358,33 @@ pub(super) fn SearchResults(
         let hide_locked = hide_locked.get();
         let free_only = free_only.get();
         let by_queue = sort_by_queue.get();
-        let complete = done.get();
-        saved.with(|saved| {
-            live.with(|live| {
-                hidden.with(|hidden| {
-                    filter.with(|filter| {
-                        let mut responses: BTreeMap<&str, &Arc<SearchResponse>> = saved
-                            .iter()
-                            .map(|row| (row.username.as_str(), row))
-                            .collect();
-                        if id.with_value(|id| id == &live.id) {
-                            for (username, row) in &live.responses {
-                                if complete {
-                                    responses.entry(username).or_insert(row);
-                                } else {
-                                    responses.insert(username, row);
-                                }
+        displayed.with(|responses| {
+            hidden.with(|hidden| {
+                filter.with(|filter| {
+                    let count = responses.len();
+                    let mut users = 0;
+                    let mut cards = Vec::new();
+                    grouped.update_value(|cache| {
+                        let mut previous = cache.begin(filter, hide_locked);
+                        for row in responses.iter().filter(|row| {
+                            !hidden.contains(&row.username)
+                                && (!free_only || row.has_free_upload_slot)
+                        }) {
+                            let found = cache.folders(&mut previous, row, filter, hide_locked);
+                            if !found.is_empty() {
+                                users += 1;
                             }
+                            cards.extend(found.iter().cloned());
                         }
-                        let count = responses.len();
-                        let mut users = 0;
-                        let mut cards = Vec::new();
-                        grouped.update_value(|cache| {
-                            let mut previous = cache.begin(filter, hide_locked);
-                            for row in responses.into_values().filter(|row| {
-                                !hidden.contains(&row.username)
-                                    && (!free_only || row.has_free_upload_slot)
-                            }) {
-                                let found = cache.folders(&mut previous, row, filter, hide_locked);
-                                if !found.is_empty() {
-                                    users += 1;
-                                }
-                                cards.extend(found.iter().cloned());
-                            }
-                        });
-                        // Cards come by user, then folder: a stable sort keeps that order
-                        // among equals.
-                        if by_queue {
-                            cards.sort_by_key(|card| card.queue);
-                        } else {
-                            cards.sort_by_key(|card| Reverse(card.speed));
-                        }
-                        (count, users, cards)
-                    })
+                    });
+                    // Cards come by user, then folder: a stable sort keeps that order
+                    // among equals.
+                    if by_queue {
+                        cards.sort_by_key(|card| card.queue);
+                    } else {
+                        cards.sort_by_key(|card| Reverse(card.speed));
+                    }
+                    (count, users, cards)
                 })
             })
         })
@@ -414,14 +432,20 @@ pub(super) fn SearchResults(
     });
     let clear_filters = move || {
         text.set(String::new());
+        free_only.set(false);
+        hide_locked.set(false);
         hidden.update(BTreeSet::clear);
     };
     let shown = move || {
         results.with(|(_, users, cards)| {
             let shown = cards.len().min(limit.get());
             format!(
-                "Showing {shown} of {} from {}",
-                plural(cards.len(), "folder", "folders"),
+                "{} from {}",
+                if shown == cards.len() {
+                    plural(shown, "folder", "folders")
+                } else {
+                    format!("Showing {shown} of {} folders", cards.len())
+                },
                 plural(*users, "user", "users")
             )
         })
@@ -441,7 +465,13 @@ pub(super) fn SearchResults(
                             <div class="input-icon">
                                 <Icon name="list-filter"/>
                                 <input id="search-result-filter" class="input" type="search" autocomplete="off"
-                                    aria-label="Filter results"
+                                    aria-label="Filter results" aria-keyshortcuts="/" title="Press / to filter results"
+                                    on:keydown=move |event| {
+                                        if event.key() == "ArrowDown" && !event.is_composing() {
+                                            event.prevent_default();
+                                            crate::ui::form::focus_soon(".results-list .file-row[tabindex='0']");
+                                        }
+                                    }
                                     placeholder="Filter, e.g. flac -live minbitrate:320"
                                     prop:value=text on:input=move |event| text.set(event_target_value(&event))/>
                             </div>
@@ -473,7 +503,7 @@ pub(super) fn SearchResults(
                         <select id="search-result-sort" class="select select--auto results-sort"
                             on:change=move |event| sort_by_queue.set(event_target_value(&event) == "queue")>
                             <option value="speed">"Fastest upload speed"</option>
-                            <option value="queue">"Shortest queue"</option>
+                            <option value="queue" selected=move || sort_by_queue.get()>"Shortest queue"</option>
                         </select>
                     </div>
                     <div class="results-toolbar__row results-toolbar__toggles">
@@ -483,32 +513,37 @@ pub(super) fn SearchResults(
                             icon=Signal::derive(move || if collapsed.get() { "chevron-down".to_owned() } else { "chevron-up".to_owned() })
                             text=Signal::derive(move || if collapsed.get() { "Expand all".to_owned() } else { "Collapse all".to_owned() })
                             on_click=Callback::new(move |_| collapsed.update(|value| *value = !*value))/>
-                        <span class="results-toolbar__count muted text-sm" role="status">{shown}</span>
+                        <div class="results-toolbar__count muted text-sm" role="status">
+                            <Show when=move || !pending.get() fallback=updates>{shown}</Show>
+                        </div>
                         <Show when=move || hidden.with(|hidden| !hidden.is_empty())>
                             <Button size="sm" variant="ghost" icon="eye" text="Restore hidden users"
                                 on_click=Callback::new(move |_| hidden.update(BTreeSet::clear))/>
                         </Show>
                     </div>
                     <p class="muted text-xs results-toolbar__hint hide-sm">
-                        "Click a file to select it; "<kbd class="kbd">"Ctrl"</kbd>" or "<kbd class="kbd">"Shift"</kbd>
+                        <kbd class="kbd">"/"</kbd>" filters results. "<kbd class="kbd">"↓"</kbd>" moves to files. "
+                        "Click a file to select it. "<kbd class="kbd">"Ctrl"</kbd>" or "<kbd class="kbd">"Shift"</kbd>
                         "+click to select more. Double-click downloads one file, "<kbd class="kbd">"Enter"</kbd>
                         " the selection. Right-click for more actions."
                     </p>
                 </div>
             </section>
-            <div class="results-list">
+            <div class="results-list" on:pointerenter=move |_| hold() on:focusin=move |_| hold()
+                on:pointerdown=move |_| hold()>
                 <For each=move || visible_cards.with(|(keys, _)| keys.clone())
                     key=String::clone children=move |key: String| {
                         let row = Memo::new(move |_| visible_cards.with(|(_, cards)| cards.get(&key).cloned()));
                         view! { <FolderCard row connected collapsed hide/> }
                     }/>
             </div>
+            {updates()}
             {move || results.with(|(count, users, cards)| {
                 let remaining = cards.len().saturating_sub(limit.get());
                 let filtered = count - users;
                 let hidden_note = (filtered != 0).then(|| format!(
                     "{filtered} {} hidden by filters",
-                    if filtered == 1 { "result" } else { "results" }
+                    if filtered == 1 { "user" } else { "users" }
                 ));
                 if remaining != 0 {
                     let next = remaining.min(PAGE_SIZE);
@@ -660,7 +695,11 @@ fn FolderCard(
 
     // A dropdown closes as soon as its item is clicked. Keep requests scoped to the
     // card so they can complete after the menu or file list is removed.
-    let card_owner = StoredValue::new(Owner::current().expect("the folder card has an owner"));
+    let card_owner = StoredValue::new(
+        Owner::current()
+            .expect("the folder card has an owner")
+            .downgrade(),
+    );
     let enqueue = move |requests: Vec<DownloadFile>, what: String| {
         if pending.get_untracked() || !connected.get_untracked() || requests.is_empty() {
             return;
