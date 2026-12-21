@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
@@ -113,6 +114,26 @@ impl UploadQueue {
             cancel,
             ready: false,
         });
+        receiver
+    }
+
+    /// Makes an upload wait for [`Self::ready`] again, once the session it waited or ran in
+    /// has ended. It keeps its place; one that had a slot goes to the front.
+    pub(super) fn requeue(
+        &mut self,
+        transfer: &Transfer,
+        cancel: CancellationToken,
+    ) -> oneshot::Receiver<()> {
+        if let Some(p) = self.pending.iter_mut().find(|p| p.id == transfer.id) {
+            let (start, receiver) = oneshot::channel();
+            p.start = start;
+            p.ready = false;
+            return receiver;
+        }
+        self.running.remove(&transfer.id);
+        self.rotation.remove(&transfer.username);
+        let receiver = self.push(transfer, cancel);
+        self.pending.rotate_right(1);
         receiver
     }
 
@@ -260,9 +281,25 @@ impl UploadQueue {
         }
     }
 
+    fn file_held(&self, p: &Pending) -> bool {
+        self.waiting
+            .get(&p.username)
+            .is_some_and(|waiting| waiting.file_holds.contains(&p.id))
+    }
+
     /// Whether a held user's delay has passed, so [`Self::dispatch`] should run again.
     pub(super) fn wake_due(&self) -> bool {
         self.wake.is_some_and(|wake| wake <= Instant::now())
+    }
+
+    /// The users with waiting files.
+    pub(super) fn users(&self) -> impl Iterator<Item = &str> {
+        self.waiting.keys().map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn ready_files(&self) -> usize {
+        self.pending.iter().filter(|p| p.ready).count()
     }
 
     pub(super) fn slots_used(&self) -> u32 {
@@ -291,35 +328,55 @@ impl UploadQueue {
         let settings = group_options(cfg, &group);
         // A paused file keeps its nominal place. For a ready file, omit
         // requests the scheduler would skip until their holds expire.
-        let paused = held(&self.pending[target].id);
-        let eligible = |p: &Pending| paused || !held(&p.id);
+        let paused = held(username) || self.file_held(&self.pending[target]);
+        let eligible = |p: &Pending| paused || !self.file_held(p);
         let position = if &*group == "privileged" || fifo(settings) {
+            // Look each user up once.
+            let mut counted = HashMap::<&str, bool>::new();
             self.pending[..target]
                 .iter()
-                .filter(|p| eligible(p) && groups.of(&p.username) == group)
+                .filter(|p| {
+                    *counted.entry(&p.username).or_insert_with(|| {
+                        groups.of(&p.username) == group && (paused || !held(&p.username))
+                    }) && eligible(p)
+                })
                 .count()
         } else {
             // In each round, users go in order of last turn, breaking ties
             // by first request. Count full rounds plus those ahead in this one.
-            let mut requests = HashMap::with_capacity(self.waiting.len());
-            let mut round = 0;
-            for (i, p) in self.pending.iter().enumerate() {
-                if !eligible(p) {
-                    continue;
-                }
-                let (_, count) = requests.entry(p.username.as_str()).or_insert((i, 0usize));
-                *count += 1;
-                if i < target && p.username == username {
-                    round += 1;
-                }
-            }
-            let target_order = (self.turn_of(username), requests[username].0);
-            requests
-                .into_iter()
+            let own = |p: &&Pending| p.username == username && eligible(p);
+            let round = self.pending[..target].iter().filter(own).count();
+            let turn = self.turn_of(username);
+            let mut requested_before = None::<HashSet<&str>>;
+            self.waiting
+                .iter()
                 .filter(|(user, _)| groups.of(user) == group)
-                .map(|(user, (first, count))| {
-                    let ahead = (self.turn_of(user), first) < target_order;
-                    count.min(round + usize::from(ahead))
+                .map(|(user, waiting)| {
+                    let files = if paused {
+                        waiting.files
+                    } else if held(user) {
+                        0
+                    } else {
+                        waiting.files - waiting.file_holds.len()
+                    };
+                    if files <= round {
+                        return files;
+                    }
+                    let ahead = match self.turn_of(user).cmp(&turn) {
+                        Ordering::Less => true,
+                        Ordering::Greater => false,
+                        Ordering::Equal => requested_before
+                            .get_or_insert_with(|| {
+                                self.pending
+                                    .iter()
+                                    .take_while(|p| !own(p))
+                                    .filter(|p| eligible(p))
+                                    .map(|p| p.username.as_str())
+                                    .collect()
+                            })
+                            .contains(user.as_str()),
+                    };
+                    round + usize::from(ahead)
                 })
                 .sum::<usize>()
         };
@@ -847,15 +904,21 @@ mod tests {
         let mut entries = Vec::new();
         for (user, name) in [("a", "one"), ("b", "two"), ("a", "three"), ("b", "four")] {
             let t = new_transfer(TransferDirection::Upload, user, name.into(), 1, None);
-            entries.push((t.id.clone(), queue.push(&t, CancellationToken::new())));
+            let slot = queue.push(&t, CancellationToken::new());
+            entries.push((t, slot));
         }
-        let held = |id: &str| id == entries[0].0 || id == entries[1].0;
-        for strategy in [QueueStrategy::RoundRobin, QueueStrategy::FirstInFirstOut] {
+        for (strategy, held, expected) in [
+            (QueueStrategy::RoundRobin, true, [1, 0, 1]),
+            (QueueStrategy::RoundRobin, false, [1, 2, 3]),
+            (QueueStrategy::FirstInFirstOut, true, [1, 0, 1]),
+            (QueueStrategy::FirstInFirstOut, false, [1, 2, 3]),
+        ] {
             cfg.groups.default.strategy = strategy;
-            assert_eq!(queue.position(users, &cfg, "b", "two", held), Some(1));
-            assert_eq!(queue.position(users, &cfg, "a", "three", held), Some(0));
-            assert_eq!(queue.position(users, &cfg, "b", "four", held), Some(1));
-            assert_eq!(queue.position(users, &cfg, "b", "four", |_| false), Some(3));
+            queue.file_hold(&entries[0].0, held);
+            queue.file_hold(&entries[1].0, held);
+            let positions = [("b", "two"), ("a", "three"), ("b", "four")]
+                .map(|(user, name)| queue.position(users, &cfg, user, name, |_| false).unwrap());
+            assert_eq!(positions, expected);
         }
     }
 
@@ -881,5 +944,91 @@ mod tests {
         queue.dispatch(&app.services.users, &cfg, 2, |_| None);
         assert!(started[0].try_recv().is_ok());
         assert!(!queue.wake_due());
+    }
+
+    /// A peer is told the place in which the scheduler then starts the file.
+    #[tokio::test]
+    async fn positions_are_the_order_uploads_start_in() {
+        use rand::{Rng, SeedableRng};
+        let (_, app, _dir) = test_service(OFFLINE).await;
+        let users = &app.services.users;
+        let mut cfg = Config::default();
+        let held = |user: &str| user == "user 0";
+        let rng = &mut rand::rngs::StdRng::seed_from_u64(1);
+        for round in 0..200 {
+            cfg.groups.default.strategy = if round % 2 == 0 {
+                QueueStrategy::RoundRobin
+            } else {
+                QueueStrategy::FirstInFirstOut
+            };
+            let mut queue = UploadQueue::default();
+            let mut files = Vec::new();
+            let peers = rng.random_range(1..8);
+            for i in 0..30 {
+                let user = format!("user {}", rng.random_range(0..peers));
+                let t = new_transfer(TransferDirection::Upload, &user, i.to_string(), 1, None);
+                let slot = queue.push(&t, CancellationToken::new());
+                if rng.random_range(0..4) == 0 {
+                    queue.file_hold(&t, true);
+                } else {
+                    queue.ready(&t.id);
+                }
+                files.push((t, slot));
+            }
+            let start = |queue: &mut UploadQueue| {
+                queue.dispatch(users, &cfg, 1, |user| {
+                    held(user).then_some(Duration::from_secs(60))
+                });
+                let id = queue.running.keys().next().cloned()?;
+                queue.release(&id);
+                Some(id)
+            };
+            // Users have had different numbers of turns.
+            for _ in 0..rng.random_range(0..10) {
+                start(&mut queue);
+            }
+            let positions = files
+                .iter()
+                .filter_map(|(t, _)| {
+                    let position = queue.position(users, &cfg, &t.username, &t.filename, held)?;
+                    Some((t.id.clone(), position))
+                })
+                .collect::<HashMap<_, _>>();
+            for place in 0.. {
+                let Some(id) = start(&mut queue) else { break };
+                assert_eq!(positions[&id], place);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requeued_uploads_keep_their_place_and_wait_to_be_ready() {
+        let (_, app, _dir) = test_service(OFFLINE).await;
+        let users = &app.services.users;
+        let cfg = Config::default();
+        let mut queue = UploadQueue::default();
+        let mut entries = ["a", "b", "c"].map(|user| {
+            let t = new_transfer(TransferDirection::Upload, user, "file".into(), 1, None);
+            let slot = queue.push(&t, CancellationToken::new());
+            queue.ready(&t.id);
+            (t, slot)
+        });
+        queue.dispatch(users, &cfg, 1, |_| None);
+        entries[0].1.try_recv().unwrap();
+        for i in [2, 0, 1] {
+            entries[i].1 = queue.requeue(&entries[i].0, CancellationToken::new());
+        }
+        queue.dispatch(users, &cfg, 3, |_| None);
+        assert_eq!(queue.slots_used(), 0);
+        for (t, slot) in &mut entries {
+            queue.ready(&t.id);
+            assert!(slot.try_recv().is_err());
+        }
+        for (t, slot) in &mut entries {
+            queue.dispatch(users, &cfg, 1, |_| None);
+            slot.try_recv().unwrap();
+            queue.release(&t.id);
+        }
+        assert!(queue.waiting.is_empty() && queue.rotation.is_empty());
     }
 }

@@ -92,6 +92,8 @@ struct Runtime {
     history: UploadHistory,
     bandwidth: Bandwidth,
     backoff: backoff::UploadBackoff,
+    /// The user holds that queued uploads show now (see [`Self::show_user_holds`]).
+    shown_holds: HashMap<String, Timestamp>,
     completed: [CompletedMetrics; 2],
 }
 
@@ -211,24 +213,28 @@ impl Runtime {
     /// [`TransferService::hold_failing_upload`]) is left alone unless the user's is later.
     fn show_user_holds(&mut self) {
         let Runtime {
-            active, backoff, ..
+            active,
+            backoff,
+            uploads,
+            shown_holds,
+            ..
         } = self;
-        let mut holds = HashMap::<String, Option<Timestamp>>::new();
+        // Files show the hold as they join the queue, so only a hold that began, moved or
+        // ended needs a walk through it.
+        let holds = uploads
+            .users()
+            .filter_map(|user| Some((user.to_owned(), backoff.user_held_until(user)?)))
+            .collect::<HashMap<_, _>>();
+        if holds == *shown_holds {
+            return;
+        }
         for entry in active.values_mut() {
             let t = &entry.transfer;
-            if t.direction != TransferDirection::Upload || !t.state.is_queued() {
-                continue;
+            if t.direction == TransferDirection::Upload && t.state.is_queued() {
+                entry.show_hold(holds.get(&t.username).copied());
             }
-            let until = match holds.get(&t.username) {
-                Some(until) => *until,
-                None => {
-                    let until = backoff.user_held_until(&t.username);
-                    holds.insert(t.username.clone(), until);
-                    until
-                }
-            };
-            entry.show_hold(until);
         }
+        *shown_holds = holds;
     }
 
     fn has(&self, direction: TransferDirection, username: &str, filename: &str) -> bool {
@@ -252,7 +258,7 @@ impl Runtime {
 
     fn insert(
         &mut self,
-        transfer: Transfer,
+        mut transfer: Transfer,
         cancel: CancellationToken,
         endpoint: Option<SocketAddr>,
         stored: bool,
@@ -263,6 +269,9 @@ impl Runtime {
             .entry(transfer.filename.clone())
             .and_modify(|count| *count += 1)
             .or_insert(1);
+        if transfer.direction == TransferDirection::Upload {
+            transfer.next_attempt_at = self.backoff.user_held_until(&transfer.username);
+        }
         self.active.insert(
             transfer.id.clone(),
             Active {
@@ -283,6 +292,24 @@ impl Runtime {
                 offset: 0,
             },
         );
+    }
+
+    /// Puts an upload back in the queue when the server session ended under it, as a
+    /// restart does (see [`store::initialize`]).
+    fn requeue_upload(
+        &mut self,
+        t: &Transfer,
+        cancel: &CancellationToken,
+    ) -> oneshot::Receiver<()> {
+        let user_hold = self.backoff.user_held_until(&t.username);
+        if let Some(entry) = self.active.get_mut(&t.id) {
+            entry.transfer.state = TransferState::QueuedLocally;
+            entry.transfer.started_at = None;
+            entry.transfer.average_speed = 0.0;
+            entry.touch();
+            entry.show_hold(user_hold);
+        }
+        self.uploads.requeue(t, cancel.clone())
     }
 
     fn remove(&mut self, id: &str) {
@@ -536,15 +563,10 @@ impl TransferService {
     pub fn place_in_queue(&self, username: &str, filename: &str) -> Option<u32> {
         let cfg = self.0.core.options.get();
         let runtime = self.runtime();
-        let now = Timestamp::now();
         runtime
             .uploads
-            .position(&self.0.users, &cfg, username, filename, |id| {
-                runtime
-                    .active
-                    .get(id)
-                    .and_then(|entry| entry.transfer.next_attempt_at)
-                    .is_some_and(|until| until > now)
+            .position(&self.0.users, &cfg, username, filename, |user| {
+                runtime.backoff.user_delay(user).is_some()
             })
     }
 
@@ -679,8 +701,8 @@ impl TransferService {
         }
     }
 
-    /// Runs an upload recovered from the store. It waits for the server login, since
-    /// sending needs a session, and for the share index, so the file can be resolved.
+    /// Runs an upload recovered from the store, once the shares are indexed so that the
+    /// file can be resolved.
     async fn resume_upload(
         &self,
         t: Transfer,
@@ -692,7 +714,7 @@ impl TransferService {
             self.hold_failing_upload(&t, &cancel).await;
             self.wait_for_login(&cancel).await?;
             let source = self.shared_source(&t, &cancel).await?;
-            self.upload(&t, source, cancel, slot).await
+            self.upload(&t, source, &cancel, slot).await
         }
         .await;
         self.finish(&t.id, result).await;
@@ -825,7 +847,7 @@ impl TransferService {
             entry.stored = true;
         }
         self.hold_failing_upload(&transfer, &cancel).await;
-        let result = self.upload(&transfer, source, cancel, slot).await;
+        let result = self.upload(&transfer, source, &cancel, slot).await;
         self.finish(id, result).await;
     }
 
@@ -893,17 +915,39 @@ impl TransferService {
         bandwidth.grant(&self.0.core.options.get(), uploads.group(id), bytes)
     }
 
+    /// Sends a queued upload once it gets its slot. The peer still wants a file that waited
+    /// or was being sent when the server session ended, and nothing about the peer failed:
+    /// the upload then waits for the next login in the queue.
     async fn upload(
         &self,
         t: &Transfer,
         local: PathBuf,
-        cancel: CancellationToken,
-        slot: oneshot::Receiver<()>,
+        cancel: &CancellationToken,
+        mut slot: oneshot::Receiver<()>,
     ) -> soulseek::Result<PathBuf> {
+        loop {
+            self.wait_for_login(cancel).await?;
+            match self.send_upload(t, &local, cancel, slot).await {
+                Err(Error::Disconnected | Error::InvalidState(_)) => {
+                    slot = self.runtime().requeue_upload(t, cancel);
+                }
+                result => return result.map(|()| local),
+            }
+        }
+    }
+
+    /// One session's attempt of [`Self::upload`].
+    async fn send_upload(
+        &self,
+        t: &Transfer,
+        local: &Path,
+        cancel: &CancellationToken,
+        slot: oneshot::Receiver<()>,
+    ) -> soulseek::Result<()> {
         let size = t.size;
         let filename = t.filename.clone();
         let mut options = self.callbacks(&t.id);
-        let expected_path = local.clone();
+        let expected_path = local.to_owned();
         let shares = self.0.shares.clone();
         let input = UploadInput {
             size,
@@ -981,10 +1025,9 @@ impl TransferService {
                 .await
         };
         tokio::select! {
-            result = send => { result?; }
+            result = send => result.map(|_| ()),
             () = forward => unreachable!(),
         }
-        Ok(local)
     }
 
     async fn run_download(
@@ -1761,6 +1804,7 @@ fn retryable(error: &Error) -> bool {
     matches!(
         error,
         Error::Connection(_)
+            | Error::Disconnected
             | Error::Timeout(_)
             | Error::NoResponse(_)
             | Error::UserOffline(_)
@@ -2000,6 +2044,88 @@ mod tests {
         recovery.await;
     }
 
+    /// Accepts the client's connection to `server` and its login, keeping it open.
+    async fn accept_login(server: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = server.accept().await.unwrap();
+        let length = stream.read_u32_le().await.unwrap();
+        stream
+            .read_exact(&mut vec![0; length as usize])
+            .await
+            .unwrap();
+        // Code 1: success, then an empty greeting, address, password hash and no supporter.
+        let mut login = [0; 4 + 18];
+        login[0] = 18;
+        login[4] = 1;
+        login[8] = 1;
+        stream.write_all(&login).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn uploads_wait_in_the_queue_while_the_server_is_gone() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = format!(
+            "{OFFLINE}listen_address = '127.0.0.1'\nlisten_port = {}\n[uploads]\nslots = 1\n",
+            free.local_addr().unwrap().port()
+        );
+        drop(free);
+        let (service, _app, _dir) = test_service(&config).await;
+        let client = &service.0.core.client;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let login = || async {
+            let connect = async {
+                let connected = client.connect("127.0.0.1", port, "me", "password");
+                connected.await.unwrap();
+            };
+            tokio::join!(accept_login(&server), connect).0
+        };
+        let uploads = ["sending", "waiting"].map(upload);
+        for t in &uploads {
+            let cancel = CancellationToken::new();
+            let slot = {
+                let mut runtime = service.runtime();
+                runtime.insert(t.clone(), cancel.clone(), None, false);
+                runtime.uploads.push(t, cancel.clone())
+            };
+            let (service, t) = (service.clone(), t.clone());
+            tokio::spawn(async move { service.run_upload(t, "file".into(), cancel, slot).await });
+        }
+        // How many uploads have their slot, and how many wait for it.
+        let reaches = |used: u32, ready: usize| {
+            let service = &service;
+            let reached = async move {
+                while {
+                    let runtime = service.runtime();
+                    (runtime.uploads.slots_used(), runtime.uploads.ready_files()) != (used, ready)
+                } {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), reached)
+        };
+        // More often than uploads to a peer may fail before the peer is held.
+        for _ in 0..7 {
+            let session = login().await;
+            // The first asks the server for the peer's address and gets no answer.
+            reaches(1, 1).await.unwrap();
+            drop(session);
+            reaches(0, 0).await.unwrap();
+            let runtime = service.runtime();
+            assert!(runtime.backoff.user_delay("peer").is_none());
+            for t in &uploads {
+                let t = &runtime.active[&t.id].transfer;
+                assert_eq!(
+                    (t.state, t.error.as_deref()),
+                    (TransferState::QueuedLocally, None)
+                );
+            }
+        }
+        let place = |t: &Transfer| service.place_in_queue("peer", &t.filename);
+        assert_eq!(uploads.each_ref().map(place), [Some(0), Some(1)]);
+    }
+
     #[test]
     fn overlapping_upload_holds_keep_the_later_deadline_until_both_clear() {
         let mut runtime = Runtime::default();
@@ -2037,7 +2163,11 @@ mod tests {
             let mut t = upload(file);
             t.state = state;
             ids.push(t.id.clone());
-            runtime.insert(t, CancellationToken::new(), None, true);
+            let cancel = CancellationToken::new();
+            if file == "queued" {
+                drop(runtime.uploads.push(&t, cancel.clone()));
+            }
+            runtime.insert(t, cancel, None, true);
         }
         let entry = |runtime: &Runtime, i: usize| {
             let e = &runtime.active[&ids[i]];
