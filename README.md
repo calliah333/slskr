@@ -17,16 +17,30 @@ These screenshots are anonymized.
 
 ## Performance
 
-Numbers from my personal instance (i7-8700K, NixOS) sharing 29,978 files (0.57 TiB), taken from
-slskr's own profiling numbers. Over 16.5 hours on 2026-11-26 it finished 4,280 uploads (100.6 GiB):
+Numbers from my personal instance (i7-8700K, NixOS) sharing 29,978 files (0.57 TiB). Over
+44 hours from 2026-12-20 to 2026-12-21, version 0.5.0 finished 18,454 uploads (418 GiB):
 
 | | |
 |---|---|
-| CPU | 3.4% of one core (median), 6.6% at peak |
-| Memory (RSS) | 72–138 MiB |
-| All-time Overview reports over 1.2 M transfer rows | about 70–300 ms each |
+| CPU | 3.3% of one core on average |
+| Memory (RSS) | 102 MiB at peak |
+
+The same machine, with a copy of that instance's 804k transfers:
+
+| | |
+|---|---|
+| All-time Overview reports | 1–180 ms each, about 230 ms for the page |
 | Binary with the UI embedded | 30 MB |
-| Web UI (WASM) | 3.5 MB, 1.4 MB gzipped |
+| Web UI (WASM) | 3.8 MB, 1.4 MB gzipped |
+
+What changed in 0.6.0, measured before and after:
+
+| | 0.5.0 | 0.6.0 |
+|---|---|---|
+| 10 uploads sharing a 20 MiB/s limit, over loopback | 9 cores | 5% of one core |
+| Uploads page with 20 uploads running (Chromium, no GPU) | 50% of one core | 7% of one core |
+| Peak memory, listing all 771k uploads through the API (517 MB) | 1,001 MiB | 102 MiB |
+| Time another request takes meanwhile | 1.1 s | 11 ms |
 
 ## Quick start
 
