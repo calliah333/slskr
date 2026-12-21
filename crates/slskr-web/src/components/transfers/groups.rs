@@ -511,8 +511,22 @@ fn TransferDirectory(
         page.collapse.get()
             != dir.with_value(|dir| toggled_folders.with(|toggled| toggled.contains(dir)))
     });
+    // Rows are built once the folder comes near the viewport; until then one empty row
+    // of the same height stands in for them.
+    let body = NodeRef::<leptos::html::Tbody>::new();
+    let near = RwSignal::new(false);
+    let observer = StoredValue::new_local(None);
+    Effect::new(move |_| {
+        if let Some(body) = body.get()
+            && !near.get_untracked()
+        {
+            observer.set_value(util::when_near(&body, move || {
+                let _ = near.try_set(true);
+            }));
+        }
+    });
     view! {
-        <tbody class="transfer-dir" class:is-folded=folded style=indent(depth)>
+        <tbody class="transfer-dir" class:is-folded=folded style=indent(depth) node_ref=body>
             <tr class="transfer-dir__row">
                 <td class="check-col">
                     <SelectAll ids selected=page.selected label=format!("Select all transfers in {short}")/>
@@ -551,7 +565,13 @@ fn TransferDirectory(
                 </td>
                 <td class="actions"></td>
             </tr>
-            <Show when=move || !folded.get()>
+            <Show when=move || !folded.get() && !near.get()>
+                <tr class="transfer-dir__pending" aria-hidden="true" style=move || format!("--rows: {}", dir.with_value(|dir|
+                    folders.with(|folders| folders.get(dir).map_or(0, |folder| folder.direct.len()))))>
+                    <td colspan="6"></td>
+                </tr>
+            </Show>
+            <Show when=move || !folded.get() && near.get()>
                 <For each=move || dir.with_value(|dir| folders.with(|folders| folders.get(dir).into_iter().flat_map(|folder| &folder.direct).map(|file| file.id.clone()).collect::<Vec<_>>()))
                     key=String::clone children=move |id: String| view! { <TransferRow id page/> }/>
             </Show>

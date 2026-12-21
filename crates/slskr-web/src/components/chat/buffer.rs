@@ -154,7 +154,10 @@ impl Entry {
 /// Local event lines of a page: `(buffer, entry)`; a `None` buffer shows in every buffer.
 pub(crate) type Events = RwSignal<Vec<(Option<String>, Entry)>>;
 
-/// Adds an event line now.
+/// Event lines kept per buffer: a busy room adds joins and parts all day.
+const EVENT_LIMIT: usize = 200;
+
+/// Adds an event line now, dropping the oldest one of a full buffer.
 pub(crate) fn push_event(
     events: Events,
     buffer: Option<String>,
@@ -172,7 +175,17 @@ pub(crate) fn push_event(
             text: text.into(),
         },
     };
-    events.try_update(|events| events.push((buffer, entry)));
+    events.try_update(|events| {
+        let mut kept = events
+            .iter()
+            .enumerate()
+            .filter(|(_, (scope, _))| *scope == buffer);
+        let oldest = kept.next().map(|(index, _)| index);
+        if let Some(oldest) = oldest.filter(|_| kept.count() + 1 >= EVENT_LIMIT) {
+            events.remove(oldest);
+        }
+        events.push((buffer, entry));
+    });
 }
 
 /// The messages of a buffer with its event lines, in time order.
@@ -653,6 +666,24 @@ mod tests {
             false,
             "x".into(),
         )
+    }
+
+    #[test]
+    fn a_full_buffer_drops_its_oldest_event_line() {
+        let owner = Owner::new();
+        owner.set();
+        let events = Events::new(Vec::new());
+        let push = |buffer: &str, text: &str| {
+            push_event(events, Some(buffer.into()), Tone::Info, false, text);
+        };
+        push("quiet", "first");
+        for n in 0..EVENT_LIMIT + 3 {
+            push("busy", &n.to_string());
+        }
+        assert_eq!(merge(Vec::new(), events, "quiet").len(), 1);
+        let busy = merge(Vec::new(), events, "busy");
+        assert_eq!(busy.len(), EVENT_LIMIT);
+        assert_matches!(&busy[0].body, Body::Event { text, .. } if text == "3");
     }
 
     #[test]

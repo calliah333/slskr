@@ -76,10 +76,10 @@
 .transfer-table th.actions,
 .transfer-table .actions { width: 8rem; }
 /* Folded folders only show file counts and have no row actions. */
-.transfer-table:not(:has(.transfer-row)) { min-width: 40rem; }
-.transfer-table:not(:has(.transfer-row)) .transfer-table__progress { width: 6.5rem; }
-.transfer-table:not(:has(.transfer-row)) .transfer-table__status { width: 7.5rem; }
-.transfer-table:not(:has(.transfer-row)) .actions { display: none; }
+.transfer-table:not(:has(.transfer-row, .transfer-dir__pending)) { min-width: 40rem; }
+.transfer-table:not(:has(.transfer-row, .transfer-dir__pending)) .transfer-table__progress { width: 6.5rem; }
+.transfer-table:not(:has(.transfer-row, .transfer-dir__pending)) .transfer-table__status { width: 7.5rem; }
+.transfer-table:not(:has(.transfer-row, .transfer-dir__pending)) .actions { display: none; }
 
 .transfer-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 0.125rem; }
 .transfer-actions .btn--action { width: 2rem; height: 2rem; padding: 0; }
@@ -197,3 +197,9 @@
 .transfers--compact .transfer-row > td { padding-block: 0.125rem; }
 .transfers--compact .transfer-progress { gap: 0.125rem; }
 .transfers--compact .transfer-actions .btn--action { width: 1.75rem; height: 1.75rem; }
+
+/* Stands in for a folder's file rows (one line each) until it comes near the viewport. */
+.transfers { --transfer-row-height: 49px; }
+.transfers--compact { --transfer-row-height: 33px; }
+.transfer-dir__pending > td { height: calc(var(--rows) * var(--transfer-row-height)); padding: 0; }
+.table tbody tr.transfer-dir__pending:hover { background: none; }

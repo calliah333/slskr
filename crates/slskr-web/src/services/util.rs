@@ -242,6 +242,50 @@ pub fn current_element(event: &web_sys::Event) -> Option<web_sys::Element> {
     event.current_target()?.dyn_into().ok()
 }
 
+/// Calls `run` once when `element` is within a screen or so of the viewport. Dropping the
+/// result stops watching.
+pub fn when_near(element: &web_sys::Element, run: impl Fn() + 'static) -> Option<Near> {
+    let callback = wasm_bindgen::closure::Closure::<
+        dyn Fn(js_sys::Array, web_sys::IntersectionObserver),
+    >::new(
+        move |entries: js_sys::Array, observer: web_sys::IntersectionObserver| {
+            let near = entries.iter().any(|entry| {
+                entry
+                    .unchecked_into::<web_sys::IntersectionObserverEntry>()
+                    .is_intersecting()
+            });
+            if near {
+                observer.disconnect();
+                run();
+            }
+        },
+    );
+    let options = web_sys::IntersectionObserverInit::new();
+    options.set_root_margin("1000px 0px");
+    let observer = web_sys::IntersectionObserver::new_with_options(
+        callback.as_ref().unchecked_ref(),
+        &options,
+    )
+    .ok()?;
+    observer.observe(element);
+    Some(Near {
+        observer,
+        _callback: callback,
+    })
+}
+
+/// See [`when_near`].
+pub struct Near {
+    observer: web_sys::IntersectionObserver,
+    _callback: wasm_bindgen::closure::Closure<dyn Fn(js_sys::Array, web_sys::IntersectionObserver)>,
+}
+
+impl Drop for Near {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
+}
+
 /// Runs `task` in `owner` rather than the current (possibly short-lived) owner, cancelled
 /// when `owner` is disposed.
 pub fn spawn_in(
