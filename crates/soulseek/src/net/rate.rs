@@ -2,7 +2,7 @@ use crate::sync::Locked as _;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as FairMutex, Notify};
 use tokio::time::{Instant, sleep_until};
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
@@ -10,6 +10,8 @@ const NANOS_PER_SECOND: u128 = 1_000_000_000;
 /// Shared token bucket with up to one second of burst capacity.
 pub(crate) struct RateLimiter {
     bucket: Mutex<Bucket>,
+    /// Held while waiting for credit, so callers are served in order of arrival.
+    turn: FairMutex<()>,
     changed: Notify,
 }
 
@@ -71,6 +73,7 @@ impl RateLimiter {
                 credits: Bucket::capacity(bytes_per_second),
                 updated_at: Instant::now(),
             }),
+            turn: FairMutex::new(()),
             changed: Notify::new(),
         }
     }
@@ -102,6 +105,12 @@ impl RateLimiter {
                 remaining: 0,
             };
         }
+        // Without a limit nobody waits; do not serialize callers.
+        let _turn = if self.bucket.locked().rate == 0 {
+            None
+        } else {
+            Some(self.turn.lock().await)
+        };
         loop {
             let (deadline, changed) = {
                 let mut bucket = self.bucket.locked();
@@ -115,7 +124,10 @@ impl RateLimiter {
                 let now = Instant::now();
                 bucket.refill(now);
                 let granted = (bucket.credits / NANOS_PER_SECOND).min(wanted as u128);
-                if granted > 0 {
+                // Grant a tenth of a second at once, as Soulseek.NET does: waking as soon as
+                // one byte is earned would move a few bytes per syscall.
+                let least = u128::from(bucket.rate / 10).clamp(1, wanted as u128);
+                if granted >= least {
                     bucket.credits -= granted * NANOS_PER_SECOND;
                     return Reservation {
                         limiter: Some(self),
@@ -123,7 +135,8 @@ impl RateLimiter {
                     };
                 }
 
-                let nanos = (NANOS_PER_SECOND - bucket.credits).div_ceil(u128::from(bucket.rate));
+                let nanos =
+                    (least * NANOS_PER_SECOND - bucket.credits).div_ceil(u128::from(bucket.rate));
                 // Create the notification before unlocking so a rate change
                 // cannot be missed even if this future has not been polled yet.
                 (
@@ -196,6 +209,27 @@ mod tests {
 
         advance(Duration::from_secs(5)).await;
         assert_eq!(take(&limiter, 10).await, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiters_get_a_tenth_of_a_second_each_in_turn() {
+        let limiter = RateLimiter::new(1000);
+        assert_eq!(take(&limiter, 1000).await, 1000);
+        let mut first = pin!(take(&limiter, 500));
+        let mut second = pin!(take(&limiter, 500));
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(poll!(second.as_mut()).is_pending());
+        advance(Duration::from_millis(50)).await;
+        assert!(poll!(first.as_mut()).is_pending());
+        advance(Duration::from_millis(50)).await;
+        assert_eq!(poll!(first.as_mut()), std::task::Poll::Ready(100));
+
+        // Coming straight back for more does not get ahead of who is still waiting.
+        let mut again = pin!(take(&limiter, 500));
+        assert!(poll!(again.as_mut()).is_pending());
+        advance(Duration::from_millis(100)).await;
+        assert!(poll!(again.as_mut()).is_pending());
+        assert_eq!(poll!(second.as_mut()), std::task::Poll::Ready(100));
     }
 
     #[tokio::test(start_paused = true)]

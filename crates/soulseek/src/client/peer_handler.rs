@@ -8,11 +8,12 @@ use bytes::Bytes;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::SoulseekClient;
+use super::transfers::Replies;
+use super::{ClientInner, SoulseekClient};
 use crate::error::Error;
 use crate::events::Event;
 use crate::model::{BrowseResponse, SearchQuery, UserInfo};
-use crate::net::connection::{FrameObserver, FrameProgress};
+use crate::net::connection::{FrameObserver, FrameProgress, MAX_UNREQUESTED_BODY_LEN};
 use crate::net::message_connection::MessageConnection;
 use crate::net::waiter::WaitKey;
 use crate::protocol::ProtocolError;
@@ -40,8 +41,10 @@ pub(super) fn browse_start_key(username: &str) -> WaitKey {
     WaitKey("peer.browse.start", username.to_owned())
 }
 
+const DIRECTORY: &str = "peer.directory";
+
 pub(super) fn directory_key(username: &str, token: u32) -> WaitKey {
-    WaitKey("peer.directory", format!("{token}:{username}"))
+    WaitKey(DIRECTORY, format!("{token}:{username}"))
 }
 
 pub(super) fn info_key(username: &str) -> WaitKey {
@@ -62,23 +65,50 @@ fn lock(tracking: &Tracking) -> std::sync::MutexGuard<'_, BrowseTracking> {
     tracking.locked()
 }
 
+/// Whether an answer of this kind from `username` is expected now.
+pub(super) fn awaited(inner: &ClientInner, username: &str, code: u32) -> bool {
+    match PeerCode::try_from(code) {
+        Ok(PeerCode::SearchResponse) => inner.searches.any_active(),
+        Ok(PeerCode::InfoResponse) => {
+            let expected = info_key(username);
+            inner.waiter.awaits(|key| *key == expected)
+        }
+        // The token in the key comes later in the frame.
+        Ok(PeerCode::FolderContentsResponse) => inner.waiter.awaits(|WaitKey(kind, id)| {
+            *kind == DIRECTORY && id.split_once(':').is_some_and(|(_, user)| user == username)
+        }),
+        _ => false,
+    }
+}
+
 /// Observes frames as the reader receives them, so a browse can stop its response
-/// timeout as soon as the response starts and report progress while it streams.
+/// timeout as soon as the response starts and report progress while it streams, and
+/// large frames that nobody asked for are skipped instead of buffered.
 pub(super) fn observer(client: &SoulseekClient, username: &str) -> (FrameObserver, Tracking) {
     let weak = Arc::downgrade(client.inner());
     let username = username.to_owned();
     let tracking = Tracking::default();
     let state = tracking.clone();
     let observer: FrameObserver = Arc::new(move |progress: &FrameProgress| {
-        if progress.code != PeerCode::BrowseResponse as u32 {
-            return;
+        let oversized = progress.total > MAX_UNREQUESTED_BODY_LEN;
+        let browse = progress.code == PeerCode::BrowseResponse as u32;
+        if !browse && !(progress.first && oversized) {
+            return true;
         }
-        let Some(inner) = weak.upgrade() else { return };
+        let Some(inner) = weak.upgrade() else {
+            return true;
+        };
+        if !browse {
+            return awaited(&inner, &username, progress.code);
+        }
         let mut state = lock(&state);
         if progress.first {
             let claimed = inner
                 .waiter
                 .complete(&browse_start_key(&username), progress.total as u64);
+            if !claimed && oversized {
+                return false;
+            }
             state.frames.push_back(claimed);
             state.current = claimed;
         }
@@ -92,6 +122,7 @@ pub(super) fn observer(client: &SoulseekClient, username: &str) -> (FrameObserve
                 size: progress.total as u64,
             });
         }
+        true
     });
     (observer, tracking)
 }
@@ -110,6 +141,7 @@ pub(super) fn spawn(
         let remote = connection.remote();
         // Answers run beside the read loop and end with this connection or the session.
         let answers = session.child_token();
+        let mut replies: Replies = None;
         let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_ANSWERS));
         loop {
             // Drain frames already read before EOF, but not after a session disconnect.
@@ -203,9 +235,17 @@ pub(super) fn spawn(
                 | PeerIncoming::PlaceInQueueResponse(_)
                 | PeerIncoming::UploadFailed(_)
                 | PeerIncoming::UploadDenied(_)) => {
-                    inner
-                        .transfers
-                        .handle_peer_message(&client, &username, remote, message);
+                    // A peer that asks faster than it takes the answers has to wait.
+                    if let Some(queue) = &replies {
+                        let _ = queue.reserve().await;
+                    }
+                    inner.transfers.handle_peer_message(
+                        &client,
+                        &username,
+                        remote,
+                        message,
+                        &mut replies,
+                    );
                 }
                 PeerIncoming::Unknown { code, .. } => {
                     tracing::trace!(%username, %remote, code, "Ignoring unknown peer message");

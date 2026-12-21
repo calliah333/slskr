@@ -15,6 +15,9 @@ use crate::options::{ConnectionOptions, ProxyOptions};
 
 // Accommodate large compressed share listings without honoring arbitrary u32 sizes.
 pub(super) const MAX_FRAME_BODY_LEN: usize = 64 * 1024 * 1024;
+/// Longest body of a message nobody asked for. Requests and notices are far smaller; only
+/// answers to a browse, a search or a user info or folder request can need more.
+pub(crate) const MAX_UNREQUESTED_BODY_LEN: usize = 1024 * 1024;
 const FRAME_HEADER_LEN: usize = size_of::<u32>();
 const FRAME_CODE_LEN: usize = size_of::<u32>();
 
@@ -27,8 +30,9 @@ pub(crate) struct FrameProgress {
     pub first: bool,
 }
 
-/// Invoked by a message connection's reader while frames arrive.
-pub(crate) type FrameObserver = Arc<dyn Fn(&FrameProgress) + Send + Sync>;
+/// Invoked by a message connection's reader while frames arrive. Returning `false` on the
+/// first report skips the frame: its body is read and dropped without being buffered.
+pub(crate) type FrameObserver = Arc<dyn Fn(&FrameProgress) -> bool + Send + Sync>;
 
 pub(crate) struct Connection {
     stream: TcpStream,
@@ -73,6 +77,11 @@ impl Connection {
             .await
     }
 
+    /// Fails reads of frames with a body longer than `max` from now on.
+    pub fn limit_frames(&mut self, max: usize) {
+        self.reader.max_body = max;
+    }
+
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
         write_all(&mut self.stream, self.inactivity.as_ref(), bytes).await
     }
@@ -87,6 +96,11 @@ impl Connection {
 
     pub fn into_parts(self) -> (TcpStream, BytesMut) {
         (self.stream, self.reader.bytes)
+    }
+
+    /// Lets `size` frames wait to be written, instead of the configured number.
+    pub fn set_write_queue_size(&mut self, size: usize) {
+        self.write_queue_size = size;
     }
 
     pub(super) fn write_queue_size(&self) -> usize {
@@ -109,6 +123,7 @@ impl Connection {
 pub(super) struct ReadBuffer {
     bytes: BytesMut,
     chunk_size: usize,
+    max_body: usize,
 }
 
 impl ReadBuffer {
@@ -116,6 +131,7 @@ impl ReadBuffer {
         Self {
             bytes: BytesMut::new(),
             chunk_size: chunk_size.clamp(1, MAX_FRAME_BODY_LEN),
+            max_body: MAX_FRAME_BODY_LEN,
         }
     }
 
@@ -129,46 +145,76 @@ impl ReadBuffer {
 
     /// Like [`Self::read_frame`], additionally reporting the progress of frames with a
     /// code (body of at least 4 bytes) to `observer` once the code is known and after
-    /// each further read until the body is complete.
+    /// each further read until the body is complete. Frames it skips are not returned.
     pub(super) async fn read_frame_observed(
         &mut self,
         input: &mut (impl AsyncRead + Unpin),
         inactivity: Option<&Inactivity>,
         observer: Option<&FrameObserver>,
     ) -> Result<Bytes> {
-        self.fill_until(input, inactivity, FRAME_HEADER_LEN).await?;
-        let len = frame_body_len((&self.bytes[..FRAME_HEADER_LEN]).try_into().unwrap())?;
-        let end = FRAME_HEADER_LEN + len;
-        match observer {
-            Some(observer) if len >= FRAME_CODE_LEN => {
-                self.fill_until(input, inactivity, FRAME_HEADER_LEN + FRAME_CODE_LEN)
-                    .await?;
-                let code = u32::from_le_bytes(
-                    self.bytes[FRAME_HEADER_LEN..FRAME_HEADER_LEN + FRAME_CODE_LEN]
-                        .try_into()
-                        .unwrap(),
-                );
-                let mut first = true;
-                loop {
-                    observer(&FrameProgress {
-                        code,
-                        received: (self.bytes.len() - FRAME_HEADER_LEN).min(len),
-                        total: len,
-                        first,
-                    });
-                    if self.bytes.len() >= end {
-                        break;
-                    }
-                    first = false;
-                    // One read at a time, so progress is reported per chunk.
-                    self.fill_until(input, inactivity, self.bytes.len() + 1)
-                        .await?;
-                }
+        let len = loop {
+            self.fill_until(input, inactivity, FRAME_HEADER_LEN).await?;
+            let len = frame_body_len((&self.bytes[..FRAME_HEADER_LEN]).try_into().unwrap())?;
+            if len > self.max_body {
+                return Err(Error::Connection(format!("Frame too long: {len}")));
             }
-            _ => self.fill_until(input, inactivity, end).await?,
-        }
+            let end = FRAME_HEADER_LEN + len;
+            let Some(observer) = observer.filter(|_| len >= FRAME_CODE_LEN) else {
+                self.fill_until(input, inactivity, end).await?;
+                break len;
+            };
+            self.fill_until(input, inactivity, FRAME_HEADER_LEN + FRAME_CODE_LEN)
+                .await?;
+            let code = u32::from_le_bytes(
+                self.bytes[FRAME_HEADER_LEN..FRAME_HEADER_LEN + FRAME_CODE_LEN]
+                    .try_into()
+                    .unwrap(),
+            );
+            let mut first = true;
+            let wanted = loop {
+                let wanted = observer(&FrameProgress {
+                    code,
+                    received: (self.bytes.len() - FRAME_HEADER_LEN).min(len),
+                    total: len,
+                    first,
+                });
+                if first && !wanted {
+                    break false;
+                }
+                if self.bytes.len() >= end {
+                    break true;
+                }
+                first = false;
+                // One read at a time, so progress is reported per chunk.
+                self.fill_until(input, inactivity, self.bytes.len() + 1)
+                    .await?;
+            };
+            if wanted {
+                break len;
+            }
+            self.skip(input, inactivity, end).await?;
+        };
         self.bytes.advance(FRAME_HEADER_LEN);
         Ok(self.bytes.split_to(len).freeze())
+    }
+
+    /// Reads and drops the next `len` bytes.
+    async fn skip(
+        &mut self,
+        input: &mut (impl AsyncRead + Unpin),
+        inactivity: Option<&Inactivity>,
+        mut len: usize,
+    ) -> Result<()> {
+        loop {
+            let available = self.bytes.len().min(len);
+            self.bytes.advance(available);
+            len -= available;
+            if len == 0 {
+                return Ok(());
+            }
+            self.fill_until(input, inactivity, len.min(self.chunk_size))
+                .await?;
+        }
     }
 
     async fn read_exact(

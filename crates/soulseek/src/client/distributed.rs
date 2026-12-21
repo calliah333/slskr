@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use super::{ClientInner, SoulseekClient};
 use crate::events::Event;
 use crate::model::{DistributedNetworkInfo, DistributedPeer};
-use crate::net::{connection::Connection, message_connection::MessageConnection};
+use crate::net::connection::{Connection, MAX_UNREQUESTED_BODY_LEN};
+use crate::net::message_connection::MessageConnection;
 use crate::options::{ClientOptions, MESSAGE_TIMEOUT};
 use crate::protocol::distributed::{
     DistributedBranchLevel, DistributedBranchRoot, DistributedChildDepth, DistributedIncoming,
@@ -27,7 +28,9 @@ use crate::protocol::server::{
 
 use crate::protocol::{MessageReader, codes::DistributedCode, distributed::EmbeddedMessage};
 const CANDIDATE_CONCURRENCY: usize = 16;
-const CHILD_QUEUE: usize = 32;
+/// Frames queued per child. A stalled parent connection delivers its backlog at once, so
+/// this covers a minute or so of searches.
+const CHILD_QUEUE: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct DistributedManager(Mutex<State>);
@@ -68,7 +71,6 @@ struct Parent {
 struct Child {
     conn: MessageConnection,
     depth: i32,
-    outgoing: mpsc::Sender<Bytes>,
 }
 
 // Serialize status writes for the entire login, including across tree resets.
@@ -222,7 +224,7 @@ impl Scope {
 
     fn broadcast(&self, frame: Bytes) {
         for child in self.children.values() {
-            if child.outgoing.try_send(frame.clone()).is_err() {
+            if !child.conn.queue(frame.clone()) {
                 child.conn.close();
             }
         }
@@ -481,7 +483,7 @@ impl DistributedManager {
         &self,
         client: &SoulseekClient,
         username: String,
-        conn: Connection,
+        mut conn: Connection,
         stop: Option<&CancellationToken>,
     ) {
         let mut state = self.lock();
@@ -501,17 +503,17 @@ impl DistributedManager {
         {
             return;
         }
+        conn.set_write_queue_size(CHILD_QUEUE);
+        conn.limit_frames(MAX_UNREQUESTED_BODY_LEN);
         let (conn, incoming) = MessageConnection::spawn(conn);
-        let (outgoing, writes) = mpsc::channel(CHILD_QUEUE);
         for frame in scope.branch_frames() {
-            let _ = outgoing.try_send(frame);
+            conn.queue(frame);
         }
         if let Some(old) = scope.children.insert(
             username.clone(),
             Child {
                 conn: conn.clone(),
                 depth: 0,
-                outgoing,
             },
         ) {
             old.conn.close();
@@ -523,7 +525,6 @@ impl DistributedManager {
             username,
             conn,
             incoming,
-            writes,
         ));
     }
 
@@ -736,13 +737,14 @@ async fn connect_candidate(
 ) -> Option<Candidate> {
     let client = SoulseekClient::from_inner(client.upgrade()?);
     let endpoint = candidate.endpoint().into();
-    let conn = client
+    let mut conn = client
         .inner()
         .peers
         .get_distributed_connection(&client, &candidate.username, endpoint, &stop)
         .await
         .ok()?;
     drop(client);
+    conn.limit_frames(MAX_UNREQUESTED_BODY_LEN);
     let (conn, mut incoming) = MessageConnection::spawn(conn);
     // A TCP handshake and branch advertisement alone are not proof of a live
     // upstream: require the first distributed search, as Soulseek.NET does.
@@ -979,16 +981,11 @@ async fn run_child(
     username: String,
     conn: MessageConnection,
     mut incoming: mpsc::Receiver<Bytes>,
-    mut writes: mpsc::Receiver<Bytes>,
 ) {
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = conn.closed() => break,
-            write = writes.recv() => {
-                let Some(frame) = write else { break };
-                if !send_link(&stop, &conn, frame).await { break; }
-            }
             body = incoming.recv() => {
                 let Some(body) = body else { break };
                 let ping = body.len() == 1;
@@ -1137,6 +1134,16 @@ mod tests {
             let request = search(2);
             server.write_all(&embedded(request.clone())).await.unwrap();
             assert_eq!(read_frame(&mut child).await, request.slice(4..));
+            // Nor does a backlog that arrives at once cost the child its connection.
+            let backlog: Vec<_> = (3..503).map(search).collect();
+            let frames = backlog.iter().flat_map(|request| embedded(request.clone()));
+            server
+                .write_all(&frames.collect::<Vec<u8>>())
+                .await
+                .unwrap();
+            for request in &backlog {
+                assert_eq!(read_frame(&mut child).await, request.slice(4..));
+            }
             child
                 .write_all(&DistributedPingRequest.to_bytes())
                 .await

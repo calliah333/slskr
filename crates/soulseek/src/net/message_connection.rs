@@ -12,7 +12,8 @@ use crate::error::{Error, Result};
 const INCOMING_CAPACITY: usize = 16;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-type Write = (Bytes, oneshot::Sender<Result<()>>);
+/// A frame and where to report that it was written, if anyone waits for that.
+type Write = (Bytes, Option<oneshot::Sender<Result<()>>>);
 
 #[derive(Clone)]
 pub(crate) struct MessageConnection(Arc<Inner>);
@@ -94,7 +95,9 @@ impl MessageConnection {
                     result = write_all(&mut write, inactivity.as_deref(), &frame) => result,
                 };
                 let failed = result.is_err();
-                let _ = done.send(result);
+                if let Some(done) = done {
+                    let _ = done.send(result);
+                }
                 if failed {
                     break;
                 }
@@ -138,8 +141,14 @@ impl MessageConnection {
             }
         };
         let (done, written) = oneshot::channel();
-        permit.send((frame, done));
+        permit.send((frame, Some(done)));
         written.await.unwrap_or_else(|_| Err(closed_error(remote)))
+    }
+
+    /// Queues a complete length-prefixed frame without waiting for it to be written;
+    /// `false` when the queue is full or the connection closed.
+    pub fn queue(&self, frame: Bytes) -> bool {
+        self.0.outgoing.try_send((frame, None)).is_ok()
     }
 
     pub fn close(&self) {
@@ -202,6 +211,24 @@ mod tests {
         conn.closed().await;
         assert_eq!(incoming.recv().await, None);
         assert_matches!(conn.send(builder.build()).await, Err(Error::Connection(_)));
+    }
+
+    #[tokio::test]
+    async fn a_skipped_frame_leaves_the_next_one_intact() {
+        let server = FakeServer::bind().await;
+        let conn = Connection::connect(server.addr(), &ConnectionOptions::default())
+            .await
+            .unwrap();
+        let mut peer = server.accept().await;
+        let wanted: FrameObserver = std::sync::Arc::new(|progress| progress.code != 9);
+        let (_conn, mut incoming) = MessageConnection::spawn_observed(conn, Some(wanted));
+        let mut skipped = vec![1; 300_000];
+        skipped[..4].copy_from_slice(&[9, 0, 0, 0]);
+        for _ in 0..2 {
+            write_frame(&mut peer, &skipped).await;
+            write_frame(&mut peer, b"\x07\0\0\0next").await;
+            assert_eq!(incoming.recv().await.unwrap(), &b"\x07\0\0\0next"[..]);
+        }
     }
 
     #[tokio::test]

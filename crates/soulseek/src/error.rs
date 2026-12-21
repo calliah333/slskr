@@ -32,6 +32,9 @@ pub enum Error {
     /// read/write and proxy failures (`ConnectionException` and subclasses).
     #[error("{0}")]
     Connection(String),
+    /// The server session ended while the operation ran. Says nothing about the peer.
+    #[error("Disconnected from the server")]
+    Disconnected,
     /// An address could not be resolved (`AddressException`).
     #[error("{0}")]
     Address(String),

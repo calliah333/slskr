@@ -98,6 +98,11 @@ impl Waiter {
             .is_some_and(|entry| entry.sender.send(Ok(Box::new(value))).is_ok())
     }
 
+    /// Whether anyone waits for a reply whose key `matches`.
+    pub fn awaits(&self, matches: impl Fn(&WaitKey) -> bool) -> bool {
+        self.pending.locked().entries.keys().any(|key| matches(key))
+    }
+
     pub fn throw(&self, key: &WaitKey, error: Error) -> bool {
         self.take(key, |_| true)
             .is_some_and(|entry| entry.sender.send(Err(error)).is_ok())
@@ -148,8 +153,7 @@ impl Registration {
         };
         // Completion, failure, and disconnect all remove the sender first.
         self.id = None;
-        let value = response
-            .map_err(|_| Error::Connection("Disconnected while waiting for a response".into()))??;
+        let value = response.map_err(|_| Error::Disconnected)??;
         Ok(*value
             .downcast::<T>()
             .unwrap_or_else(|_| unreachable!("waiter response type checked before delivery")))
@@ -264,8 +268,8 @@ mod tests {
         assert!(!waiter.complete(&bob, true));
         let new_alice = waiter.wait_indefinitely::<u32>(alice.clone());
         drop(abandoned);
-        assert_matches!(old_alice.await, Err(Error::Connection(_)));
-        assert_matches!(old_bob.await, Err(Error::Connection(_)));
+        assert_matches!(old_alice.await, Err(Error::Disconnected));
+        assert_matches!(old_bob.await, Err(Error::Disconnected));
         assert!(waiter.complete(&alice, 2_u32));
         assert_eq!(new_alice.await.unwrap(), 2);
     }
@@ -275,6 +279,6 @@ mod tests {
         let waiter = Waiter::new();
         let waiting = waiter.wait_indefinitely::<u32>(key("alice"));
         drop(waiter);
-        assert_matches!(waiting.await, Err(Error::Connection(_)));
+        assert_matches!(waiting.await, Err(Error::Disconnected));
     }
 }

@@ -391,11 +391,12 @@ impl SoulseekClient {
             error.clone(),
         );
         drop(active);
+        // Transfers first: closing what they wait on would look like the peer's failure.
+        self.inner.transfers.on_disconnected();
         self.inner.waiter.cancel_all();
         self.inner.peers.on_disconnected();
         self.inner.distributed.on_disconnected();
         self.inner.searches.on_disconnected();
-        self.inner.transfers.on_disconnected();
         self.inner.set_state(
             ClientState::DISCONNECTED,
             Some(message.into()),
@@ -709,12 +710,15 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv4Addr;
 
     use bytes::Buf;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::net::test_support::{FakeServer, read_frame, write_frame};
+    use crate::options::TransferOptions;
     use crate::protocol::codec::MessageBuilder;
     use crate::protocol::codes::ServerCode;
     use crate::resolvers::DefaultResolvers;
@@ -733,6 +737,24 @@ mod tests {
         );
         let mut events = client.subscribe();
         let (logged_in, close) = tokio::sync::oneshot::channel();
+        let upload = |filename: &'static str, slot_awaiter| {
+            let input = crate::client::UploadInput {
+                size: 1,
+                factory: Box::new(|_| Box::pin(async { panic!("nothing asked for the file") })),
+            };
+            let options = TransferOptions {
+                slot_awaiter,
+                ..TransferOptions::default()
+            };
+            client.enqueue_upload(
+                "peer",
+                filename,
+                input,
+                None,
+                options,
+                CancellationToken::new(),
+            )
+        };
         let server = async {
             let mut stream = server.accept().await;
             assert_eq!(
@@ -761,9 +783,24 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(client.server_info().is_supporter, Some(true));
+            let queued = upload(
+                "queued",
+                Some(Arc::new(|_| Box::pin(std::future::pending()))),
+            );
+            let queued = queued.await.unwrap();
+            // Waits for the peer's address, which the server never sends.
+            let starting = upload("starting", None).await.unwrap();
+            while !matches!(events.recv().await.unwrap(), Event::TransferStateChanged { transfer, .. }
+                if transfer.filename == "starting")
+            {}
+            tokio::task::yield_now().await;
             logged_in.send(()).unwrap();
             while !matches!(events.recv().await.unwrap(), Event::Disconnected { .. }) {}
             assert_eq!(client.state(), ClientState::DISCONNECTED);
+            // Not the peer's failure.
+            for upload in [queued, starting] {
+                assert_matches!(upload.wait().await, Err(Error::Disconnected));
+            }
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(server, caller)

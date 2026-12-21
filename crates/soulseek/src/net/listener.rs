@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::options::{ConnectionOptions, LISTEN_BACKLOG};
 use crate::protocol::init::{InitIncoming, PeerInit, PierceFirewall};
 
-use super::connection::Connection;
+use super::connection::{Connection, MAX_FRAME_BODY_LEN};
 
 pub(crate) struct Listener {
     socket: Arc<Mutex<Option<TcpListener>>>,
@@ -98,7 +98,12 @@ impl Drop for Listener {
     }
 }
 
+/// Longest body of the message that opens a connection: a username, a type and a token.
+/// Anyone can connect, so nothing larger is buffered before the peer has said who it is.
+const MAX_INIT_BODY_LEN: usize = 4 * 1024;
+
 async fn handle_init(client: Weak<ClientInner>, stop: &CancellationToken, mut conn: Connection) {
+    conn.limit_frames(MAX_INIT_BODY_LEN);
     let init = match conn
         .read_frame()
         .await
@@ -110,6 +115,7 @@ async fn handle_init(client: Weak<ClientInner>, stop: &CancellationToken, mut co
             return;
         }
     };
+    conn.limit_frames(MAX_FRAME_BODY_LEN);
     let Some(inner) = client.upgrade() else {
         return;
     };
@@ -147,4 +153,33 @@ async fn handle_init(client: Weak<ClientInner>, stop: &CancellationToken, mut co
                 tracing::debug!(code, "Unknown Soulseek peer initialization code");
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::net::test_support::FakeServer;
+    use crate::options::ClientOptions;
+    use crate::resolvers::DefaultResolvers;
+
+    #[tokio::test]
+    async fn refuses_a_large_first_message_without_reading_it() {
+        let client = SoulseekClient::new(ClientOptions::default(), Arc::new(DefaultResolvers));
+        let server = FakeServer::bind().await;
+        let mut stranger = TcpStream::connect(server.addr()).await.unwrap();
+        let accepted = server.accept().await;
+        let remote = accepted.peer_addr().unwrap();
+        let conn = Connection::from_accepted(accepted, remote, &ConnectionOptions::default());
+        stranger.write_u32_le(1024 * 1024).await.unwrap();
+        let stop = CancellationToken::new();
+        let init = handle_init(Arc::downgrade(client.inner()), &stop, conn);
+        tokio::time::timeout(Duration::from_secs(1), init)
+            .await
+            .expect("only the length was sent");
+    }
 }

@@ -238,7 +238,7 @@ impl PeerManager {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
             update = result.wait_for(Option::is_some) => {
-                let update = update.map_err(|_| disconnected())?;
+                let update = update.map_err(|_| Error::Disconnected)?;
                 match update.as_ref().expect("waited for a dial result") {
                     Ok(conn) => Ok(conn.clone()),
                     Err(error) => Err(copy_dial_error(error)),
@@ -268,7 +268,7 @@ impl PeerManager {
         };
         let result = tokio::select! {
             biased;
-            _ = session.cancelled() => Err(disconnected()),
+            _ = session.cancelled() => Err(Error::Disconnected),
             _ = dial.closed() => Err(Error::Cancelled),
             result = connect => result,
         };
@@ -286,7 +286,7 @@ impl PeerManager {
             }
             result => {
                 state.message_dials.remove(username);
-                let _ = dial.send(Some(Err(result.err().unwrap_or_else(disconnected))));
+                let _ = dial.send(Some(Err(result.err().unwrap_or(Error::Disconnected))));
             }
         }
     }
@@ -302,7 +302,7 @@ impl PeerManager {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            _ = session.cancelled() => Err(disconnected()),
+            _ = session.cancelled() => Err(Error::Disconnected),
             result = async {
                 let endpoint = client.get_user_endpoint(username).await?;
                 self.connect(client, username, endpoint, Kind::File, token, &session).await
@@ -321,7 +321,7 @@ impl PeerManager {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            _ = session.cancelled() => Err(disconnected()),
+            _ = session.cancelled() => Err(Error::Disconnected),
             result = self.connect(client, username, endpoint, Kind::Distributed, client.get_next_token(), &session) => result,
         }
     }
@@ -337,7 +337,7 @@ impl PeerManager {
     ) -> Result<Connection> {
         let options = kind.options(&client.inner().options.reading()).clone();
         let init = PeerInit {
-            username: client.username().ok_or_else(disconnected)?,
+            username: client.username().ok_or(Error::Disconnected)?,
             connection_type: kind.code().into(),
             token: init_token,
         }
@@ -430,7 +430,7 @@ impl PeerManager {
         let (pending, result) = {
             let mut state = self.lock();
             if session.is_cancelled() {
-                return Err(disconnected());
+                return Err(Error::Disconnected);
             }
             let token = loop {
                 let token = client.get_next_token();
@@ -473,7 +473,7 @@ impl PeerManager {
                     .to_bytes(),
                 )
                 .await?;
-            result.await.map_err(|_| disconnected())?
+            result.await.map_err(|_| Error::Disconnected)?
         })
         .await;
         pending.timed_out = answered.is_err();
@@ -768,7 +768,7 @@ impl PeerManager {
             state.session.cancel();
             state.session = CancellationToken::new();
             for (_, dial) in state.message_dials.drain() {
-                let _ = dial.send(Some(Err(disconnected())));
+                let _ = dial.send(Some(Err(Error::Disconnected)));
             }
             state.reverse_message_dials.clear();
             state.solicitations.clear();
@@ -788,13 +788,10 @@ impl Drop for PeerManager {
     }
 }
 
-fn disconnected() -> Error {
-    Error::Connection("Peer connections were disconnected".into())
-}
-
 fn copy_dial_error(error: &Error) -> Error {
     match error {
         Error::Cancelled => Error::Cancelled,
+        Error::Disconnected => Error::Disconnected,
         Error::Timeout(message) => Error::Timeout(message.clone()),
         Error::Connection(message) => Error::Connection(message.clone()),
         Error::UserOffline(message) => Error::UserOffline(message.clone()),
@@ -993,8 +990,13 @@ mod tests {
 
     use super::*;
     use crate::model::{ClientState, File};
+    use crate::net::connection::MAX_UNREQUESTED_BODY_LEN;
     use crate::net::test_support::{FakeServer, read_frame, write_frame};
-    use crate::protocol::peer::{FolderContentsResponse, PeerIncoming};
+    use crate::protocol::codes::PeerCode;
+    use crate::protocol::peer::{
+        FolderContentsResponse, PeerIncoming, PlaceInQueueRequest, QueueDownloadRequest,
+        UserInfoRequest,
+    };
     use crate::resolvers::Resolvers;
 
     struct TestResolvers;
@@ -1026,16 +1028,143 @@ mod tests {
     }
 
     async fn install_peer(client: &SoulseekClient) -> TcpStream {
+        install_peer_with(client, &ConnectionOptions::default()).await
+    }
+
+    async fn install_peer_with(client: &SoulseekClient, options: &ConnectionOptions) -> TcpStream {
         let listener = FakeServer::bind().await;
         let remote = TcpStream::connect(listener.addr()).await.unwrap();
         let accepted = listener.accept().await;
         let endpoint = accepted.peer_addr().unwrap();
-        let conn = Connection::from_accepted(accepted, endpoint, &ConnectionOptions::default());
+        let conn = Connection::from_accepted(accepted, endpoint, options);
         client
             .inner()
             .peers
             .handle_incoming_peer_init(client, "peer".into(), 0, conn);
         remote
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_queue_requests_is_answered_in_order() {
+        /// Takes longer for every other file.
+        #[derive(Default)]
+        struct Queue(Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl Resolvers for Queue {
+            fn enqueue_download(
+                &self,
+                _: String,
+                _: SocketAddr,
+                filename: String,
+            ) -> BoxFuture<'static, Result<()>> {
+                let queue = self.0.clone();
+                Box::pin(async move {
+                    if filename.ends_with(['0', '2', '4', '6', '8']) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    queue.lock().unwrap().push(filename);
+                    Ok(())
+                })
+            }
+
+            fn place_in_queue(
+                &self,
+                _: String,
+                _: SocketAddr,
+                filename: String,
+            ) -> BoxFuture<'static, Option<u32>> {
+                let queue = self.0.lock().unwrap();
+                let place = queue.iter().position(|queued| *queued == filename);
+                Box::pin(ready(place.map(|place| place as u32)))
+            }
+        }
+
+        let client = SoulseekClient::new(ClientOptions::default(), Arc::new(Queue::default()));
+        client
+            .inner()
+            .set_state(ClientState::CONNECTED | ClientState::LOGGED_IN, None, None);
+        // More requests than frames may wait to be written.
+        let options = ConnectionOptions {
+            write_queue_size: 10,
+            ..ConnectionOptions::default()
+        };
+        let mut peer = install_peer_with(&client, &options).await;
+        let files: Vec<_> = (0..100).map(|n| format!("album\\{n}")).collect();
+        let enqueue = files.iter().map(|filename| {
+            QueueDownloadRequest {
+                filename: filename.clone(),
+            }
+            .to_bytes()
+        });
+        let places = files.iter().map(|filename| {
+            PlaceInQueueRequest {
+                filename: filename.clone(),
+            }
+            .to_bytes()
+        });
+        let burst: Vec<u8> = enqueue.chain(places).flatten().collect();
+        peer.write_all(&burst).await.unwrap();
+        let replies = async {
+            for (n, filename) in files.iter().enumerate().chain(files.iter().enumerate()) {
+                let reply = PeerIncoming::decode(read_frame(&mut peer).await).unwrap();
+                assert_matches!(reply, PeerIncoming::PlaceInQueueResponse(place)
+                    if place.filename == *filename && place.place_in_queue as usize == n);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), replies)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_answers_nobody_asked_for_are_skipped() {
+        let client = logged_in_client();
+        let mut peer = install_peer(&client).await;
+        let mut answer = vec![0; MAX_UNREQUESTED_BODY_LEN + 1];
+        for code in [
+            PeerCode::BrowseResponse,
+            PeerCode::SearchResponse,
+            PeerCode::InfoResponse,
+            PeerCode::FolderContentsResponse,
+            PeerCode::QueueDownload,
+        ] {
+            answer[..4].copy_from_slice(&(code as u32).to_le_bytes());
+            assert!(!peer_handler::awaited(client.inner(), "peer", code as u32));
+            write_frame(&mut peer, &answer).await;
+        }
+        // The connection still works, and an answer someone waits for is read in full.
+        write_frame(&mut peer, &UserInfoRequest.to_bytes()[4..]).await;
+        assert_matches!(
+            PeerIncoming::decode(read_frame(&mut peer).await).unwrap(),
+            PeerIncoming::InfoResponse(_)
+        );
+        let info = UserInfo {
+            description: "x".repeat(MAX_UNREQUESTED_BODY_LEN),
+            ..UserInfo::default()
+        };
+        let request = async {
+            assert_matches!(
+                PeerIncoming::decode(read_frame(&mut peer).await).unwrap(),
+                PeerIncoming::InfoRequest(_)
+            );
+            write_frame(&mut peer, &info.to_bytes()[4..]).await;
+        };
+        let (received, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                client.get_user_info("peer", CancellationToken::new()),
+                request
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(received.unwrap(), info);
+        let _waiting = client
+            .inner()
+            .waiter
+            .wait_indefinitely::<Vec<Directory>>(peer_handler::directory_key("peer", 7));
+        let code = PeerCode::FolderContentsResponse as u32;
+        assert!(peer_handler::awaited(client.inner(), "peer", code));
+        assert!(!peer_handler::awaited(client.inner(), "other", code));
     }
 
     #[tokio::test]

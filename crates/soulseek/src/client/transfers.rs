@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -215,7 +215,16 @@ impl TransferManager {
         username: &str,
         remote: SocketAddr,
         msg: PeerIncoming,
+        replies: &mut Replies,
     ) {
+        let mut reply = |reply| {
+            let queue = replies.get_or_insert_with(|| {
+                let (queue, replies) = mpsc::channel(REPLY_QUEUE);
+                self.send_replies(client, username, remote, replies);
+                queue
+            });
+            let _ = queue.try_send(reply);
+        };
         match msg {
             PeerIncoming::TransferResponse(response) => {
                 let sender = self
@@ -243,7 +252,7 @@ impl TransferManager {
                 if let Some(duplicate) = known {
                     drop(registry);
                     if !duplicate {
-                        self.respond(client, username, remote, Reply::RejectOffer(token));
+                        reply(Reply::RejectOffer(token));
                     }
                     return;
                 }
@@ -266,27 +275,15 @@ impl TransferManager {
                     return;
                 }
                 drop(registry);
-                self.respond(client, username, remote, Reply::RejectOffer(token));
+                reply(Reply::RejectOffer(token));
             }
-            PeerIncoming::TransferRequest(request) => {
-                self.respond(
-                    client,
-                    username,
-                    remote,
-                    Reply::Enqueue(request.filename, Some(request.token)),
-                );
+            PeerIncoming::TransferRequest(TransferRequest {
+                filename, token, ..
+            }) => {
+                reply(Reply::Enqueue(filename, Some(token)));
             }
-            PeerIncoming::QueueDownload(request) => {
-                self.respond(
-                    client,
-                    username,
-                    remote,
-                    Reply::Enqueue(request.filename, None),
-                );
-            }
-            PeerIncoming::PlaceInQueueRequest(request) => {
-                self.respond(client, username, remote, Reply::Place(request.filename));
-            }
+            PeerIncoming::QueueDownload(request) => reply(Reply::Enqueue(request.filename, None)),
+            PeerIncoming::PlaceInQueueRequest(request) => reply(Reply::Place(request.filename)),
             PeerIncoming::PlaceInQueueResponse(response) => {
                 client.inner.waiter.complete(
                     &place_key(username, &response.filename),
@@ -323,6 +320,32 @@ impl TransferManager {
         if let Some(sender) = sender {
             let _ = sender.send(error);
         }
+    }
+
+    /// Sends one connection's replies in the order its requests arrived. A peer that asks
+    /// for a folder, or for its places in the queue, sends one message per file: together,
+    /// their answers would queue the files out of order and overflow the write queue.
+    /// Ends after `replies` closes, or with the session.
+    fn send_replies(
+        &self,
+        client: &SoulseekClient,
+        username: &str,
+        remote: SocketAddr,
+        mut replies: mpsc::Receiver<Reply>,
+    ) {
+        let session = self.registry().session.clone();
+        let client = client.clone();
+        let username = username.to_owned();
+        tokio::spawn(async move {
+            let send = async {
+                while let Some(reply) = replies.recv().await {
+                    if let Err(error) = reply.send(&client, &username, remote, &session).await {
+                        tracing::debug!(%username, %error, "Could not send peer transfer reply");
+                    }
+                }
+            };
+            let _ = session.run_until_cancelled(send).await;
+        });
     }
 
     fn respond(&self, client: &SoulseekClient, username: &str, remote: SocketAddr, reply: Reply) {
@@ -372,7 +395,14 @@ impl TransferManager {
     }
 }
 
-enum Reply {
+/// The replies one connection's requests are owed, sent in order; started by the first.
+/// The caller waits for room before each message, which needs at most one reply.
+pub(crate) type Replies = Option<mpsc::Sender<Reply>>;
+
+/// Replies waiting per connection before no more of its messages are read.
+const REPLY_QUEUE: usize = 64;
+
+pub(crate) enum Reply {
     RejectOffer(u32),
     Enqueue(String, Option<u32>),
     Place(String),
@@ -852,10 +882,6 @@ async fn receive<T>(receiver: oneshot::Receiver<T>) -> Result<T> {
         .map_err(|_| Error::Connection("Transfer negotiation ended unexpectedly".into()))
 }
 
-fn disconnected() -> Error {
-    Error::Connection("Disconnected during transfer".into())
-}
-
 /// A message to a peer that could not be sent in time: its connection stopped taking data.
 fn sending_timed_out(what: &str, limit: Duration) -> Error {
     Error::Timeout(format!(
@@ -909,7 +935,7 @@ impl SoulseekClient {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            _ = session.cancelled() => Err(disconnected()),
+            _ = session.cancelled() => Err(Error::Disconnected),
             result = async {
                 let peer = self.inner.peers.get_message_connection(self, username, &cancel).await?;
                 let response = self.inner.waiter.wait::<u32>(place_key(username, filename), Some(limit));
@@ -990,7 +1016,7 @@ impl SoulseekClient {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                _ = session.cancelled() => Err(disconnected()),
+                _ = session.cancelled() => Err(Error::Disconnected),
                 error = receive(failed) => Err(error.unwrap_or_else(|error| error)),
                 result = transfer.download(output, size, accepted, &cancel) => result,
             };
@@ -1037,7 +1063,7 @@ impl SoulseekClient {
             return Err(Error::Cancelled);
         }
         if self.inner.transfers.registry().session.is_cancelled() {
-            return Err(disconnected());
+            return Err(Error::Disconnected);
         }
         let size = input.size;
         let token = token.unwrap_or_else(|| self.get_next_token());
@@ -1059,7 +1085,7 @@ impl SoulseekClient {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                _ = session.cancelled() => Err(disconnected()),
+                _ = session.cancelled() => Err(Error::Disconnected),
                 result = transfer.upload(input, &cancel, &mut peer) => result,
             };
             transfer.finish(&result);
