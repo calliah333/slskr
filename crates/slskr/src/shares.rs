@@ -600,6 +600,16 @@ impl ShareService {
         share.resolve(&remote, parent, name)
     }
 
+    /// False if no shared file can match `query`; cheap enough for an async worker. True
+    /// while the current snapshot has no index yet.
+    pub fn may_match(&self, query: &soulseek::SearchQuery) -> bool {
+        self.snapshot()
+            .is_some_and(|snapshot| match snapshot.index.get() {
+                Some(Some(index)) => index.may_match(&query.matcher()),
+                _ => true,
+            })
+    }
+
     /// Returns at most `limit` shared files matching `query`, in share order.
     /// Candidates come from the snapshot's word index and collection stops
     /// once the limit is reached, so broad queries stay bounded.
@@ -1067,7 +1077,7 @@ mod tests {
     fn indexed_search_matches_linear_scan() {
         use rand::{Rng, SeedableRng, seq::IndexedRandom};
         let snapshot = synthetic_snapshot(7, 3, 60, 12, 40);
-        assert!(snapshot.search_index().is_some());
+        let index = snapshot.search_index().unwrap();
         let rng = &mut rand::rngs::StdRng::seed_from_u64(11);
         let mut queries: Vec<String> = [
             "",
@@ -1123,8 +1133,13 @@ mod tests {
             queries.push(query);
         }
         let mut nonempty = 0;
+        let mut ruled_out = 0;
         for text in &queries {
             let query = soulseek::SearchQuery::parse(text);
+            if !index.may_match(&query.matcher()) {
+                ruled_out += 1;
+                assert_eq!(run_search(&snapshot, &query, 1, true), [""; 0], "{text:?}");
+            }
             for limit in [0, 1, 3, 50, usize::MAX] {
                 let expected = run_search(&snapshot, &query, limit, true);
                 assert_eq!(
@@ -1136,6 +1151,7 @@ mod tests {
             }
         }
         assert!(nonempty > queries.len(), "corpus should produce matches");
+        assert!(ruled_out > 10, "only {ruled_out} ruled out");
         // An exclusion phrase made of several words still filters.
         let exclusions = soulseek::SearchQuery::with_exclusions(
             WORDS.choose(rng).unwrap(),

@@ -1610,6 +1610,23 @@ impl TransferService {
         Ok(transfers)
     }
 
+    /// The next `limit` rows of the unpaged list (see [`store::list_part`]).
+    async fn list_part(
+        &self,
+        direction: TransferDirection,
+        filter: store::ListFilter,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<Transfer>, Option<i64>)> {
+        let include_removed = filter.include_removed;
+        let (mut transfers, next) =
+            store::list_part(self.database(), direction, filter, limit).await?;
+        self.overlay(&mut transfers);
+        if !include_removed {
+            transfers.retain(|t| !t.removed);
+        }
+        Ok((transfers, next))
+    }
+
     async fn summary(
         &self,
         direction: TransferDirection,

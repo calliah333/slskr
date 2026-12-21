@@ -214,6 +214,10 @@ the text, ignoring case. The summary counts every transfer in the list by state,
 stored; without `username` and `query` it reads counts kept as rows change, so it stays
 cheap on lists with hundreds of thousands of rows.
 
+Without `recent_completed` and `query`, the whole list is sent while it is read, so
+transfers that change meanwhile appear in either state and an error cuts the response
+short instead of changing its status.
+
 Transfer lists include a weak `ETag` when the snapshot is stable. Clients that still
 hold that snapshot can send the tag as `If-None-Match` on the same list URL and keep
 the snapshot on a bodyless `304`. Lists with live transfers or changing elapsed time

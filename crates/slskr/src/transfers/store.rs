@@ -215,14 +215,15 @@ pub(crate) fn state_to_bits(state: TransferState) -> u32 {
     }
 }
 
-/// `SELECT <the columns [`transfer`] reads> FROM transfer_details <rest>`, as a constant
-/// for `prepare_cached`. `seq` is the row's `rowid`.
+/// `SELECT <the columns [`transfer`] reads, and seq> FROM transfer_details <rest>`, as a
+/// constant for `prepare_cached`. `seq` is the row's `rowid`.
 macro_rules! select {
     ($($rest:literal),+) => {
         concat!(
             "SELECT id, batch_id, username, direction, filename, size, state, requested_at, \
              enqueued_at, started_at, ended_at, bytes_transferred, average_speed, place_in_queue, \
-             exception, attempts, next_attempt_at, removed, root FROM transfer_details ",
+             exception, attempts, next_attempt_at, removed, root, seq \
+             FROM transfer_details ",
             $($rest),+
         )
     };
@@ -247,6 +248,9 @@ pub(crate) struct ListFilter {
     pub(crate) completed: CompletedFilter,
     /// Lower-case text the user name or the file name contains.
     pub(crate) query: Option<String>,
+    /// Only rows after the one with this `seq`: where a [part of the list](list_part) starts.
+    #[serde(skip)]
+    pub(crate) after: Option<i64>,
 }
 
 /// The rows the text filter matches: those of the files whose path, or of the users whose
@@ -393,6 +397,10 @@ impl ListFilter {
         if let Some(username) = &self.username {
             sql.push_str(" AND username = :username");
             params.push((":username", Value::Text(username.clone())));
+        }
+        if let Some(after) = self.after {
+            sql.push_str(" AND seq > :after");
+            params.push((":after", Value::Integer(after)));
         }
         if let Some(query) = &self.query {
             sql.push_str(match plan {
@@ -771,6 +779,32 @@ pub(super) async fn list(
             wanted.map(|(_, wanted)| wanted),
         );
         run(plan, Some(&matches))
+    })
+    .await
+}
+
+/// The first `limit` rows of the unpaged list without a text filter, and the `after` of the
+/// next part unless the list has ended.
+pub(super) async fn list_part(
+    db: &Database,
+    direction: TransferDirection,
+    filter: ListFilter,
+    limit: usize,
+) -> anyhow::Result<(Vec<Transfer>, Option<i64>)> {
+    db.call(move |db| {
+        let (mut sql, mut params) = filter.sql(direction, Plan::Scan);
+        sql.push_str(" LIMIT :limit");
+        params.push((":limit", Value::Integer(limit as i64)));
+        let mut last = None;
+        let rows = db
+            .prepare_cached(&sql)?
+            .query_map(named(&params).as_slice(), |row| {
+                last = Some(row.get("seq")?);
+                transfer(row)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = last.filter(|_| rows.len() == limit);
+        Ok((rows, next))
     })
     .await
 }

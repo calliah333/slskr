@@ -111,6 +111,21 @@ impl SearchIndex {
         Either::Right(matching.kmerge().dedup())
     }
 
+    /// Whether a file may match, without checking filenames or scanning the vocabulary:
+    /// false only when no file contains every exact word.
+    pub(super) fn may_match(&self, matcher: &SearchMatcher) -> bool {
+        let mut lists = Vec::new();
+        for token in matcher.required_tokens() {
+            if let RequiredToken::Exact(word) = token {
+                let Some(ids) = self.postings.get(word) else {
+                    return false;
+                };
+                lists.push(ids.as_slice());
+            }
+        }
+        lists.is_empty() || intersect(lists).next().is_some()
+    }
+
     /// Finds the directory and file an id names.
     pub(super) fn locate(&self, id: u32) -> Located<'_> {
         let directory = self.directories.partition_point(|dir| dir.first <= id) - 1;

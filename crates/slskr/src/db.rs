@@ -16,6 +16,9 @@ use crate::profiling;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Page cache per connection, in KiB (a negative `cache_size`).
 const CACHE_KIB: i64 = 8 * 1024;
+/// Page cache of a read-only connection. Reports scan far more than any cache holds, so the
+/// operating system's file cache serves them as fast and is not kept per connection.
+const READER_CACHE_KIB: i64 = 2 * 1024;
 /// Size the WAL file is truncated to after a checkpoint, so one large write does not leave
 /// a large file behind. Checkpoints themselves use SQLite's default (every 1000 pages).
 const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
@@ -69,7 +72,7 @@ impl Database {
             Connection::open(path)?
         };
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        tune(&connection)?;
+        tune(&connection, CACHE_KIB)?;
         functions(&connection)?;
         if !in_memory {
             // Before the journal mode: on a new file this must precede the first write.
@@ -128,7 +131,7 @@ impl Database {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        tune(&connection)?;
+        tune(&connection, READER_CACHE_KIB)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 connection: Arc::new(Mutex::new(Slot {
@@ -208,12 +211,12 @@ impl Database {
 }
 
 /// Per-connection settings shared by the writer and readers.
-fn tune(connection: &Connection) -> rusqlite::Result<()> {
+fn tune(connection: &Connection, cache_kib: i64) -> rusqlite::Result<()> {
     // `rarray(?)`: a bound list of values as a table.
     rusqlite::vtab::array::load_module(connection)?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "temp_store", "MEMORY")?;
-    connection.pragma_update(None, "cache_size", -CACHE_KIB)?;
+    connection.pragma_update(None, "cache_size", -cache_kib)?;
     connection.pragma_update(None, "analysis_limit", ANALYSIS_LIMIT)
 }
 

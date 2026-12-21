@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use axum::{
+    body::{Body, Bytes},
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -126,6 +127,9 @@ async fn list<const UPLOAD: bool>(
     });
     let (mut response, tag) = if if_none_match(&headers, tag.as_deref()) {
         (StatusCode::NOT_MODIFIED.into_response(), tag)
+    } else if filter.recent_completed.is_none() && filter.query.is_none() {
+        // Every write changes the revision, so this tag is out of date once one happens.
+        (stream_list(transfers.clone(), direction, filter), tag)
     } else {
         let snapshot = transfers.list(direction, filter).await?;
         // The SQL read and live overlay are separate. Only tag stable snapshots.
@@ -147,6 +151,44 @@ async fn list<const UPLOAD: bool>(
         HeaderValue::from_static("private, no-store"),
     );
     Ok(response)
+}
+
+/// The whole list, read and sent in parts: it can be hundreds of megabytes.
+fn stream_list(
+    transfers: super::TransferService,
+    direction: TransferDirection,
+    filter: ListFilter,
+) -> Response {
+    const PART: usize = if cfg!(test) { 3 } else { 1000 };
+    // What the next part reads, and what comes before its first row.
+    let parts = futures::stream::try_unfold(Some((filter, b'[')), move |part| {
+        let transfers = transfers.clone();
+        async move {
+            let Some((mut filter, mut separator)) = part else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let (rows, next) = transfers.list_part(direction, filter.clone(), PART).await?;
+            let mut json = Vec::new();
+            for row in &rows {
+                json.push(separator);
+                serde_json::to_writer(&mut json, row)?;
+                separator = b',';
+            }
+            if next.is_none() {
+                if separator == b'[' {
+                    json.push(b'[');
+                }
+                json.push(b']');
+            }
+            let part = next.map(|after| {
+                filter.after = Some(after);
+                (filter, separator)
+            });
+            Ok(Some((Bytes::from(json), part)))
+        }
+    });
+    let json = HeaderValue::from_static("application/json");
+    ([(header::CONTENT_TYPE, json)], Body::from_stream(parts)).into_response()
 }
 
 /// Counts of the list by state (`TransferListSummary`); `username` and `query` filter it
@@ -482,7 +524,38 @@ async fn get_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfers::{
+        new_transfer,
+        tests::{OFFLINE, test_service},
+    };
     use std::assert_matches;
+
+    #[tokio::test]
+    async fn streamed_lists_equal_the_list_read_at_once() {
+        let (service, _app, _dir) = test_service(OFFLINE).await;
+        let direction = TransferDirection::Upload;
+        // Parts hold three rows: no row, a part, a whole one, and one that goes on.
+        for total in 0..8 {
+            for include_removed in [false, true] {
+                let filter = ListFilter {
+                    include_removed,
+                    ..ListFilter::default()
+                };
+                let streamed = stream_list(service.clone(), direction, filter.clone());
+                let body = axum::body::to_bytes(streamed.into_body(), usize::MAX).await;
+                let listed = service.list(direction, filter).await.unwrap();
+                assert_eq!(
+                    listed.len(),
+                    if include_removed { total } else { total / 2 }
+                );
+                assert_eq!(body.unwrap(), serde_json::to_vec(&listed).unwrap());
+            }
+            // The first of each pair is removed, so whole parts can turn out empty.
+            let mut t = new_transfer(direction, "peer", total.to_string(), 1, None);
+            t.removed = total % 2 == 0;
+            store::insert(service.database(), vec![t]).await.unwrap();
+        }
+    }
 
     #[test]
     fn enqueue_validation_and_status() {

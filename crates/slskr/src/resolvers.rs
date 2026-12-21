@@ -150,6 +150,7 @@ impl Resolvers for AppResolvers {
                     .reading()
                     .iter()
                     .any(|filter| filter.is_match(&query.search_text))
+                || !app.services.shares.may_match(&query)
             {
                 return None;
             }
