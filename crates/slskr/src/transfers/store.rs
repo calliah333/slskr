@@ -78,6 +78,9 @@ CREATE INDEX ix_transfers_file ON transfers(direction, username, filename);
         reached INTEGER NOT NULL, last INTEGER NOT NULL,
         PRIMARY KEY (username, filename)
     ) WITHOUT ROWID;",
+    // For retention, which runs every minute and must not read the removed rows again.
+    "CREATE INDEX ix_transfers_retention ON transfers(direction, state, ended_at)
+         WHERE removed = 0 AND ended_at IS NOT NULL;",
 ];
 
 /// `error` with the IPv4 peer addresses in it (`a.b.c.d` or `a.b.c.d:port`) replaced by
@@ -1015,17 +1018,6 @@ pub(super) async fn find(
     .await
 }
 
-pub(super) async fn set_position(db: &Database, id: String, position: u32) -> anyhow::Result<()> {
-    db.call(move |db| {
-        db.execute(
-            "UPDATE transfers SET place_in_queue = ?2 WHERE id = ?1",
-            params![key(&id), position],
-        )
-    })
-    .await?;
-    Ok(())
-}
-
 /// Removes one transfer, or every completed one, from the list. Returns the ids removed.
 pub(super) async fn remove(
     db: &Database,
@@ -1081,6 +1073,9 @@ fn batch_metadata(db: &Connection, id: &str) -> rusqlite::Result<Option<Batch>> 
     })).optional()
 }
 
+const PRUNE: &str = "UPDATE transfers SET removed = 1 WHERE direction = ?1 AND state = ?2
+    AND removed = 0 AND ended_at <= ?3 RETURNING id";
+
 /// Removes completed transfers older than the retention rules allow from the list.
 /// Returns the ids removed.
 pub(super) async fn prune(db: &Database, r: &RetentionConfig) -> anyhow::Result<Vec<String>> {
@@ -1109,10 +1104,7 @@ pub(super) async fn prune(db: &Database, r: &RetentionConfig) -> anyhow::Result<
         let now = Timestamp::now();
         let mut removed = Vec::new();
         {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE transfers SET removed = 1 WHERE direction = ?1 AND state = ?2
-                AND NOT removed AND ended_at <= ?3 RETURNING id",
-            )?;
+            let mut stmt = tx.prepare_cached(PRUNE)?;
             for (direction, [succeeded, cancelled, errored, failed]) in rules {
                 for (state, age) in [
                     (48, succeeded),
@@ -1182,6 +1174,20 @@ mod tests {
 
     fn upload(user: &str, file: &str, size: u64) -> Transfer {
         new_transfer(TransferDirection::Upload, user, file.into(), size, None)
+    }
+
+    #[tokio::test]
+    async fn retention_reads_only_listed_rows() {
+        let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
+        let plan = db.call(|db| {
+            db.query_row(
+                &format!("EXPLAIN QUERY PLAN {PRUNE}"),
+                params!["Upload", 48, 0],
+                |row| row.get::<_, String>(3),
+            )
+        });
+        let plan = plan.await.unwrap();
+        assert!(plan.contains("ix_transfers_retention"), "{plan}");
     }
 
     /// The text filter's results as the filter defined them, testing every row.

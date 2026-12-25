@@ -437,7 +437,7 @@ async fn invalid_requests_list_every_problem() {
             &[],
             json!({
                 "web": {"username": "  ", "password": "short"},
-                "soulseek": {"username": " padded", "password": ""},
+                "soulseek": {"username": " padded", "password": "  "},
                 "shares": [missing, file, "relative/music", shared.path()]
             }),
         )
@@ -756,13 +756,11 @@ fn codes_and_urls() {
     assert_eq!(normalize_code(" abcd-efgh jkmn\n"), "ABCDEFGHJKMN");
     assert_eq!(format_code("ABCDEFGHJKMN"), "ABCD-EFGH-JKMN");
     assert_eq!(
-        open_url(&{
-            let mut config = Config::default();
-            config.web.listen = "0.0.0.0:5030".parse().unwrap();
-            config.web.url_base = "/client".into();
-            config
-        }),
+        open_url("0.0.0.0:5030".parse().unwrap(), "/client"),
         "http://localhost:5030/client/setup"
     );
-    assert_eq!(open_url(&Config::default()), "http://127.0.0.1:5031/setup");
+    assert_eq!(
+        open_url("127.0.0.1:5031".parse().unwrap(), "/"),
+        "http://127.0.0.1:5031/setup"
+    );
 }

@@ -325,8 +325,10 @@ impl ShareService {
         let service = self.clone();
         tokio::spawn(async move {
             let mut configured = ScanOptions::new(&options.borrow_and_update());
-            let hour = Duration::from_hours(1);
-            let mut rescan = tokio::time::interval_at(tokio::time::Instant::now() + hour, hour);
+            let minute = Duration::from_mins(1);
+            let mut rescan = tokio::time::interval_at(tokio::time::Instant::now() + minute, minute);
+            rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut attempted = tokio::time::Instant::now();
             service.announce().await;
             loop {
                 tokio::select! {
@@ -352,9 +354,12 @@ impl ShareService {
                     },
                     _ = rescan.tick() => {
                         let options = service.0.core.options.get();
-                        if options.shares.rescan_interval.is_some() && service.needs_scan(&options)
-                        {
-                            service.launch_scan();
+                        // A failing scan is retried after the interval, or an hour.
+                        let due = options.shares.rescan_interval.is_some_and(|interval| {
+                            attempted.elapsed() >= interval.min(Duration::from_hours(1))
+                        });
+                        if due && service.needs_scan(&options) && service.launch_scan().is_some() {
+                            attempted = tokio::time::Instant::now();
                         }
                     },
                 }
@@ -612,10 +617,7 @@ impl ShareService {
     pub fn shares(&self) -> Vec<Share> {
         let options = self.0.core.options.get();
         let snapshot = self.snapshot_for(&options);
-        let mut specs: Vec<_> = scan::specs(&options.shares.directories).collect();
-        specs.sort_by_key(|spec| std::cmp::Reverse(spec.local.as_os_str().len()));
-        specs
-            .into_iter()
+        scan::specs(&options.shares.directories)
             .map(|spec| share_model(spec, snapshot.as_deref()))
             .collect()
     }

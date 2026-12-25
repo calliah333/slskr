@@ -79,7 +79,7 @@ fn list_filter(Query(mut filter): Query<ListFilter>) -> ListFilter {
 fn throttled() -> ApiError {
     ApiError::Status(
         StatusCode::TOO_MANY_REQUESTS,
-        "Only one enqueue request may run at a time; retry when the previous one completes".into(),
+        "Too many enqueue requests are running; retry when one completes".into(),
     )
 }
 
@@ -265,13 +265,7 @@ async fn position(
     if app.services.users.is_blacklisted(&transfer.username, None) {
         return Err(ApiError::not_found());
     }
-    let place_in_queue = transfers
-        .download_position(&transfer)
-        .await
-        .map_err(|error| match error.downcast::<soulseek::Error>() {
-            Ok(error) => ApiError::from(error),
-            Err(error) => ApiError::Internal(error),
-        })?;
+    let place_in_queue = transfers.download_position(&transfer).await?;
     Ok(Json(QueuePosition { place_in_queue }))
 }
 

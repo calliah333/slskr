@@ -7,10 +7,9 @@
 //! whose queue overflows is closed with [`CLOSE_TOO_SLOW`]; the client reconnects and gets
 //! fresh snapshots. Both end on close, on error, and on daemon shutdown.
 
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
-    Router,
     body::Bytes,
     extract::{
         FromRequestParts, Request,
@@ -18,39 +17,26 @@ use axum::{
     },
     http::{HeaderMap, Method, Uri},
     response::{IntoResponse, Response},
-    routing::get,
 };
 use futures::{
     SinkExt, StreamExt,
-    future::BoxFuture,
     stream::{SplitSink, SplitStream},
 };
 use slskr_types::realtime::{
-    CLOSE_TIMEOUT, CLOSE_TOO_SLOW, CLOSE_UNAUTHORIZED, Command, Event, MAX_CLIENT_MESSAGE, PATH,
-    Topic,
+    CLOSE_TIMEOUT, CLOSE_TOO_SLOW, CLOSE_UNAUTHORIZED, Command, Event, MAX_CLIENT_MESSAGE, Topic,
 };
-use std::net::SocketAddr;
 use tokio::{
     sync::{broadcast::error::RecvError, mpsc, oneshot},
     time::{Instant, MissedTickBehavior},
 };
-use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use super::EventBus;
+use crate::app::AppState;
 use crate::auth::{Auth, Principal, Role, remote_addr};
 use crate::http::ApiError;
 
 /// How long the writer may take to deliver the close frame before the socket is dropped.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
-
-/// The current value of a topic, for new subscribers.
-pub trait Snapshots: Send + Sync + 'static {
-    /// The snapshot of `topic` and the bus sequence number it includes: read
-    /// [`EventBus::seq`] before reading the data, or atomically with it. May read a
-    /// database; the connection's queued events wait meanwhile.
-    fn snapshot<'a>(&'a self, topic: Topic, bus: &'a EventBus) -> BoxFuture<'a, (u64, Event)>;
-}
 
 /// Per-connection limits.
 #[derive(Debug, Clone, Copy)]
@@ -76,11 +62,8 @@ impl Default for Limits {
 /// The `/api/events` endpoint.
 #[derive(Clone)]
 pub struct EventsEndpoint {
-    auth: Auth,
-    bus: EventBus,
-    snapshots: Arc<dyn Snapshots>,
-    shutdown: CancellationToken,
-    limits: Limits,
+    pub app: AppState,
+    pub limits: Limits,
 }
 
 /// What authenticated the upgrade, kept to re-check it while the socket is open.
@@ -98,34 +81,9 @@ enum Close {
 }
 
 impl EventsEndpoint {
-    pub fn new(
-        auth: Auth,
-        bus: EventBus,
-        snapshots: Arc<dyn Snapshots>,
-        shutdown: CancellationToken,
-        limits: Limits,
-    ) -> Self {
-        Self {
-            auth,
-            bus,
-            snapshots,
-            shutdown,
-            limits,
-        }
-    }
-
-    /// Routes [`PATH`] to this endpoint (the daemon routes it with `bootstrap::api_routes`).
-    pub fn router<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
-        let endpoint = self.clone();
-        Router::new().route(
-            PATH,
-            get(move |request: Request| endpoint.clone().upgrade(request)),
-        )
-    }
-
     pub async fn upgrade(self, request: Request) -> Response {
         let (mut parts, _) = request.into_parts();
-        let principal = match self.auth.authenticate_request(&parts) {
+        let principal = match self.app.auth.authenticate_request(&parts) {
             Ok(principal) => principal,
             Err(error) => return error.into_response(),
         };
@@ -175,11 +133,11 @@ impl EventsEndpoint {
     ) -> Close {
         let mut session = Session {
             endpoint: self,
-            connection: self.bus.connection(),
+            connection: self.app.bus.connection(),
             skip: [0; Topic::ALL.len()],
             queue,
         };
-        let mut published = self.bus.receiver();
+        let mut published = self.app.bus.receiver();
         let period = self.limits.ping_interval;
         let mut ping = tokio::time::interval_at(Instant::now() + period, period);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -188,7 +146,7 @@ impl EventsEndpoint {
         loop {
             let result = tokio::select! {
                 biased;
-                () = self.shutdown.cancelled() => Err(Close::Frame(close_code::AWAY, "server shutting down")),
+                () = self.app.shutdown.cancelled() => Err(Close::Frame(close_code::AWAY, "server shutting down")),
                 frame = stream.next() => {
                     last_seen = Instant::now();
                     match frame {
@@ -283,11 +241,7 @@ impl Session<'_> {
                     }
                     // Register first so publishers send every change after the snapshot.
                     self.connection.subscribe(topic);
-                    let (seq, snapshot) = self
-                        .endpoint
-                        .snapshots
-                        .snapshot(topic, &self.endpoint.bus)
-                        .await;
+                    let (seq, snapshot) = self.endpoint.app.snapshot(topic).await;
                     self.skip[topic.index()] = seq;
                     self.event(&snapshot)?;
                 }
@@ -307,7 +261,7 @@ impl Session<'_> {
         principal: &mut Principal,
         credentials: &Credentials,
     ) -> Result<(), Close> {
-        let current = reauthenticate(&self.endpoint.auth, credentials)
+        let current = reauthenticate(&self.endpoint.app.auth, credentials)
             .map_err(|_| Close::Frame(CLOSE_UNAUTHORIZED, "unauthorized"))?;
         for topic in Topic::ALL {
             if self.connection.contains(topic) && !allowed(&current, topic) {

@@ -22,7 +22,7 @@ use std::{
     collections::BTreeSet,
     net::{IpAddr, SocketAddr},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -107,6 +107,7 @@ impl Default for Setup {
             failures: FailureLimiter::new(MAX_FAILURES, FAILURE_WINDOW, TRACKED_ADDRESSES),
             completing: tokio::sync::Mutex::default(),
             login_test: tokio::sync::Mutex::default(),
+            listening: OnceLock::new(),
         }))
     }
 }
@@ -119,6 +120,8 @@ struct Inner {
     completing: tokio::sync::Mutex<()>,
     /// One Soulseek login test at a time.
     login_test: tokio::sync::Mutex<()>,
+    /// The bound web address: `web.listen` may leave the port to the system.
+    listening: OnceLock<SocketAddr>,
 }
 
 /// A refused setup code.
@@ -131,6 +134,11 @@ pub enum CodeError {
 }
 
 impl Setup {
+    /// Announces setup at the address the web server is bound to.
+    pub fn listening_on(&self, address: SocketAddr) {
+        let _ = self.0.listening.set(address);
+    }
+
     /// Creates a code when `required` and none exists, returning it (formatted) to announce;
     /// forgets the code and the failure counts when setup is not required.
     pub fn refresh(&self, required: bool) -> Option<String> {
@@ -230,23 +238,24 @@ fn password_missing(config: &Config) -> bool {
 pub fn sync(app: &AppState) -> bool {
     let required = required(app);
     if let Some(code) = app.setup.refresh(required) {
-        announce(&open_url(app.options.startup()), &code);
+        let web = &app.options.startup().web;
+        let listen = app.setup.0.listening.get().copied();
+        announce(
+            &open_url(listen.unwrap_or(web.listen), &web.url_base),
+            &code,
+        );
     }
     required
 }
 
-/// `http://<web.listen><url_base>/setup`, with `localhost` for a wildcard listen address.
-fn open_url(config: &Config) -> String {
-    let listen = config.web.listen;
+/// `http://<listen><url_base>/setup`, with `localhost` for a wildcard listen address.
+fn open_url(listen: SocketAddr, url_base: &str) -> String {
     let host = if listen.ip().is_unspecified() {
         format!("localhost:{}", listen.port())
     } else {
         listen.to_string()
     };
-    format!(
-        "http://{host}{}/setup",
-        config.web.url_base.trim_end_matches('/')
-    )
+    format!("http://{host}{}/setup", url_base.trim_end_matches('/'))
 }
 
 fn announce(url: &str, code: &str) {
@@ -603,7 +612,7 @@ fn soulseek_errors(credentials: &Credentials) -> Vec<String> {
     let mut errors: Vec<String> = soulseek_username_error(&credentials.username)
         .into_iter()
         .collect();
-    if credentials.password.is_empty() {
+    if credentials.password.trim().is_empty() {
         errors.push("soulseek.password may not be blank".into());
     }
     errors

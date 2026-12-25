@@ -18,19 +18,11 @@ use super::{Attribute, NamedAttribute};
 /// The audio format whose properties are read for files with this lowercase
 /// extension; `None` for files that are not read.
 pub(super) fn file_type(extension: &str) -> Option<FileType> {
-    Some(match extension {
-        "aac" => FileType::Aac,
-        "aiff" => FileType::Aiff,
-        "ape" => FileType::Ape,
-        "flac" => FileType::Flac,
-        "aax" | "m4a" | "m4b" | "m4p" | "m4v" | "mp4" => FileType::Mp4,
-        "mp3" => FileType::Mpeg,
-        "mpc" | "mpp" => FileType::Mpc,
-        "ogg" | "oga" => FileType::Vorbis,
-        "wav" => FileType::Wav,
-        "wv" => FileType::WavPack,
-        _ => return None,
-    })
+    match extension {
+        "aax" => Some(FileType::Mp4),
+        "oga" => Some(FileType::Vorbis),
+        _ => FileType::from_ext(extension),
+    }
 }
 
 /// Reads the properties of a relative path inside the share opened as
@@ -237,6 +229,19 @@ mod tests {
             [(Duration, 1), (SampleRate, 8_000), (BitDepth, 16)]
         );
         assert!(read_properties(Cursor::new(b"not a WAV file"), FileType::Wav).is_none());
+    }
+
+    #[test]
+    fn every_format_lofty_reads_is_probed() {
+        for (extension, expected) in [
+            ("opus", Some(FileType::Opus)),
+            ("aif", Some(FileType::Aiff)),
+            ("oga", Some(FileType::Vorbis)),
+            ("aax", Some(FileType::Mp4)),
+            ("jpg", None),
+        ] {
+            assert_eq!(file_type(extension), expected, "{extension}");
+        }
     }
 
     #[test]

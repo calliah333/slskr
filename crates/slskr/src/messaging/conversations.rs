@@ -562,32 +562,51 @@ async fn close(
     ApiError::no_content_if(conversations.close(username).await?)
 }
 
-/// Sends a message (201 with the stored message). Messages to blacklisted users are
-/// silently dropped (204).
+/// Sends a message (201 with the stored message).
 async fn send(
     _: RequireReadWrite,
     State(app): State<AppState>,
     Path(username): Path<String>,
     Json(request): Json<SendMessage>,
-) -> ApiResult<axum::response::Response> {
-    use axum::response::IntoResponse;
+) -> ApiResult<(StatusCode, Json<PrivateMessage>)> {
     if request.message.is_empty() {
         return Err(ApiError::bad_request("message must not be empty"));
     }
     if app.services.users.is_blacklisted(&username, None) {
-        return Ok(StatusCode::NO_CONTENT.into_response());
+        return Err(ApiError::Conflict(format!("{username} is blacklisted")));
     }
     let message = app
         .services
         .conversations
         .send(username, request.message)
         .await?;
-    Ok((StatusCode::CREATED, Json(message)).into_response())
+    Ok((StatusCode::CREATED, Json(message)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_message_to_a_blacklisted_user_is_refused() {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use tower::ServiceExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            "[soulseek]\nconnect = false\n[web]\nauth = false\n[blacklist]\nusers = [\"bob\"]\n";
+        let app = crate::bootstrap::test_app(dir.path(), config, &[])
+            .await
+            .unwrap();
+        let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let request = Request::post("/api/conversations/bob/messages")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(local))
+            .body(Body::from(r#"{"message":"hi"}"#))
+            .unwrap();
+        let response = crate::bootstrap::router(&app).oneshot(request).await;
+        assert_eq!(response.unwrap().status(), StatusCode::CONFLICT);
+    }
 
     #[tokio::test]
     async fn acknowledging_is_independent_of_history_limit_and_only_marks_selected_rows() {

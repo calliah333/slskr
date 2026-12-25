@@ -30,8 +30,8 @@ keeps it in step with the router.
   resource; `405` method not allowed; `409` conflicting state (already exists, not logged
   in to Soulseek, a pinned setting); `413` body too large; `415` missing JSON content type
   or unsupported request encoding;
-  `422` well-formed JSON of the wrong shape; `429` another enqueue request or login test is
-  running, or too many failed sign-ins or wrong setup codes (with `Retry-After`); `500` an unexpected failure;
+  `422` well-formed JSON of the wrong shape; `429` too many enqueue requests are running or
+  another login test is, or too many failed sign-ins or wrong setup codes (with `Retry-After`); `500` an unexpected failure;
   `503` first-run setup is required (`{"error": "setup required"}`, see
   [below](#first-run-setup)), or the server connection dropped while a room request was
   pending; `504` a peer or the server did not answer in time.
@@ -182,7 +182,7 @@ purpose, so keep administrator access to trusted people.
 | DELETE | `/api/conversations/{username}` | readwrite | | 204; closes it until a new message arrives |
 | POST | `/api/conversations/{username}/ack` | readwrite | | 204; acknowledges every message |
 | GET | `/api/conversations/{username}/messages` | readonly | `?unacknowledged_only=false` | `[PrivateMessage]` |
-| POST | `/api/conversations/{username}/messages` | readwrite | `SendMessage` `{message}` | 201 `PrivateMessage` |
+| POST | `/api/conversations/{username}/messages` | readwrite | `SendMessage` `{message}` | 201 `PrivateMessage`; 409 to a blacklisted user |
 | POST | `/api/conversations/{username}/messages/{id}/ack` | readwrite | | 204 |
 | GET | `/api/rooms` | readonly | | `[RoomInfo]`, the rooms on the server |
 | GET | `/api/rooms/joined` | readonly | | `[string]`, joined room names |

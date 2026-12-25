@@ -145,6 +145,8 @@ fn negotiates_precompressed_variants() {
     for (accept, encoding, etag) in [
         ("gzip, deflate, br, zstd", Some("br"), "\"abc-br\""),
         ("gzip;q=0.5, br;q=0", Some("gzip"), "\"abc-gzip\""),
+        ("gzip;q=1, br;q=0.1", Some("gzip"), "\"abc-gzip\""),
+        ("BR;Q=0, gzip", Some("gzip"), "\"abc-gzip\""),
         ("identity", None, "\"abc\""),
         ("", None, "\"abc\""),
     ] {

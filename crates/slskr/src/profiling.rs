@@ -151,94 +151,129 @@ fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Appends the profiling metrics in the Prometheus text format. Needs a Tokio runtime.
+/// Appends the profiling metrics in the Prometheus text format, one family after the
+/// other. Needs a Tokio runtime.
 pub fn render(text: &mut String) {
-    for (name, kind, help) in [
-        (
-            "db_calls",
-            "counter",
-            "Database calls, by database and call site",
-        ),
-        (
-            "db_wait_seconds",
-            "counter",
-            "Time database calls waited for the connection",
-        ),
-        ("db_run_seconds", "counter", "Time database calls ran"),
-        (
-            "db_run_max_seconds",
-            "gauge",
-            "Longest run of a database call",
-        ),
-        (
-            "http_requests",
-            "counter",
-            "API requests, by method and route",
-        ),
-        (
-            "http_seconds",
-            "counter",
-            "Time spent answering API requests",
-        ),
-        ("http_max_seconds", "gauge", "Longest API request"),
-        (
-            "transfers_ended",
-            "counter",
-            "Ended transfers, by direction and state",
-        ),
-        (
-            "uploads_held",
-            "counter",
-            "Uploads held back after repeated failures",
-        ),
-        ("uploads_holding", "gauge", "Uploads held back right now"),
-        ("cpu_seconds", "counter", "CPU time of the process"),
-        ("resident_bytes", "gauge", "Resident memory of the process"),
-        ("tasks", "gauge", "Live Tokio tasks"),
-    ] {
+    let mut family = |name: &str, kind: &str, help: &str, samples: Vec<(String, f64)>| {
         let _ = writeln!(
             text,
             "# HELP slskr_profile_{name} {help}\n# TYPE slskr_profile_{name} {kind}"
         );
-    }
-
-    let mut sample = |name: &str, labels: &str, value: f64| {
-        let _ = writeln!(text, "slskr_profile_{name}{labels} {value}");
+        for (labels, value) in samples {
+            let _ = writeln!(text, "slskr_profile_{name}{labels} {value}");
+        }
     };
+    let count = |timing: &Timing| timing.count.load(Relaxed) as f64;
     let seconds = |ns: &AtomicU64| ns.load(Relaxed) as f64 / 1e9;
-    for ((database, site), timing) in DB_SITES.locked().iter() {
-        let labels = format!(
-            "{{database=\"{}\",site=\"{}\"}}",
-            escape(database),
-            escape(&site_name(site))
-        );
-        sample("db_calls", &labels, timing.run.count.load(Relaxed) as f64);
-        sample("db_wait_seconds", &labels, seconds(&timing.wait.total_ns));
-        sample("db_run_seconds", &labels, seconds(&timing.run.total_ns));
-        sample("db_run_max_seconds", &labels, seconds(&timing.run.max_ns));
-    }
-    for ((method, route), timing) in HTTP_ROUTES.locked().iter() {
-        let labels = format!("{{method=\"{method}\",route=\"{}\"}}", escape(route));
-        sample("http_requests", &labels, timing.count.load(Relaxed) as f64);
-        sample("http_seconds", &labels, seconds(&timing.total_ns));
-        sample("http_max_seconds", &labels, seconds(&timing.max_ns));
-    }
-    for ((direction, state), count) in TRANSFER_ENDS.locked().iter() {
-        let labels = format!(
-            "{{direction=\"{}\",state=\"{}\"}}",
-            direction.as_str(),
-            state.as_str()
-        );
-        sample("transfers_ended", &labels, *count as f64);
-    }
-    sample("uploads_held", "", UPLOADS_HELD.load(Relaxed) as f64);
-    sample("uploads_holding", "", UPLOADS_HOLDING.load(Relaxed) as f64);
+
+    let sites = |value: &dyn Fn(&DbSite) -> f64| {
+        let sites = DB_SITES.locked();
+        let samples = sites.iter().map(|((database, site), timing)| {
+            let (database, site) = (escape(database), escape(&site_name(site)));
+            let labels = format!("{{database=\"{database}\",site=\"{site}\"}}");
+            (labels, value(timing))
+        });
+        samples.collect::<Vec<_>>()
+    };
+    family(
+        "db_calls",
+        "counter",
+        "Database calls, by database and call site",
+        sites(&|site| count(&site.run)),
+    );
+    family(
+        "db_wait_seconds",
+        "counter",
+        "Time database calls waited for the connection",
+        sites(&|site| seconds(&site.wait.total_ns)),
+    );
+    family(
+        "db_run_seconds",
+        "counter",
+        "Time database calls ran",
+        sites(&|site| seconds(&site.run.total_ns)),
+    );
+    family(
+        "db_run_max_seconds",
+        "gauge",
+        "Longest run of a database call",
+        sites(&|site| seconds(&site.run.max_ns)),
+    );
+
+    let routes = |value: &dyn Fn(&Timing) -> f64| {
+        let routes = HTTP_ROUTES.locked();
+        let samples = routes.iter().map(|((method, route), timing)| {
+            let labels = format!("{{method=\"{method}\",route=\"{}\"}}", escape(route));
+            (labels, value(timing))
+        });
+        samples.collect::<Vec<_>>()
+    };
+    family(
+        "http_requests",
+        "counter",
+        "API requests, by method and route",
+        routes(&count),
+    );
+    family(
+        "http_seconds",
+        "counter",
+        "Time spent answering API requests",
+        routes(&|route| seconds(&route.total_ns)),
+    );
+    family(
+        "http_max_seconds",
+        "gauge",
+        "Longest API request",
+        routes(&|route| seconds(&route.max_ns)),
+    );
+
+    let ended = TRANSFER_ENDS.locked();
+    let ended = ended.iter().map(|((direction, state), count)| {
+        let (direction, state) = (direction.as_str(), state.as_str());
+        let labels = format!("{{direction=\"{direction}\",state=\"{state}\"}}");
+        (labels, *count as f64)
+    });
+    family(
+        "transfers_ended",
+        "counter",
+        "Ended transfers, by direction and state",
+        ended.collect(),
+    );
+
+    let single = |value: f64| vec![(String::new(), value)];
+    family(
+        "uploads_held",
+        "counter",
+        "Uploads held back after repeated failures",
+        single(UPLOADS_HELD.load(Relaxed) as f64),
+    );
+    family(
+        "uploads_holding",
+        "gauge",
+        "Uploads held back right now",
+        single(UPLOADS_HOLDING.load(Relaxed) as f64),
+    );
     if let Some((cpu, resident)) = process_usage() {
-        sample("cpu_seconds", "", cpu);
-        sample("resident_bytes", "", resident as f64);
+        family(
+            "cpu_seconds",
+            "counter",
+            "CPU time of the process",
+            single(cpu),
+        );
+        family(
+            "resident_bytes",
+            "gauge",
+            "Resident memory of the process",
+            single(resident as f64),
+        );
     }
     let tasks = tokio::runtime::Handle::current().metrics();
-    sample("tasks", "", tasks.num_alive_tasks() as f64);
+    family(
+        "tasks",
+        "gauge",
+        "Live Tokio tasks",
+        single(tasks.num_alive_tasks() as f64),
+    );
 }
 
 #[cfg(test)]
@@ -256,6 +291,15 @@ mod tests {
         let mut text = String::new();
         render(&mut text);
         assert!(text.contains("# TYPE slskr_profile_db_run_seconds counter\n"));
+        // Every sample follows the header of its own family.
+        let mut family = "";
+        for line in text.lines().filter(|line| !line.starts_with("# HELP")) {
+            if let Some(header) = line.strip_prefix("# TYPE ") {
+                family = header.split(' ').next().unwrap();
+            } else {
+                assert_eq!(line.split(['{', ' ']).next().unwrap(), family);
+            }
+        }
         assert!(
             text.contains(
                 "slskr_profile_db_calls{database=\"profiling-test\",site=\"profiling.rs:"

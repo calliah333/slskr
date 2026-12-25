@@ -233,13 +233,15 @@ fn respond(asset: Option<Asset>, request: &HeaderMap) -> Response {
     let Some(asset) = asset else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (encoding, body) = if let Some(br) = asset.br.as_ref().filter(|_| accepts(request, "br")) {
-        (Some("br"), br)
-    } else if let Some(gzip) = asset.gzip.as_ref().filter(|_| accepts(request, "gzip")) {
-        (Some("gzip"), gzip)
-    } else {
-        (None, &asset.body)
-    };
+    let (encoding, body) = [("gzip", &asset.gzip), ("br", &asset.br)]
+        .into_iter()
+        .filter_map(|(coding, body)| Some((quality(request, coding), coding, body.as_ref()?)))
+        .filter(|(quality, ..)| *quality > 0.0)
+        // The last of equals: brotli is smaller.
+        .max_by(|(a, ..), (b, ..)| a.total_cmp(b))
+        .map_or((None, &asset.body), |(_, coding, body)| {
+            (Some(coding), body)
+        });
     // Each representation gets its own strong ETag.
     let etag = match encoding {
         Some(encoding) => format!("{}-{encoding}\"", asset.etag.trim_end_matches('"')),
@@ -269,24 +271,23 @@ fn respond(asset: Option<Asset>, request: &HeaderMap) -> Response {
     (headers, Body::from(body.clone())).into_response()
 }
 
-/// Whether `Accept-Encoding` allows `coding` (listed without `q=0`).
-fn accepts(headers: &HeaderMap, coding: &str) -> bool {
+/// The preference (`q`, 1 by default) `Accept-Encoding` gives `coding`; 0 when it does not
+/// list it.
+fn quality(headers: &HeaderMap, coding: &str) -> f32 {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|item| {
-            let mut parts = item.split(';');
-            let name = parts.next().unwrap_or_default().trim();
-            name.eq_ignore_ascii_case(coding)
-                && parts.all(|param| {
-                    let param = param.trim();
-                    param
-                        .strip_prefix("q=")
-                        .is_none_or(|q| q.trim().parse::<f32>().is_ok_and(|q| q > 0.0))
-                })
+        .find_map(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            parts.next()?.eq_ignore_ascii_case(coding).then(|| {
+                parts
+                    .find_map(|param| param.strip_prefix("q=").or(param.strip_prefix("Q=")))
+                    .map_or(1.0, |q| q.trim().parse().unwrap_or(0.0))
+            })
         })
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]

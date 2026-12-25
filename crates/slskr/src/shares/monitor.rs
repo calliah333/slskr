@@ -42,21 +42,35 @@ impl ShareService {
         let changed = Arc::new(Notify::new());
         let mut scanned = self.0.changed.subscribe();
         let mut options = self.0.core.options.subscribe();
-        let mut watching: Option<(Vec<PathBuf>, RecommendedWatcher)> = None;
+        let mut watching: Option<(Vec<Root>, RecommendedWatcher)> = None;
         loop {
             let roots = self.watched_roots();
+            let roots = tokio::task::spawn_blocking(|| roots.into_iter().map(Root::new).collect())
+                .await
+                .unwrap_or_else(|_| Vec::new());
             if watching
                 .as_ref()
                 .is_none_or(|(current, _)| *current != roots)
             {
                 watching = None;
                 if !roots.is_empty() {
+                    let missed = &changed;
                     let (changed, ignored, task_roots) =
                         (changed.clone(), ignored.clone(), roots.clone());
-                    match tokio::task::spawn_blocking(move || watch(&task_roots, ignored, changed))
-                        .await
+                    match tokio::task::spawn_blocking(move || {
+                        watch(
+                            task_roots.iter().map(|root| root.path.as_path()),
+                            ignored,
+                            changed,
+                        )
+                    })
+                    .await
                     {
-                        Ok(Ok(watcher)) => watching = Some((roots, watcher)),
+                        Ok(Ok(watcher)) => {
+                            watching = Some((roots, watcher));
+                            // The last scan may have missed what changed before.
+                            missed.notify_one();
+                        }
                         Ok(Err(error)) => {
                             tracing::warn!(%error, "not watching shares for changes");
                         }
@@ -120,6 +134,28 @@ impl ShareService {
     }
 }
 
+/// A watched directory. A watch follows the directory itself, so one replaced at the same
+/// path needs a new watch.
+#[derive(Clone, PartialEq)]
+struct Root {
+    path: PathBuf,
+    /// Device and inode number.
+    identity: Option<(u64, u64)>,
+}
+
+impl Root {
+    fn new(path: PathBuf) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            path.metadata().ok().map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity = None;
+        Self { path, identity }
+    }
+}
+
 /// Waits until no change arrives for [`QUIET`], or [`MAX_DELAY`] has passed;
 /// false on shutdown.
 async fn settle(changed: &Notify, shutdown: &CancellationToken) -> bool {
@@ -135,8 +171,8 @@ async fn settle(changed: &Notify, shutdown: &CancellationToken) -> bool {
 
 /// Watches `roots` recursively without following symlinks, waking `changed`
 /// on every change outside the `ignored` directories.
-fn watch(
-    roots: &[PathBuf],
+fn watch<'a>(
+    roots: impl IntoIterator<Item = &'a Path>,
     ignored: Arc<[PathBuf]>,
     changed: Arc<Notify>,
 ) -> notify::Result<RecommendedWatcher> {
@@ -174,6 +210,19 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_root_is_another_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("music");
+        fs::create_dir(&path).unwrap();
+        let old = Root::new(path.clone());
+        assert!(old == Root::new(path.clone()));
+        fs::rename(&path, temp.path().join("music.old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(old != Root::new(path));
+    }
+
     #[tokio::test]
     async fn changes_wake_the_watch_but_reads_and_ignored_writes_do_not() {
         let temp = tempfile::tempdir().unwrap();
@@ -183,7 +232,7 @@ mod tests {
         fs::write(root.join("track.flac"), b"audio").unwrap();
         let changed = Arc::new(Notify::new());
         let _watcher = watch(
-            std::slice::from_ref(&root),
+            [root.as_path()],
             Arc::from([ignored.clone()]),
             changed.clone(),
         )

@@ -762,6 +762,9 @@ impl TransferService {
                 files: files.len(),
                 ..EnqueuedDownloads::default()
             };
+            // Saves and drops downloads already reported as ended, so that they can be
+            // enqueued again.
+            service.flush().await;
             {
                 let mut runtime = service.runtime();
                 for file in files {
@@ -1357,6 +1360,7 @@ impl TransferService {
             t.error = reason;
             t.ended_at = Some(Timestamp::now());
             t.next_attempt_at = None;
+            t.place_in_queue = None;
             t.refresh_derived(Timestamp::now());
             let transfer = t.clone();
             entry.touch();
@@ -1400,7 +1404,7 @@ impl TransferService {
                 });
             let ban = transfer.direction == TransferDirection::Upload
                 && disposition != TransferState::Succeeded
-                && self.loop_ban_due(&mut runtime, &cfg, &transfer.username);
+                && self.loop_ban_due(&runtime, &cfg, &transfer.username);
             (transfer, last, ban)
         };
         self.flush().await;
@@ -1687,7 +1691,7 @@ impl TransferService {
         Ok(())
     }
 
-    async fn download_position(&self, t: &Transfer) -> anyhow::Result<u32> {
+    async fn download_position(&self, t: &Transfer) -> soulseek::Result<u32> {
         let inactive = || {
             Error::TransferNotFound(format!(
                 "A download of {} from user {} is not active",
@@ -1707,22 +1711,16 @@ impl TransferService {
             .client
             .get_download_place_in_queue(&t.username, &t.filename, cancel)
             .await?;
-        let _write = self.0.writes.lock().await;
-        {
-            let mut runtime = self.runtime();
-            let entry = runtime
-                .active
-                .get_mut(&t.id)
-                .filter(|entry| {
-                    entry.transfer.attempts == attempt && !entry.transfer.state.is_complete()
-                })
-                .ok_or_else(inactive)?;
-            entry.transfer.place_in_queue = Some(pos);
-            entry.touch();
-        }
-        let saved = store::set_position(self.database(), t.id.clone(), pos).await;
-        self.wrote(t.direction);
-        saved?;
+        let mut runtime = self.runtime();
+        let entry = runtime
+            .active
+            .get_mut(&t.id)
+            .filter(|entry| {
+                entry.transfer.attempts == attempt && !entry.transfer.state.is_complete()
+            })
+            .ok_or_else(inactive)?;
+        entry.transfer.place_in_queue = Some(pos);
+        entry.touch();
         Ok(pos)
     }
 }
@@ -1812,18 +1810,21 @@ fn retryable(error: &Error) -> bool {
 /// Whether an upload failed on this side (the shared file, the server connection), not
 /// because of the peer: such failures do not count toward holding the user.
 fn local_failure(result: &soulseek::Result<PathBuf>) -> bool {
-    !matches!(
-        result,
-        Ok(_)
-            | Err(Error::Timeout(_)
-                | Error::Connection(_)
-                | Error::UserOffline(_)
-                | Error::UserNotFound(_)
-                | Error::UserEndPoint(_)
-                | Error::NoResponse(_)
-                | Error::TransferRejected(_)
-                | Error::TransferReportedFailed(_))
-    )
+    let bad_offset = matches!(result, Err(Error::Transfer(message))
+        if message.starts_with(BAD_OFFSET_FAILURE));
+    !bad_offset
+        && !matches!(
+            result,
+            Ok(_)
+                | Err(Error::Timeout(_)
+                    | Error::Connection(_)
+                    | Error::UserOffline(_)
+                    | Error::UserNotFound(_)
+                    | Error::UserEndPoint(_)
+                    | Error::NoResponse(_)
+                    | Error::TransferRejected(_)
+                    | Error::TransferReportedFailed(_))
+        )
 }
 
 /// Whether a failed upload was the peer accepting it and then closing the file connection
@@ -1853,6 +1854,9 @@ const DROPPED_ERROR: &str = "The user no longer wants this file";
 /// How the client words a peer closing the file connection before the resume offset
 /// (`soulseek::client::transfers::stream::upload`).
 const UPLOAD_OFFSET_FAILURE: &str = "Could not read the upload resume offset";
+
+/// How the client words a peer asking to resume past the end of the file (same place).
+const BAD_OFFSET_FAILURE: &str = "Requested start offset";
 
 fn failure_state(error: &Error) -> TransferState {
     match error {
@@ -1955,6 +1959,75 @@ mod tests {
         runtime.remove(&second_id);
         assert!(!runtime.has(TransferDirection::Upload, "peer", file));
         assert!(runtime.files[direction_index(TransferDirection::Upload)].is_empty());
+    }
+
+    #[test]
+    fn a_resume_offset_past_the_end_is_the_peers_fault() {
+        let failed = |error: Error| local_failure(&Err(error));
+        assert!(!failed(Error::Transfer(format!(
+            "{BAD_OFFSET_FAILURE} of 10 bytes exceeds file length of 5 bytes"
+        ))));
+        assert!(failed(Error::Transfer("The transfer task ended".into())));
+    }
+
+    #[tokio::test]
+    async fn an_ended_download_can_be_enqueued_again_at_once() {
+        let (service, _app, _dir) = test_service(OFFLINE).await;
+        let filename = r"Music\a.flac";
+        let mut t = new_transfer(
+            TransferDirection::Download,
+            "peer",
+            filename.into(),
+            1,
+            None,
+        );
+        t.place_in_queue = Some(5);
+        store::insert(service.database(), vec![t.clone()])
+            .await
+            .unwrap();
+        // As `finish` leaves it, before the write that drops the entry.
+        t.state = TransferState::Errored;
+        t.ended_at = Some(Timestamp::now());
+        {
+            let mut runtime = service.runtime();
+            runtime.insert(t.clone(), CancellationToken::new(), None, true);
+            runtime.active.get_mut(&t.id).unwrap().touch();
+        }
+        let file = DownloadFile {
+            filename: filename.into(),
+            size: 1,
+        };
+        let enqueued = service
+            .enqueue_downloads("peer".into(), vec![file], None, DownloadContext::default())
+            .await
+            .unwrap();
+        assert!(enqueued.failed.is_empty(), "{:?}", enqueued.failed);
+        let listed = store::list(
+            service.database(),
+            TransferDirection::Download,
+            store::ListFilter::default(),
+        );
+        let listed = listed.await.unwrap();
+        assert_eq!(listed.len(), 1, "the old row is replaced");
+        assert_ne!(listed[0].id, t.id);
+    }
+
+    #[tokio::test]
+    async fn a_finished_download_has_no_place_in_the_queue() {
+        let (service, _app, _dir) = test_service(OFFLINE).await;
+        let mut t = new_transfer(TransferDirection::Download, "peer", "a".into(), 1, None);
+        t.place_in_queue = Some(5);
+        let id = t.id.clone();
+        store::insert(service.database(), vec![t.clone()])
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        service.runtime().insert(t, cancel, None, true);
+        service.finish(&id, Ok(PathBuf::from("a"))).await;
+        let found = service.find(TransferDirection::Download, id).await.unwrap();
+        let found = found.unwrap();
+        assert_eq!(found.state, TransferState::Succeeded);
+        assert_eq!(found.place_in_queue, None);
     }
 
     #[tokio::test]

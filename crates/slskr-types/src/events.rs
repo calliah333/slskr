@@ -122,7 +122,8 @@ pub struct FileComplete {
     pub transfer: Transfer,
 }
 
-/// `download_directory_complete` data: every file of a remote directory was downloaded.
+/// `download_directory_complete` data: a download succeeded and no other download of its
+/// remote directory is unfinished. Earlier ones may have failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryComplete {
     pub local_directory: String,

@@ -18,7 +18,7 @@ use slskr_types::{
     realtime::{Event as LiveEvent, Topic},
 };
 use tracing::{
-    Event, Level, Subscriber,
+    Event, Subscriber,
     field::{Field, Visit},
 };
 use tracing_subscriber::{EnvFilter, Layer, fmt::MakeWriter, layer::Context, prelude::*};
@@ -116,13 +116,6 @@ impl Visit for EventMessage {
 impl<S: Subscriber> Layer<S> for BufferLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let metadata = event.metadata();
-        let level = match *metadata.level() {
-            Level::TRACE => "Verbose",
-            Level::DEBUG => "Debug",
-            Level::INFO => "Information",
-            Level::WARN => "Warning",
-            Level::ERROR => "Error",
-        };
         let mut visitor = EventMessage::default();
         event.record(&mut visitor);
         let message = if visitor.message.is_empty() {
@@ -138,7 +131,7 @@ impl<S: Subscriber> Layer<S> for BufferLayer {
             timestamp: Timestamp::now(),
             context: Some(metadata.target().to_owned()),
             sub_context: None,
-            level: Some(level.to_owned()),
+            level: Some(metadata.level().as_str().to_ascii_lowercase()),
             message: Some(message),
         });
     }
@@ -391,6 +384,20 @@ fn safe_log_path(root: &std::path::Path, filename: &str) -> ApiResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_name_their_level_like_the_configuration() {
+        use tracing_subscriber::prelude::*;
+        let buffer = LogBuffer::new(EventBus::new());
+        let subscriber = tracing_subscriber::registry().with(BufferLayer(buffer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!("x");
+            tracing::warn!("x");
+        });
+        let (_, records) = buffer.snapshot_with_seq();
+        let levels: Vec<_> = records.iter().filter_map(|r| r.level.as_deref()).collect();
+        assert_eq!(levels, ["trace", "warn"]);
+    }
 
     #[test]
     fn file_writer_moves_to_a_new_file_when_the_day_changes() {

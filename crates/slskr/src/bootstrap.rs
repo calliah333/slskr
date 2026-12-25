@@ -63,13 +63,15 @@ pub async fn run(cli: Cli) -> Result<()> {
 
     let app = build(data_dir, config_file, web_dir, options).await?;
 
+    let address = tcp.local_addr()?;
+    app.setup.listening_on(address);
     let _cancel_on_drop = app.shutdown.clone().drop_guard();
     let router = router(&app);
     let client_events_done = CancellationToken::new();
     let _cancel_events_on_drop = client_events_done.clone().drop_guard();
     let client_events = app.start(client_events_done.clone());
 
-    tracing::info!(address = %tcp.local_addr()?, "HTTP listener started");
+    tracing::info!(%address, "HTTP listener started");
     let shutdown = app.shutdown.clone();
     let mut server = tokio::spawn(async move {
         axum::serve(
@@ -251,15 +253,10 @@ fn socket_routes() -> Routes {
 
 /// `GET /api/events`: the live events WebSocket.
 async fn events_socket(State(app): State<AppState>, request: Request) -> Response {
-    realtime::socket::EventsEndpoint::new(
-        app.auth.clone(),
-        app.bus.clone(),
-        Arc::new(app.clone()),
-        app.shutdown.clone(),
-        realtime::Limits::default(),
-    )
-    .upgrade(request)
-    .await
+    let limits = realtime::Limits::default();
+    realtime::EventsEndpoint { app, limits }
+        .upgrade(request)
+        .await
 }
 
 pub(crate) fn router(app: &AppState) -> Router {

@@ -1,14 +1,14 @@
 use std::assert_matches;
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 
-use futures::{SinkExt, StreamExt, future::BoxFuture};
+use axum::{Router, routing::get};
+use futures::{SinkExt, StreamExt};
 use slskr_types::{
     logs::LogRecord,
-    realtime::{CLOSE_TIMEOUT, CLOSE_TOO_SLOW, CLOSE_UNAUTHORIZED, Event, Topic},
+    realtime::{CLOSE_TIMEOUT, CLOSE_TOO_SLOW, CLOSE_UNAUTHORIZED, Event, PATH, Topic},
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
@@ -18,99 +18,53 @@ use tokio_tungstenite::{
         protocol::frame::coding::CloseCode,
     },
 };
-use tokio_util::sync::CancellationToken;
 
-use super::{EventBus, Limits, Snapshots, socket::EventsEndpoint};
-use crate::{
-    auth::{ALLOW_ALL_CIDR, ApiKey, Auth, AuthConfig, COOKIE_NAME, Role, SessionStore},
-    logging::LogBuffer,
-    state::StateStore,
-};
+use super::{EventsEndpoint, Limits};
+use crate::{app::AppState, auth::COOKIE_NAME, bootstrap::test_app};
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const READER_KEY: &str = "reader-key-0123456789";
 
-struct Fixture {
-    state: StateStore,
-    logs: LogBuffer,
-}
-
-impl Snapshots for Fixture {
-    fn snapshot<'a>(&'a self, topic: Topic, bus: &'a EventBus) -> BoxFuture<'a, (u64, Event)> {
-        let seq = bus.seq();
-        let snapshot = match topic {
-            Topic::State => (seq, Event::State(Box::new(self.state.get()))),
-            Topic::Settings => (seq, Event::Settings(Box::default())),
-            Topic::Searches => (seq, Event::SearchList(Vec::new())),
-            Topic::Metrics => (seq, Event::Metrics(Default::default())),
-            Topic::Logs => {
-                let (seq, records) = self.logs.snapshot_with_seq();
-                (seq, Event::LogBuffer(records))
-            }
-            Topic::Transfers => (seq, Event::TransferList(Vec::new())),
-            Topic::Conversations => (seq, Event::ConversationList(Vec::new())),
-            Topic::Rooms => (seq, Event::RoomList(Vec::new())),
-        };
-        Box::pin(std::future::ready(snapshot))
-    }
-}
-
 struct Server {
     address: SocketAddr,
-    bus: EventBus,
-    state: StateStore,
-    auth: Auth,
+    app: AppState,
     cookie: String,
-    shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.shutdown.cancel();
+        self.app.shutdown.cancel();
         self.task.abort();
     }
 }
 
 impl Server {
     async fn start(limits: Limits) -> Self {
-        let auth = Auth::new(
-            AuthConfig {
-                username: "admin".into(),
-                password: "secret".into(),
-                api_keys: vec![ApiKey {
-                    name: "reader".into(),
-                    key: READER_KEY.into(),
-                    role: Role::ReadOnly,
-                    cidr: ALLOW_ALL_CIDR.into(),
-                }],
-                ..AuthConfig::default()
-            },
-            SessionStore::memory(Duration::from_secs(3600)),
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "[soulseek]\nconnect = false\n[web]\npassword = \"secret\"\n\
+             [[web.api_keys]]\nname = \"reader\"\nkey = \"{READER_KEY}\"\n\
+             role = \"readonly\"\nallow = [\"0.0.0.0/0\"]\n"
         );
-        let (token, _) = auth
-            .login("admin", "secret", std::net::Ipv4Addr::LOCALHOST.into())
+        let app = test_app(dir.path(), &config, &[]).await.unwrap();
+        let (token, _) = app
+            .auth
+            .login("admin", "secret", Ipv4Addr::LOCALHOST.into())
             .await
             .unwrap();
-        let bus = EventBus::new();
-        let state = StateStore::default();
-        let shutdown = CancellationToken::new();
-        state.spawn_publisher(bus.clone(), shutdown.clone());
-        let fixture = Fixture {
-            state: state.clone(),
-            logs: LogBuffer::new(bus.clone()),
-        };
-        let endpoint = EventsEndpoint::new(
-            auth.clone(),
-            bus.clone(),
-            Arc::new(fixture),
-            shutdown.clone(),
+        app.state
+            .spawn_publisher(app.bus.clone(), app.shutdown.clone());
+        let endpoint = EventsEndpoint {
+            app: app.clone(),
             limits,
-        );
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let router = endpoint.router::<()>();
+        let router =
+            Router::new().route(PATH, get(move |request| endpoint.clone().upgrade(request)));
         let task = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -121,12 +75,10 @@ impl Server {
         });
         Self {
             address,
-            bus,
-            state,
-            auth,
+            app,
             cookie: format!("{COOKIE_NAME}={token}"),
-            shutdown,
             task,
+            _dir: dir,
         }
     }
 
@@ -150,7 +102,7 @@ impl Server {
     }
 
     fn log(&self, message: String) {
-        self.bus.publish(&Event::Log(LogRecord {
+        self.app.bus.publish(&Event::Log(LogRecord {
             message: Some(message),
             ..Default::default()
         }));
@@ -215,9 +167,12 @@ fn state(event: Event) -> slskr_types::application::State {
 #[tokio::test]
 async fn subscribe_sends_the_snapshot_then_changes() {
     let server = Server::start(Limits::default()).await;
-    server.state.update(|state| state.pending_restart = true);
+    server
+        .app
+        .state
+        .update(|state| state.pending_restart = true);
     let mut client = server.admin().await;
-    assert_eq!(server.bus.connection_count(), 1);
+    assert_eq!(server.app.bus.connection_count(), 1);
 
     // Invalid commands are answered, not fatal.
     send(&mut client, "not json").await;
@@ -232,27 +187,36 @@ async fn subscribe_sends_the_snapshot_then_changes() {
     subscribe(&mut client, &["state", "searches"]).await;
     assert!(state(recv(&mut client).await).pending_restart);
     assert_eq!(recv(&mut client).await, Event::SearchList(Vec::new()));
-    assert_eq!(server.bus.subscriber_count(Topic::State), 1);
+    assert_eq!(server.app.bus.subscriber_count(Topic::State), 1);
 
-    server.state.update(|state| state.pending_reconnect = true);
+    server
+        .app
+        .state
+        .update(|state| state.pending_reconnect = true);
     let changed = state(recv(&mut client).await);
     assert!(changed.pending_reconnect && changed.pending_restart);
 
     // Events of unsubscribed topics are not sent.
     send(&mut client, r#"{"type":"unsubscribe","topics":["state"]}"#).await;
     server
-        .until(|s| s.bus.subscriber_count(Topic::State) == 0)
+        .until(|s| s.app.bus.subscriber_count(Topic::State) == 0)
         .await;
-    server.state.update(|state| state.pending_reconnect = false);
-    server.bus.publish(&Event::SearchDeleted { id: "x".into() });
+    server
+        .app
+        .state
+        .update(|state| state.pending_reconnect = false);
+    server
+        .app
+        .bus
+        .publish(&Event::SearchDeleted { id: "x".into() });
     assert_eq!(
         recv(&mut client).await,
         Event::SearchDeleted { id: "x".into() }
     );
 
     drop(client);
-    server.until(|s| s.bus.connection_count() == 0).await;
-    assert_eq!(server.bus.subscriber_count(Topic::Searches), 0);
+    server.until(|s| s.app.bus.connection_count() == 0).await;
+    assert_eq!(server.app.bus.subscriber_count(Topic::Searches), 0);
 }
 
 #[tokio::test]
@@ -266,18 +230,18 @@ async fn transfer_conversation_and_room_topics_send_snapshots_then_changes() {
     assert_eq!(recv(&mut client).await, Event::ConversationList(Vec::new()));
     assert_eq!(recv(&mut client).await, Event::RoomList(Vec::new()));
     for topic in [Topic::Transfers, Topic::Conversations, Topic::Rooms] {
-        assert!(server.bus.wants(topic));
+        assert!(server.app.bus.wants(topic));
     }
 
     let removed = Event::TransferRemoved {
         ids: vec!["id".into()],
     };
-    server.bus.publish(&removed);
+    server.app.bus.publish(&removed);
     assert_eq!(recv(&mut client).await, removed);
     let left = Event::RoomLeft {
         room: "room".into(),
     };
-    server.bus.publish(&left);
+    server.app.bus.publish(&left);
     assert_eq!(recv(&mut client).await, left);
 
     send(
@@ -285,10 +249,10 @@ async fn transfer_conversation_and_room_topics_send_snapshots_then_changes() {
         r#"{"type":"unsubscribe","topics":["transfers"]}"#,
     )
     .await;
-    server.until(|s| !s.bus.wants(Topic::Transfers)).await;
+    server.until(|s| !s.app.bus.wants(Topic::Transfers)).await;
     drop(client);
-    server.until(|s| s.bus.connection_count() == 0).await;
-    assert!(!server.bus.wants(Topic::Rooms));
+    server.until(|s| s.app.bus.connection_count() == 0).await;
+    assert!(!server.app.bus.wants(Topic::Rooms));
 }
 
 #[tokio::test]
@@ -308,11 +272,14 @@ async fn logs_require_an_administrator() {
             ..
         }
     );
-    assert_eq!(server.bus.subscriber_count(Topic::Logs), 1);
+    assert_eq!(server.app.bus.subscriber_count(Topic::Logs), 1);
 
     server.log("secret".into());
     assert_matches!(recv(&mut admin).await, Event::Log(_));
-    server.state.update(|state| state.pending_restart = true);
+    server
+        .app
+        .state
+        .update(|state| state.pending_restart = true);
     // The reader's next event is the state change, not the log record.
     assert!(state(recv(&mut reader).await).pending_restart);
 }
@@ -388,14 +355,14 @@ async fn slow_consumers_are_closed_without_affecting_others() {
     let filler = "x".repeat(256 * 1024);
     let mut published = 0;
     within(async {
-        while server.bus.subscriber_count(Topic::Logs) == 2 {
+        while server.app.bus.subscriber_count(Topic::Logs) == 2 {
             server.log(filler.clone());
             published += 1;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await;
-    assert_eq!(server.bus.connection_count(), 1);
+    assert_eq!(server.app.bus.connection_count(), 1);
     server.log("last".into());
     let (mut fast, received) = within(reader).await.unwrap();
     assert_eq!(received, published + 1);
@@ -415,6 +382,7 @@ async fn state_changes_are_coalesced_and_the_latest_is_delivered() {
 
     for count in 1..=100 {
         server
+            .app
             .state
             .update(|state| state.user.statistics.file_count = count);
     }
@@ -444,7 +412,7 @@ async fn silent_clients_time_out() {
     .await;
     let mut client = server.admin().await;
     // Not reading means not answering the server's pings.
-    server.until(|s| s.bus.connection_count() == 0).await;
+    server.until(|s| s.app.bus.connection_count() == 0).await;
     let mut pings = 0;
     let code = loop {
         match within(client.next()).await {
@@ -469,16 +437,16 @@ async fn ended_sessions_and_shutdown_close_connections() {
     let mut signed_out = server.admin().await;
     let mut other = server.connect(&[("x-api-key", READER_KEY)]).await.unwrap();
     let token = server.cookie.split_once('=').unwrap().1;
-    server.auth.sessions().remove(token).await.unwrap();
+    server.app.auth.sessions().remove(token).await.unwrap();
     assert_eq!(close_code(&mut signed_out).await, Some(CLOSE_UNAUTHORIZED));
 
     // The API key connection answers pings while it reads, so it stays open.
     subscribe(&mut other, &["metrics"]).await;
     recv(&mut other).await;
-    server.shutdown.cancel();
+    server.app.shutdown.cancel();
     assert_eq!(
         close_code(&mut other).await,
         Some(u16::from(CloseCode::Away))
     );
-    server.until(|s| s.bus.connection_count() == 0).await;
+    server.until(|s| s.app.bus.connection_count() == 0).await;
 }

@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use slskr_types::{
     config::{Config, ManagedApiKey},
@@ -25,16 +25,15 @@ pub const VERSION: u32 = 1;
 const MANAGED_ELSEWHERE: [&str; 2] = ["web.password", "web.api_keys"];
 
 /// The contents of `settings.json`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StoreFile {
-    pub version: u32,
     /// Sparse configuration tree: only keys changed from the UI.
     pub settings: Map<String, Value>,
     /// argon2id PHC hash of the web password set from the UI.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub web_password_hash: String,
     /// API keys created from the UI.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub api_keys: Vec<ManagedApiKey>,
 }
 
@@ -63,10 +62,7 @@ impl StoreFile {
                 return Self::default();
             }
         };
-        let mut store = Self {
-            version: VERSION,
-            ..Self::default()
-        };
+        let mut store = Self::default();
         for (field, value) in root {
             match field.as_str() {
                 "version" => match value.as_u64() {
@@ -131,13 +127,9 @@ impl StoreFile {
 
     /// The JSON written to disk.
     pub fn to_text(&self) -> String {
-        let mut text = serde_json::to_string_pretty(&Self {
-            version: VERSION,
-            ..self.clone()
-        })
-        .expect("settings store serializes");
-        text.push('\n');
-        text
+        let mut root = serde_json::to_value(self).expect("settings store serializes");
+        root["version"] = VERSION.into();
+        format!("{root:#}\n")
     }
 
     /// The settings tree as a TOML table, ready to merge under the file and environment.
@@ -244,8 +236,8 @@ mod tests {
         let back = StoreFile::parse(&text, "test");
         assert_eq!(back.settings, store.settings);
         assert_eq!(back.web_password_hash, store.web_password_hash);
-        assert_eq!(back.version, VERSION);
         let json: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["version"], VERSION);
         // Only the changed keys are written, not a full dump.
         assert_eq!(
             json["settings"],

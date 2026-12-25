@@ -20,38 +20,37 @@ const LOOP_FILES: usize = 5;
 const DELETE_BATCH: i64 = 5_000;
 
 impl TransferService {
-    /// Whether `username` is due a ban for looping uploads; if so, forgets their backoff
-    /// records so the ban is raised once.
-    pub(super) fn loop_ban_due(&self, runtime: &mut Runtime, cfg: &Config, username: &str) -> bool {
-        let due = cfg.blacklist.ban_upload_loops
+    /// Whether `username` is due a ban for looping uploads.
+    pub(super) fn loop_ban_due(&self, runtime: &Runtime, cfg: &Config, username: &str) -> bool {
+        cfg.blacklist.ban_upload_loops
             && runtime.backoff.looping_files(username) >= LOOP_FILES
             && !username.eq_ignore_ascii_case(&cfg.soulseek.username)
             && !self.0.users.is_blacklisted(username, None)
-            && &*self.0.users.group(username) != "privileged";
-        if due {
-            runtime.backoff.forget(username);
-        }
-        due
+            && &*self.0.users.group(username) != "privileged"
     }
 
     /// Adds `username` to `blacklist.users`. Applying the change cancels their queued
     /// uploads and prunes their failed ones (see [`Self::prune_banned`]).
-    pub(super) fn ban_looping_user(&self, username: String) {
+    pub(super) fn ban_looping_user(&self, username: String) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
         tokio::spawn(async move {
             match service.0.core.options.ban_user(&username).await {
                 Ok(false) => (),
-                Ok(true) => tracing::warn!(
-                    %username,
-                    "banned a user whose uploads kept failing in a loop; remove them from the blacklist to undo"
-                ),
+                Ok(true) => {
+                    // Once unbanned by hand, they start afresh.
+                    service.runtime().backoff.forget(&username);
+                    tracing::warn!(
+                        %username,
+                        "banned a user whose uploads kept failing in a loop; remove them from the blacklist to undo"
+                    );
+                }
                 Err(error) => tracing::warn!(
                     %username,
                     %error,
                     "could not ban a user whose uploads keep failing in a loop"
                 ),
             }
-        });
+        })
     }
 
     /// Deletes the failed and cancelled uploads of blacklisted users from the store.
@@ -180,7 +179,7 @@ mod tests {
             let duration = crate::transfers::backoff::LOOP_DURATION;
             service.runtime().backoff.backdate(user, duration);
         };
-        let due = |user: &str| service.loop_ban_due(&mut service.runtime(), &cfg, user);
+        let due = |user: &str| service.loop_ban_due(&service.runtime(), &cfg, user);
 
         abort("Me", &["a", "b", "c", "d", "e"]);
         age("Me");
@@ -193,14 +192,24 @@ mod tests {
         assert!(!due("looper"), "the fifth has not looped for a day");
         age("looper");
         assert!(due("looper"));
-        // Raised once.
-        assert!(!due("looper"));
 
-        let mut changes = app.options.subscribe();
-        service.ban_looping_user("looper".into());
-        changes.changed().await.unwrap();
+        service.ban_looping_user("looper".into()).await.unwrap();
         assert_eq!(app.options.get().blacklist.users, ["looper"]);
         assert!(service.0.users.is_blacklisted("Looper", None));
+        assert_eq!(service.runtime().backoff.looping_files("looper"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_ban_that_cannot_be_saved_keeps_the_backoff() {
+        let (service, app, _dir) =
+            service("[soulseek]\nconnect = false\n[blacklist]\nusers = [\"x\"]\n").await;
+        let t = ended("looper", "a", TransferState::Errored);
+        for _ in 0..crate::transfers::backoff::LOOP_FAILURES {
+            service.runtime().backoff.record(&t, 0, true, false, false);
+        }
+        service.ban_looping_user("looper".into()).await.unwrap();
+        assert_eq!(app.options.get().blacklist.users, ["x"]);
+        assert!(service.runtime().backoff.delay("looper", "a").is_some());
     }
 
     #[test]

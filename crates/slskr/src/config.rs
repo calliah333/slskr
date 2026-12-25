@@ -150,7 +150,6 @@ impl Sources {
             Err(error) => error,
         };
         let mut kept = StoreFile {
-            version: store.version,
             web_password_hash: store.web_password_hash.clone(),
             ..StoreFile::default()
         };
@@ -788,7 +787,6 @@ fn validate(c: &Config) -> Result<()> {
         s.listen_port >= 1024,
         "soulseek.listen_port must be between 1024 and 65535"
     );
-    proxy(&s.proxy).context("soulseek.proxy")?;
 
     let web = &c.web;
     let base = web.url_base.as_str();
@@ -810,43 +808,32 @@ fn validate(c: &Config) -> Result<()> {
         (Duration::from_mins(5)..=Duration::from_hours(365 * 24)).contains(&web.session_ttl),
         "web.session_ttl must be between 5m and 365d"
     );
-    let mut names = HashSet::new();
     let mut keys = HashSet::new();
     for (i, key) in web.api_keys.iter().enumerate() {
         let at = format!("web.api_keys[{i}]");
-        ensure!(!key.name.trim().is_empty(), "{at}.name may not be blank");
-        ensure!(
-            names.insert(key.name.as_str()),
-            "{at}.name: duplicate API key name {:?}",
-            key.name
-        );
         ensure!(
             (16..=255).contains(&key.key.chars().count()),
             "{at}.key must be between 16 and 255 characters"
         );
         ensure!(keys.insert(key.key.as_str()), "{at}.key: duplicate API key");
-        ensure!(
-            !key.allow.is_empty(),
-            "{at}.allow must list at least one CIDR"
-        );
-        parse_ranges(&key.allow.join(",")).map_err(|e| anyhow!("{at}.allow: {e}"))?;
     }
-    for key in &web.managed_api_keys {
+    let mut names = HashSet::new();
+    let configured = web.api_keys.iter().enumerate();
+    let configured =
+        configured.map(|(i, key)| (format!("web.api_keys[{i}]"), &key.name, &key.allow));
+    let stored = web.managed_api_keys.iter();
+    let stored = stored.map(|key| {
         let at = format!("API key {:?} (settings store)", key.name);
-        ensure!(!key.name.trim().is_empty(), "{at}: name may not be blank");
+        (at, &key.name, &key.allow)
+    });
+    for (at, name, allow) in configured.chain(stored) {
+        ensure!(!name.trim().is_empty(), "{at}.name may not be blank");
         ensure!(
-            names.insert(key.name.as_str()),
-            "{at}: duplicate API key name"
+            names.insert(name),
+            "{at}.name: duplicate API key name {name:?}"
         );
-        ensure!(
-            parse_sha256_hex(&key.sha256).is_some(),
-            "{at}: invalid digest"
-        );
-        ensure!(
-            !key.allow.is_empty(),
-            "{at}: allow must list at least one CIDR"
-        );
-        parse_ranges(&key.allow.join(",")).map_err(|e| anyhow!("{at}: allow: {e}"))?;
+        ensure!(!allow.is_empty(), "{at}.allow must list at least one CIDR");
+        parse_ranges(&allow.join(",")).map_err(|e| anyhow!("{at}.allow: {e}"))?;
     }
 
     let d = &c.downloads;

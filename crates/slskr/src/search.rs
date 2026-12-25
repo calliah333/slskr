@@ -20,7 +20,7 @@ use slskr_types::{
     search::{Search, SearchRequest, SearchResponse, SearchState},
 };
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::mpsc,
     time::{Instant, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
@@ -49,7 +49,6 @@ struct Inner {
     client: soulseek::SoulseekClient,
     bus: EventBus,
     shutdown: CancellationToken,
-    create_slot: Semaphore,
     // Mutations and their events are ordered by Database::call. Snapshots for new
     // subscribers never query SQLite or wait for disk I/O.
     searches: Mutex<HashMap<Arc<str>, Entry>>,
@@ -130,7 +129,6 @@ impl SearchService {
             client: core.client.clone(),
             bus: core.bus.clone(),
             shutdown: core.shutdown.clone(),
-            create_slot: Semaphore::new(1),
             searches: Mutex::new(searches),
         }));
         if let Some(age) = core.options.get().retention.searches {
@@ -198,10 +196,6 @@ impl SearchService {
 
     async fn create(&self, request: SearchRequest) -> ApiResult<Search> {
         let (id, query, options) = validate(request)?;
-        let _permit = self.0.create_slot.try_acquire().map_err(|_| ApiError::Status(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Only one concurrent operation is permitted. Wait until the previous request completes".into(),
-        ))?;
         let state = self.0.client.state();
         if !state.is_logged_in() {
             return Err(ApiError::Conflict(format!(
@@ -519,32 +513,8 @@ fn validate(
             "Search query must contain at least one non-exclusion term with length greater than 1",
         ));
     }
-    for (name, value, minimum) in [
-        ("timeout_ms", request.timeout_ms, 5),
-        ("response_limit", request.response_limit, 0),
-        ("file_limit", request.file_limit, 0),
-        (
-            "minimum_response_file_count",
-            request.minimum_response_file_count,
-            0,
-        ),
-        (
-            "minimum_peer_upload_speed",
-            request.minimum_peer_upload_speed,
-            0,
-        ),
-        (
-            "maximum_peer_queue_length",
-            request.maximum_peer_queue_length,
-            0,
-        ),
-    ] {
-        if value.is_some_and(|value| !(minimum..=i32::MAX as u32).contains(&value)) {
-            return Err(ApiError::BadRequest(format!(
-                "{name} must be between {minimum} and {}",
-                i32::MAX
-            )));
-        }
+    if request.timeout_ms.is_some_and(|ms| ms < 5) {
+        return Err(ApiError::bad_request("timeout_ms must be at least 5"));
     }
 
     let d = soulseek::SearchOptions::default();
@@ -769,10 +739,6 @@ mod tests {
                 ..valid.clone()
             },
             SearchRequest {
-                response_limit: Some(i32::MAX as u32 + 1),
-                ..valid.clone()
-            },
-            SearchRequest {
                 id: Some("bad".into()),
                 ..valid
             },
@@ -790,7 +756,6 @@ mod tests {
             ),
             bus: EventBus::new(),
             shutdown: CancellationToken::new(),
-            create_slot: Semaphore::new(1),
             searches: Mutex::new(HashMap::new()),
         }))
     }

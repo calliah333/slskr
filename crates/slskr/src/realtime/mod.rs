@@ -21,7 +21,7 @@ use axum::extract::ws::Utf8Bytes;
 use slskr_types::realtime::{Event, Topic};
 use tokio::sync::broadcast;
 
-pub use socket::{Limits, Snapshots};
+pub use socket::{EventsEndpoint, Limits};
 
 /// Events buffered for connections that have not yet read them. A connection that falls
 /// this far behind is closed as too slow.

@@ -349,6 +349,12 @@ impl SoulseekClient {
         Err(server_closed())
     }
 
+    /// A token cancelled when the current server connection ends; `None` while there is none.
+    pub fn session(&self) -> Option<CancellationToken> {
+        let lifecycle = self.inner.server.lock();
+        lifecycle.as_ref().map(|active| active.cancel.child_token())
+    }
+
     /// Disconnects the server and listener, closes peer and distributed connections,
     /// and fails pending waits, searches and transfers. Does nothing if disconnected.
     pub async fn disconnect(&self, message: &str, error: Option<Error>) {

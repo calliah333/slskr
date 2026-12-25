@@ -74,7 +74,9 @@ The daemon replaces `settings.json` on every change. Do not edit it by hand.
 slskr serves plain HTTP. Terminate TLS at a reverse proxy, have it send
 `X-Forwarded-Proto: https` (the session cookie is then marked `Secure`) and pass the
 original `Host` header (browser requests that change state or open a WebSocket are refused
-when their `Origin` differs from `Host`).
+when their `Origin` differs from `Host`). slskr sees every request behind a proxy as coming
+from the proxy's address: failed sign-ins lock out all of its visitors together, and an API
+key's `allow` list has to be enforced at the proxy.
 
 **First-run setup.** With `web.auth` enabled and no `web.password` in any layer (none set
 from the UI, in the file or in the environment), nobody can sign in: the API answers
@@ -147,7 +149,7 @@ only after the file leaves the queue. One megabyte is 1,000,000 bytes.
 | --- | --- | --- | --- | --- |
 | `shares.directories` | `[]` | `SLSKR_SHARES_DIRECTORIES` | | Shared directories. `[Alias]/path` sets the name peers see (default: the last path component); `!/path` excludes a subtree of another share. The directory may be a symlink; symlinks inside it are skipped. |
 | `shares.exclude` | `[]` | `SLSKR_SHARES_EXCLUDE` | | Case-insensitive regexes on full local paths; matches are skipped. |
-| `shares.rescan_interval` | `""` | `SLSKR_SHARES_RESCAN_INTERVAL` | | Rescan when the last scan is older than this, and a few seconds after shared files change; `""` scans only on startup (when no cached scan matches) or on request. |
+| `shares.rescan_interval` | `""` | `SLSKR_SHARES_RESCAN_INTERVAL` | | Rescan when the last scan is older than this, soon after startup, and a few seconds after shared files change; `""` scans only on startup (when no cached scan matches) or on request. |
 
 Watching for changes needs inotify, so it does not see changes made on another machine to a
 network mount; the interval still covers those. Rescans read audio headers only for new or
@@ -194,7 +196,7 @@ their successful uploads stay for the reports.
 | `blacklist.users` | `[]` | `SLSKR_BLACKLIST_USERS` | | Usernames, case-insensitive. |
 | `blacklist.patterns` | `[]` | `SLSKR_BLACKLIST_PATTERNS` | | Username wildcards with `*` and `?`, case-insensitive. |
 | `blacklist.cidrs` | `[]` | `SLSKR_BLACKLIST_CIDRS` | | IP ranges; when set, search responses and downloads also check the peer's address. |
-| `blacklist.ban_upload_loops` | `true` | `SLSKR_BLACKLIST_BAN_UPLOAD_LOOPS` | | Adds a user to `blacklist.users` once five of their files have each been accepted and then dropped before any data 20 times over at least 24 hours, with no upload to them succeeding meanwhile. Unreachable or slow peers, refusals and connections lost mid-file never count; the own account and privileged users are never banned. Each ban is logged and can be undone by removing the name. |
+| `blacklist.ban_upload_loops` | `true` | `SLSKR_BLACKLIST_BAN_UPLOAD_LOOPS` | | Adds a user to `blacklist.users` once five of their files have each been accepted and then dropped before any data 20 times over at least 24 hours, with no upload to them succeeding meanwhile. Unreachable or slow peers, refusals and connections lost mid-file never count; the own account and privileged users are never banned. Each ban is logged and can be undone by removing the name. It cannot work while `blacklist.users` is set in the file or environment. |
 
 ## `[search]`
 

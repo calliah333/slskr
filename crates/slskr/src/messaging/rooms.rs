@@ -23,6 +23,8 @@ use tokio::{
     task::JoinSet,
 };
 
+use tokio_util::sync::CancellationToken;
+
 use crate::{
     app::{AppState, Core},
     auth::{Authenticated, RequireReadWrite},
@@ -338,6 +340,8 @@ struct Session {
     service: RoomService,
     last_username: Option<String>,
     logged_in: bool,
+    /// Cancelled when the login that `logged_in` stands for ends.
+    login: CancellationToken,
     rejoin: BTreeSet<String>,
     pending: BTreeMap<String, Pending>,
     operations: JoinSet<(String, soulseek::Result<Outcome>)>,
@@ -350,6 +354,7 @@ impl Session {
             service,
             last_username: None,
             logged_in: false,
+            login: CancellationToken::new(),
             rejoin: BTreeSet::new(),
             pending: BTreeMap::new(),
             operations: JoinSet::new(),
@@ -629,7 +634,8 @@ impl Session {
         if self.logged_in || !self.service.0.client.state().is_logged_in() {
             return;
         }
-        let Some(username) = self.service.0.client.username() else {
+        let client = &self.service.0.client;
+        let (Some(username), Some(login)) = (client.username(), client.session()) else {
             return;
         };
         if self.last_username.as_ref() != Some(&username) {
@@ -637,6 +643,7 @@ impl Session {
             self.last_username = Some(username);
         }
         self.logged_in = true;
+        self.login = login;
         let options = self.app.options.get();
         let rooms: BTreeSet<_> = options
             .soulseek
@@ -668,11 +675,19 @@ impl Session {
         self.publish_rooms();
     }
 
+    /// Whether the login has ended without this session having seen it, which left every room.
+    fn reconnected(&self) -> bool {
+        self.logged_in && self.login.is_cancelled()
+    }
+
     fn lagged(&mut self, skipped: u64) {
         tracing::warn!(skipped, "room event receiver lagged");
         if !self.service.0.client.state().is_logged_in() {
             self.disconnected();
             return;
+        }
+        if self.reconnected() {
+            self.disconnected();
         }
         // A self notification may have been dropped, but the correlated room
         // replies still establish membership and must unblock callers.
@@ -911,6 +926,24 @@ mod tests {
         assert!(!response.users[1].is_self);
         assert_eq!(response.messages.len(), MESSAGE_LIMIT);
         assert_eq!(response.messages[0].message, "1");
+    }
+
+    #[tokio::test]
+    async fn a_lag_that_hides_a_reconnect_leaves_the_old_rooms() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::bootstrap::test_app(dir.path(), "[soulseek]\nconnect = false\n", &[])
+            .await
+            .unwrap();
+        let service = app.services.rooms.clone();
+        let mut session = Session {
+            logged_in: true,
+            ..Session::new(app, service)
+        };
+        assert!(!session.reconnected());
+        session.login.cancel();
+        assert!(session.reconnected());
+        session.disconnected();
+        assert!(!session.reconnected());
     }
 
     #[tokio::test]

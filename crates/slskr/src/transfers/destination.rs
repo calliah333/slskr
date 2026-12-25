@@ -338,6 +338,24 @@ impl Partial {
         }
         let destination = confined_directory(root, subdirectory, mode)?;
         set_file_mode(&file, mode)?;
+        let installed = self.install(&mut file, &from_dir, &destination, overwrite, mode);
+        if installed.is_err() && mode.is_some() {
+            // A retry must be able to write it again.
+            let _ = set_file_mode(&file, Some(0o600));
+        }
+        installed
+    }
+
+    /// Moves the finished `file` to a free name in `destination`.
+    fn install(
+        &self,
+        file: &mut File,
+        from_dir: &Path,
+        destination: &Path,
+        overwrite: bool,
+        mode: Option<u32>,
+    ) -> io::Result<PathBuf> {
+        let source = from_dir.join(&self.filename);
         let mut candidate = destination.join(&self.filename);
         if source == candidate {
             return Ok(source);
@@ -370,7 +388,7 @@ impl Partial {
                             "failed to remove incomplete file after install",
                         );
                     }
-                    let _ = fs::remove_dir(&from_dir);
+                    let _ = fs::remove_dir(from_dir);
                     return Ok(candidate);
                 }
                 Err(error)
@@ -384,7 +402,7 @@ impl Partial {
                     link_unsupported = true;
                 }
                 Err(error) if error.kind() == io::ErrorKind::CrossesDevices && staged.is_none() => {
-                    staged = Some(Staged::copy(&mut file, &destination, mode)?);
+                    staged = Some(Staged::copy(file, destination, mode)?);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !overwrite => {
                     last_tick = (last_tick + 1).max(
@@ -907,6 +925,30 @@ mod tests {
         let target = tmp.path().join("target");
         assert!(rename_noreplace(&missing, &target).is_err());
         assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_install_leaves_a_read_only_partial_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("downloads");
+        fs::create_dir(&root).unwrap();
+        let part = Partial::new(tmp.path().join("partial"), "peer", "song.flac", 3);
+        part.open(0).unwrap().write_all(b"abc").unwrap();
+        let chmod = |mode| fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        chmod(0o500);
+        let failed = part.finish(&root, Path::new(""), 3, false, Some(0o444));
+        chmod(0o700);
+        assert!(failed.is_err());
+        part.open(3).unwrap();
+        let installed = part.finish(&root, Path::new(""), 3, false, Some(0o444));
+        let mode = fs::metadata(installed.unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o444);
     }
 
     #[cfg(unix)]
