@@ -174,8 +174,13 @@ pub(crate) struct Entry {
     requested_at: Timestamp,
     ended_at: Option<Timestamp>,
     error: Option<String>,
-    /// Lower-case `username\nfilename` for the text filter.
+    /// See [`haystack`].
     haystack: String,
+}
+
+/// What the text filter searches: `username\nfilename` in lower case.
+fn haystack(file: &Transfer) -> String {
+    format!("{}\n{}", file.username, file.filename).to_lowercase()
 }
 
 impl Entry {
@@ -191,7 +196,7 @@ impl Entry {
             requested_at: file.requested_at,
             ended_at: file.ended_at,
             error: file.error.clone(),
-            haystack: format!("{}\n{}", file.username, file.filename).to_lowercase(),
+            haystack: haystack(file),
         }
     }
 
@@ -596,8 +601,8 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         }
     });
 
-    // Actions run in the page's owner, not the clicked control's: a menu, the selection
-    // bar or a row can unmount while the requests are still running.
+    // Requests run in the page's owner, not the clicked control's: a menu can unmount while
+    // they are still running.
     let owner = StoredValue::new(Owner::current().expect("the page has an owner").downgrade());
 
     // A hidden page keeps the list but renders it when shown.
@@ -661,8 +666,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 .map(|(_, etag)| etag.clone())
         });
         live.update_value(|live| {
-            live.set_first_page(page == 0);
-            live.begin_fetch();
+            live.begin_fetch(page == 0, server_query.get_untracked());
         });
         fetch_summary();
         spawn_in(owner, async move {
@@ -785,7 +789,8 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         }
         working.set(Some(operation));
         action_error.set(None);
-        spawn_in(owner, async move {
+        // Unscoped: leaving the page must not stop the rest of the requests.
+        leptos::task::spawn_local(async move {
             let errors = match operation {
                 Operation::Retry => retry(files).await,
                 Operation::Cancel | Operation::Remove => {
@@ -793,9 +798,10 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 }
             };
             if !errors.is_empty() {
-                action_error.set(Some(errors.into_iter().collect::<Vec<_>>().join("; ")));
+                let message = errors.into_iter().collect::<Vec<_>>().join("; ");
+                let _ = action_error.try_set(Some(message));
             }
-            working.set(None);
+            let _ = working.try_set(None);
         });
     });
 
@@ -1018,13 +1024,23 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             <Modal open=confirm_cancel size="sm"
                 on_close=Callback::new(move |()| confirm_cancel.set(false))
                 title=format!("Cancel all {noun}s?")
-                content=format!("Every queued and active {noun} stops. Finished transfers are not affected.")
                 actions=vec![
                     ModalAction::new("Keep them"),
                     ModalAction::new("Cancel all").negative().on_click(move || {
-                        change.run((Operation::Cancel, page.targets(Operation::Cancel, None, |_| true)));
+                        let text = query.with_untracked(|query| query.trim().to_lowercase());
+                        change.run((Operation::Cancel,
+                            page.targets(Operation::Cancel, None, |entry| entry.haystack.contains(&text))));
                     }),
-                ]/>
+                ]>
+                <p>{move || {
+                    let text = query.with(|query| query.trim().to_owned());
+                    if text.is_empty() {
+                        format!("Every queued and active {noun} stops. Finished transfers are not affected.")
+                    } else {
+                        format!("Every queued and active {noun} that matches “{text}” stops. Others continue.")
+                    }
+                }}</p>
+            </Modal>
         </div>
     }
 }

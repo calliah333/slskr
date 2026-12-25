@@ -15,6 +15,8 @@ pub(super) struct LiveList {
     /// Whether the newest completed transfers are shown: only then do transfers that
     /// complete join the list (on later pages they belong to page one).
     first_page: bool,
+    /// The lower-case text the daemon filters the list by; other transfers stay out.
+    query: String,
     /// In the order of the list route: downloads as requested; uploads active first, then
     /// completed ones newest first.
     list: Vec<Transfer>,
@@ -27,6 +29,7 @@ impl LiveList {
         Self {
             direction,
             first_page: true,
+            query: String::new(),
             list: Vec::new(),
             since_fetch: None,
         }
@@ -40,13 +43,11 @@ impl LiveList {
         self.since_fetch.is_some()
     }
 
-    /// Whether the page shown is the first one (see `first_page`).
-    pub(super) fn set_first_page(&mut self, first_page: bool) {
+    /// A fetch of the first or a later page filtered by `query` starts; changes from now on
+    /// are applied again on top of its result.
+    pub(super) fn begin_fetch(&mut self, first_page: bool, query: String) {
         self.first_page = first_page;
-    }
-
-    /// A fetch starts; changes from now on are applied again on top of its result.
-    pub(super) fn begin_fetch(&mut self) {
+        self.query = query;
         self.since_fetch = Some(HashMap::new());
     }
 
@@ -94,6 +95,9 @@ impl LiveList {
     }
 
     fn upsert(&mut self, file: Transfer) {
+        if !super::haystack(&file).contains(&self.query) {
+            return;
+        }
         if file.removed {
             self.remove_one(&file.id);
             return;
@@ -155,7 +159,7 @@ mod tests {
         use TransferState::*;
         let down = |id, state| transfer(id, TransferDirection::Download, state);
         let mut live = LiveList::new(TransferDirection::Download);
-        live.begin_fetch();
+        live.begin_fetch(true, String::new());
         assert!(live.is_fetching());
         // Events arrive while the request runs.
         live.update(&[down("b", InProgress)]);
@@ -175,11 +179,23 @@ mod tests {
     }
 
     #[test]
+    fn events_about_transfers_outside_the_text_filter_stay_out() {
+        use TransferState::*;
+        let down = |id| transfer(id, TransferDirection::Download, InProgress);
+        let mut live = LiveList::new(TransferDirection::Download);
+        live.begin_fetch(true, "dir\\foo".into());
+        live.update(&[down("other")]);
+        live.finish_fetch(vec![down("foo")]);
+        live.update(&[down("other"), down("Foo2")]);
+        assert_eq!(ids(&live), ["foo", "Foo2"]);
+    }
+
+    #[test]
     fn uploads_keep_active_first_then_newest_completed() {
         use TransferState::*;
         let up = |id, state| transfer(id, TransferDirection::Upload, state);
         let mut live = LiveList::new(TransferDirection::Upload);
-        live.begin_fetch();
+        live.begin_fetch(true, String::new());
         live.finish_fetch(vec![up("a", InProgress), up("old", Succeeded)]);
         live.update(&[up("b", QueuedLocally)]);
         assert_eq!(ids(&live), ["a", "b", "old"]);
