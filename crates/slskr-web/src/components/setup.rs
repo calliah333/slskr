@@ -341,6 +341,7 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
                 }
                 Err(error) if error.status == 429 => top_error.set(Some(rate_limited(&error))),
                 Err(error) if error.status == 409 && error.message.contains("already complete") => {
+                    api::set_setup_code(None);
                     on_done.run(());
                     return;
                 }

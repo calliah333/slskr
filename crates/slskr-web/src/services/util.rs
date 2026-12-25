@@ -20,9 +20,9 @@ fn round_fixed(value: f64, decimals: usize) -> f64 {
     (value * scale).round() / scale
 }
 
-/// Formats a duration in seconds as `MM:SS`, or `HH:MM:SS` from one hour (hours wrap at 24).
+/// Formats a duration in seconds as `MM:SS`, or `HH:MM:SS` from one hour.
 pub fn format_seconds(seconds: f64) -> String {
-    let total = (seconds.trunc() as i64).rem_euclid(86_400);
+    let total = seconds as u64;
     let (hours, minutes, secs) = (total / 3_600, (total % 3_600) / 60, total % 60);
     if seconds >= 3_600.0 {
         format!("{hours:02}:{minutes:02}:{secs:02}")
@@ -158,25 +158,17 @@ pub fn encode_uri_component(value: &str) -> String {
     out
 }
 
-/// Saves `data` as a file named `filename` through a temporary object-URL link.
-pub fn download_file(data: &[u8], filename: &str, mime: Option<&str>) -> Result<(), JsValue> {
+/// Saves text as a file named `filename` through a temporary object-URL link.
+pub fn download_text(text: &str, filename: &str) -> Result<(), JsValue> {
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
     let document = window
         .document()
         .ok_or_else(|| JsValue::from_str("no document"))?;
 
-    let blob_constructor: js_sys::Function =
-        js_sys::Reflect::get(&window, &JsValue::from_str("Blob"))?.dyn_into()?;
-    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(data));
-    let options = js_sys::Object::new();
-    js_sys::Reflect::set(
-        &options,
-        &JsValue::from_str("type"),
-        &JsValue::from_str(mime.unwrap_or("application/octet-stream")),
-    )?;
-    let blob: web_sys::Blob =
-        js_sys::Reflect::construct(&blob_constructor, &js_sys::Array::of2(&parts, &options))?
-            .dyn_into()?;
+    let parts = js_sys::Array::of1(&JsValue::from_str(text));
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("text/plain");
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options)?;
 
     let blob_url = web_sys::Url::create_object_url_with_blob(&blob)?;
     let link = document.create_element("a")?;
@@ -497,6 +489,7 @@ mod tests {
         assert_eq!(format_seconds(65.0), "01:05");
         assert_eq!(format_seconds(3_599.0), "59:59");
         assert_eq!(format_seconds(3_661.0), "01:01:01");
+        assert_eq!(format_seconds(90_000.0), "25:00:00");
     }
 
     #[test]

@@ -165,7 +165,12 @@ fn SetupGate(on_done: Callback<()>) -> impl IntoView {
         .to_owned();
     if relative != "/setup" {
         if !relative.is_empty() {
-            let target = format!("{relative}{}", location.search.get_untracked());
+            let mut target = relative.clone();
+            let search = location.search.get_untracked();
+            if !search.is_empty() {
+                target.push('?');
+                target.push_str(&search);
+            }
             util::set_session_item(SETUP_RETURN_KEY, &target);
         }
         navigate("/setup", replace());

@@ -6,8 +6,6 @@
 //! kept and applied again on top of its result; the last event about a transfer is always
 //! its newest state, because the daemon publishes every change.
 
-use std::collections::HashMap;
-
 use slskr_types::transfers::{Transfer, TransferDirection};
 
 pub(super) struct LiveList {
@@ -20,8 +18,9 @@ pub(super) struct LiveList {
     /// In the order of the list route: downloads as requested; uploads active first, then
     /// completed ones newest first.
     list: Vec<Transfer>,
-    /// While a fetch runs: the changes received since it started, by id (`None`: removed).
-    since_fetch: Option<HashMap<String, Option<Transfer>>>,
+    /// While a fetch runs: the changes received since it started, in the order received,
+    /// by id (`None`: removed).
+    since_fetch: Option<Vec<(String, Option<Transfer>)>>,
 }
 
 impl LiveList {
@@ -48,7 +47,7 @@ impl LiveList {
     pub(super) fn begin_fetch(&mut self, first_page: bool, query: String) {
         self.first_page = first_page;
         self.query = query;
-        self.since_fetch = Some(HashMap::new());
+        self.since_fetch = Some(Vec::new());
     }
 
     /// The fetch failed or the list was unchanged (304): keep the current list.
@@ -73,7 +72,7 @@ impl LiveList {
         let direction = self.direction;
         for file in files.iter().filter(|file| file.direction == direction) {
             if let Some(changes) = &mut self.since_fetch {
-                changes.insert(file.id.clone(), Some(file.clone()));
+                record(changes, &file.id, Some(file));
             }
             self.upsert(file.clone());
         }
@@ -84,7 +83,7 @@ impl LiveList {
     pub(super) fn remove(&mut self, ids: &[String]) {
         for id in ids {
             if let Some(changes) = &mut self.since_fetch {
-                changes.insert(id.clone(), None);
+                record(changes, id, None);
             }
             self.remove_one(id);
         }
@@ -127,6 +126,17 @@ impl LiveList {
             .position(|row| row.state.is_complete())
             .unwrap_or(self.list.len());
         self.list.insert(boundary, file);
+    }
+}
+
+/// Keeps a change to replay. One that leaves the transfer's place in the list alone replaces
+/// the previous one, so that progress does not pile up.
+fn record(changes: &mut Vec<(String, Option<Transfer>)>, id: &str, change: Option<&Transfer>) {
+    let place =
+        |change: Option<&Transfer>| change.map(|file| (file.state.is_complete(), file.removed));
+    match changes.iter_mut().rfind(|(known, _)| known == id) {
+        Some((_, last)) if place(last.as_ref()) == place(change) => *last = change.cloned(),
+        _ => changes.push((id.to_owned(), change.cloned())),
     }
 }
 
@@ -176,6 +186,32 @@ mod tests {
         gone.removed = true;
         live.update(&[gone]);
         assert_eq!(ids(&live), ["c"]);
+    }
+
+    #[test]
+    fn changes_during_a_fetch_keep_their_order() {
+        use TransferState::*;
+        let names: Vec<String> = (0..20).map(|n| n.to_string()).collect();
+        let mut live = LiveList::new(TransferDirection::Download);
+        live.begin_fetch(true, String::new());
+        for state in [QueuedLocally, InProgress] {
+            for id in &names {
+                live.update(&[transfer(id, TransferDirection::Download, state)]);
+            }
+        }
+        assert_eq!(live.since_fetch.as_ref().unwrap().len(), names.len());
+        live.finish_fetch(Vec::new());
+        assert_eq!(ids(&live), names);
+
+        // The upload that completed last leads the completed ones.
+        let up = |id, state| transfer(id, TransferDirection::Upload, state);
+        let mut live = LiveList::new(TransferDirection::Upload);
+        live.begin_fetch(true, String::new());
+        live.update(&[up("a", InProgress), up("b", InProgress)]);
+        live.update(&[up("b", Succeeded)]);
+        live.update(&[up("a", Succeeded)]);
+        live.finish_fetch(vec![up("a", InProgress), up("b", InProgress)]);
+        assert_eq!(ids(&live), ["a", "b"]);
     }
 
     #[test]

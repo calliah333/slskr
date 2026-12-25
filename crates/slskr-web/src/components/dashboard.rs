@@ -53,7 +53,9 @@ struct Reports {
 }
 
 impl Reports {
-    fn clear_tabs(self) {
+    /// Clears all but the chart, which is loaded first and replaces its own.
+    fn clear(self) {
+        self.summary.set(None);
         self.uploads.set(None);
         self.downloads.set(None);
         self.directories.set(None);
@@ -172,7 +174,7 @@ pub fn Dashboard() -> impl IntoView {
         });
         if new_period {
             generation.update_value(|current| *current = current.wrapping_add(1));
-            data.clear_tabs();
+            data.clear();
         }
         let current = generation.get_value();
         macro_rules! load {
@@ -550,31 +552,43 @@ fn direction_tabs(value: RwSignal<String>, label: &'static str) -> Option<AnyVie
     }.into_any())
 }
 
-/// Both directions of a report, merged by `order` and cut to ten when showing all.
+/// The rows of a report with their direction: both, merged by `order` and cut to ten, when
+/// showing all.
 fn pick<T: Clone + Send + Sync + 'static>(
     direction: &str,
     uploads: Slot<Vec<T>>,
     downloads: Slot<Vec<T>>,
-    order: fn(&mut Vec<T>),
-) -> Option<Result<Vec<T>, String>> {
+    order: fn(&mut Vec<(TransferDirection, T)>),
+) -> Option<Result<Vec<(TransferDirection, T)>, String>> {
+    let rows = |slot: Slot<Vec<T>>, direction: TransferDirection| {
+        let tag = |rows: Vec<T>| rows.into_iter().map(|row| (direction, row)).collect();
+        slot.get().map(|rows| rows.map(tag))
+    };
+    let uploads = || rows(uploads, TransferDirection::Upload);
+    let downloads = || rows(downloads, TransferDirection::Download);
     match direction {
-        "Upload" => uploads.get(),
-        "Download" => downloads.get(),
-        _ => match (uploads.get(), downloads.get()) {
+        "Upload" => uploads(),
+        "Download" => downloads(),
+        _ => match (uploads(), downloads()) {
+            (Some(Err(error)), _) | (_, Some(Err(error))) => Some(Err(error)),
             (Some(Ok(mut both)), Some(Ok(more))) => {
                 both.extend(more);
                 order(&mut both);
                 both.truncate(10);
                 Some(Ok(both))
             }
-            (Some(Err(error)), _) | (_, Some(Err(error))) => Some(Err(error)),
             _ => None,
         },
     }
 }
 
 fn errors_view(data: Reports) -> impl IntoView {
-    const PARETO: &[(&str, &str)] = &[("", "Error"), ("num", "Count"), ("num", "Users")];
+    const PARETO: &[(&str, &str)] = &[
+        ("", "Error"),
+        ("", "Direction"),
+        ("num", "Count"),
+        ("num", "Users"),
+    ];
     const RECENT: &[(&str, &str)] = &[
         ("", "When"),
         ("", "Direction"),
@@ -589,28 +603,34 @@ fn errors_view(data: Reports) -> impl IntoView {
             &pareto_direction.get(),
             data.upload_pareto,
             data.download_pareto,
-            |rows| rows.sort_by_key(|row| std::cmp::Reverse(row.count)),
+            |rows| rows.sort_by_key(|(_, row)| std::cmp::Reverse(row.count)),
         );
-        report_table(rows, PARETO, "No errors in this period", |_, row| {
-            let error = row.error.unwrap_or_default();
-            view! {
+        report_table(
+            rows,
+            PARETO,
+            "No errors in this period",
+            |_, (direction, row)| {
+                let error = row.error.unwrap_or_default();
+                view! {
                 <tr>
                     <td class="report__error"><span class="truncate" title=error>{util::truncate(&error, 160)}</span></td>
+                    <td>{direction_badge(direction)}</td>
                     <td class="num">{util::group_digits(row.count)}</td>
                     <td class="num">{util::group_digits(row.distinct_users)}</td>
                 </tr>
             }
             .into_any()
-        })
+            },
+        )
     };
     let recent = move || {
         let rows = pick(
             &recent_direction.get(),
             data.upload_errors,
             data.download_errors,
-            |rows| rows.sort_by_key(|row| std::cmp::Reverse(row.ended_at)),
+            |rows| rows.sort_by_key(|(_, row)| std::cmp::Reverse(row.ended_at)),
         );
-        report_table(rows, RECENT, "No errors in this period", |_, row| {
+        report_table(rows, RECENT, "No errors in this period", |_, (_, row)| {
             let exception = row.error.unwrap_or_default();
             let basename = util::get_file_name(&row.filename).to_owned();
             view! {

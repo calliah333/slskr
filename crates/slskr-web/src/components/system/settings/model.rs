@@ -162,6 +162,10 @@ impl Form {
                     && original.pointer(&pointer(key)) != Some(value)
             });
         });
+        self.draft.with(|draft| {
+            self.raw
+                .update(|raw| raw.retain(|key, _| draft.contains_key(key)))
+        });
         self.original.set(original);
         self.settings.set(Some(settings));
     }

@@ -627,6 +627,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     // The summary follows the list: with each fetch, and soon after transfers complete.
     let summaries = StoredValue::new(0_u64);
     let summary_due = StoredValue::new(false);
+    let summary_answered = StoredValue::new(0_u64);
     let fetch_summary = move || {
         summary_due.set_value(false);
         let ticket = summaries.get_value().wrapping_add(1);
@@ -638,8 +639,11 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         );
         spawn_in(owner, async move {
             let result = api::get::<TransferListSummary>(&url).await;
-            if summaries.try_get_value() == Some(ticket)
-                && let Ok(result) = result
+            if summaries.try_get_value() != Some(ticket) {
+                return;
+            }
+            summary_answered.set_value(ticket);
+            if let Ok(result) = result
                 && summary.with_untracked(|current| current.as_ref() != Some(&result))
             {
                 summary.set(Some(result));
@@ -648,7 +652,10 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     };
     let validator = StoredValue::new(None::<(String, String)>);
     let fetches = StoredValue::new(0_u64);
+    // Events may have been missed since the running fetch started.
+    let refetch_due = StoredValue::new(false);
     let fetch = move || {
+        refetch_due.set_value(false);
         let ticket = fetches.get_value().wrapping_add(1);
         fetches.set_value(ticket);
         let page = page_index.get_untracked();
@@ -720,7 +727,9 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         Event::TransferList(files) => {
             live.update_value(|live| live.update(files));
             render();
-            if !live.with_value(live::LiveList::is_fetching) {
+            if live.with_value(live::LiveList::is_fetching) {
+                refetch_due.set_value(true);
+            } else {
                 fetch();
             }
         }
@@ -766,8 +775,12 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
             if summary_due.get_value() && ticks.is_multiple_of(3) {
                 fetch_summary();
             }
-            // Without live updates, poll every second as a fallback.
-            if since_fetch >= 30 || socket.get_untracked() != EventsStatus::Open {
+            // Without live updates, poll every second as a fallback, but let a slow answer
+            // arrive: a new request supersedes the running one.
+            let idle = !live.with_value(live::LiveList::is_fetching)
+                && summary_answered.get_value() == summaries.get_value();
+            let due = refetch_due.get_value() || socket.get_untracked() != EventsStatus::Open;
+            if since_fetch >= 30 || (due && idle) {
                 since_fetch = 0;
                 fetch();
             }
@@ -844,7 +857,9 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     };
 
     let compact = util::stored(COMPACT_KEY, false);
-    let has_failed = Signal::derive(move || counts.with(|counts| counts.failed > 0));
+    // Retrying acts on the loaded rows.
+    let is_failed = |entry: &Entry| entry.category() == Category::Failed;
+    let has_failed = Memo::new(move |_| index.with(|index| index.iter().any(is_failed)));
     let has_open = Signal::derive(move || counts.with(|c| c.active + c.queued + c.retrying > 0));
     let has_completed =
         Signal::derive(move || counts.with(|c| c.succeeded + c.failed + c.cancelled > 0));
@@ -864,7 +879,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                     disabled=Signal::derive(move || busy.get() || !connected.get() || !has_failed.get())
                     loading=Signal::derive(move || working.get() == Some(Operation::Retry))
                     on_click=Callback::new(move |_| change.run((Operation::Retry,
-                        page.targets(Operation::Retry, None, |entry| entry.category() == Category::Failed))))/>
+                        page.targets(Operation::Retry, None, is_failed))))/>
             })}
             <Button variant="danger-outline" icon="circle-x" text="Cancel all"
                 disabled=Signal::derive(move || busy.get() || !has_open.get())
@@ -894,7 +909,6 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     };
 
     let title = if is_download { "Downloads" } else { "Uploads" };
-    let filter_value = Signal::derive(move || filter.get().label().to_lowercase());
     let empty = Signal::derive(move || index.with(Vec::is_empty));
     let filtering =
         Signal::derive(move || filter.get() != Filter::All || query.with(|q| !q.trim().is_empty()));
@@ -944,7 +958,6 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                             let count = move || counts.with(|c| option.count(c));
                             view! {
                                 <button type="button" class="tabs__tab" class:is-active=selected
-                                    data-filter=option.label().to_lowercase()
                                     title=move || format!("{} {}", util::group_digits(count()), label.to_lowercase())
                                     aria-pressed=move || selected.get().to_string()
                                     on:click=move |_| filter.set(option)>
@@ -1003,7 +1016,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 ().into_any()
             }}
 
-            <div class="transfers-groups stack" hidden=loading data-filter=filter_value>
+            <div class="transfers-groups stack" hidden=loading>
                 <For each=move || layout.with(|layout| layout.iter().map(|user| user.username.clone()).collect::<Vec<_>>())
                     key=String::clone children=move |username: String| view! {
                         <groups::TransferGroup username page/>

@@ -85,8 +85,9 @@ fn summary(event: &Event) -> String {
 
 #[component]
 pub fn Events() -> impl IntoView {
+    // The page to load; setting it again reloads it. `page` is the one `events` holds.
+    let requested = RwSignal::new(0_usize);
     let page = RwSignal::new(0_usize);
-    let revision = RwSignal::new(0_u32);
     let events = RwSignal::new(None::<Vec<Event>>);
     let has_next = RwSignal::new(false);
     let loading = RwSignal::new(false);
@@ -94,8 +95,8 @@ pub fn Events() -> impl IntoView {
     let expanded = RwSignal::new(HashSet::<String>::new());
 
     Effect::new(move |_| {
-        let offset = page.get() * PAGE_SIZE;
-        revision.track();
+        let next = requested.get();
+        let offset = next * PAGE_SIZE;
         loading.set(true);
         error.set(None);
         spawn_local_scoped_with_cancellation(async move {
@@ -105,6 +106,7 @@ pub fn Events() -> impl IntoView {
                 Ok(mut list) => {
                     has_next.set(list.len() > PAGE_SIZE);
                     list.truncate(PAGE_SIZE);
+                    page.set(next);
                     events.set(Some(list));
                 }
                 Err(err) => {
@@ -130,7 +132,7 @@ pub fn Events() -> impl IntoView {
         <Card flush=true class="events-card"
             footer=ViewFn::from(move || view! {
                 <button type="button" class="btn btn--sm btn--icon" aria-label="Refresh events" title="Refresh"
-                    disabled=move || loading.get() on:click=move |_| revision.update(|r| *r += 1)>
+                    disabled=move || loading.get() on:click=move |_| requested.update(|_| ())>
                     <Icon name="refresh-cw" spin=Signal::derive(move || loading.get())/>
                 </button>
                 <span class="muted text-sm tabular events-range">{range}</span>
@@ -138,12 +140,12 @@ pub fn Events() -> impl IntoView {
                 <div class="btn-group ml-auto" hidden=move || !paged()>
                     <button type="button" class="btn btn--sm events-prev"
                         disabled=move || page.get() == 0 || loading.get()
-                        on:click=move |_| page.update(|p| *p = p.saturating_sub(1))>
+                        on:click=move |_| requested.set(page.get_untracked().saturating_sub(1))>
                         <Icon name="chevron-left"/>"Previous"
                     </button>
                     <button type="button" class="btn btn--sm events-next"
                         disabled=move || !has_next.get() || loading.get()
-                        on:click=move |_| page.update(|p| *p += 1)>
+                        on:click=move |_| requested.set(page.get_untracked() + 1)>
                         "Next"<Icon name="chevron-right"/>
                     </button>
                 </div>

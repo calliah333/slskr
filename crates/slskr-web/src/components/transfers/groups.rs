@@ -17,7 +17,7 @@ use crate::{
         api,
         util::{self, spawn_in},
     },
-    ui::{Badge, Button, DropdownMenu, Icon, Modal},
+    ui::{Badge, Button, DropdownMenu, Icon, Modal, Progress},
 };
 
 use super::{Category, Counts, Entry, Operation, Page, UserLayout, transfer_url};
@@ -404,11 +404,9 @@ fn totals(user: &UserLayout) -> String {
     let counts = user.counts;
     let folders = user.directories.len();
     format!(
-        "{} {} in {} {} · {}",
-        counts.files,
-        if counts.files == 1 { "file" } else { "files" },
-        folders,
-        if folders == 1 { "folder" } else { "folders" },
+        "{} in {} · {}",
+        util::plural(counts.files, "file", "files"),
+        util::plural(folders, "folder", "folders"),
         util::format_bytes(counts.bytes as f64)
     )
 }
@@ -544,7 +542,7 @@ fn TransferDirectory(
                 <td class="transfer-table__progress transfer-dir__count muted">
                     {move || dir.with_value(|dir| folders.with(|folders| {
                         let n = folders.get(dir).map_or(0, |folder| folder.counts.files);
-                        format!("{n} {}", if n == 1 { "file" } else { "files" })
+                        util::plural(n, "file", "files")
                     }))}
                 </td>
                 <td class="transfer-table__status">
@@ -639,7 +637,6 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     let stage = Memo::new(move |_| phase(state.get()));
     let is_selected =
         Memo::new(move |_| id.with_value(|id| selected.with(|selected| selected.contains(id))));
-    let position = RwSignal::new(None::<u32>);
     let refreshing = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let is_download = direction == TransferDirection::Download;
@@ -670,9 +667,9 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
             id.with_value(|id| transfer_url(direction, id))
         );
         spawn_in(owner, async move {
-            match api::get::<QueuePosition>(&url).await {
-                Ok(place) => position.set(Some(place.place_in_queue)),
-                Err(err) => error.set(Some(err.to_string())),
+            // The place arrives with the transfer's next update.
+            if let Err(err) = api::get::<QueuePosition>(&url).await {
+                error.set(Some(err.to_string()));
             }
             refreshing.set(false);
         });
@@ -693,14 +690,11 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
         match stage.get() {
         Phase::Transferring => {
             let percent = Memo::new(move |_| {
-                file.with(|file| file.percent_complete.round().clamp(0.0, 100.0) as u32)
+                file.with(|file| file.percent_complete.round().clamp(0.0, 100.0))
             });
             view! {
                 <div class="transfer-progress">
-                    <div class="progress" role="progressbar" aria-label="Transfer progress"
-                        aria-valuemin="0" aria-valuemax="100" aria-valuenow=move || percent.get()>
-                        <div class="progress__bar" style:width=move || format!("{}%", percent.get())></div>
-                    </div>
+                    <Progress value=percent label="Transfer progress"/>
                     <div class="transfer-progress__meta tabular"
                         title=move || file.with(|file| file.remaining_ms.map(|ms| format!("{} left", short_duration(ms))))>
                         <span class="font-medium">{move || format!("{}%", percent.get())}</span>
@@ -713,16 +707,14 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
         }
         Phase::Connecting => view! {
             <div class="transfer-progress">
-                <div class="progress progress--indeterminate" role="progressbar" aria-label="Connecting">
-                    <div class="progress__bar"></div>
-                </div>
+                <Progress label="Connecting"/>
                 <div class="transfer-progress__meta"><span>"Connecting to the peer…"</span></div>
             </div>
         }
         .into_any(),
         Phase::Waiting => view! {
             <span class="transfer-note muted text-xs">
-                {move || file.with(|file| waiting_note(file, position.get(), now.get()))}
+                {move || file.with(|file| waiting_note(file, now.get()))}
             </span>
         }
         .into_any(),
@@ -738,8 +730,7 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     };
 
     view! {
-        <tr class="transfer-row" class:is-selected=is_selected
-            data-state=move || state.get().as_str()>
+        <tr class="transfer-row" class:is-selected=is_selected>
             <td class="check-col">
                 <input type="checkbox" class="checkbox" aria-label=format!("Select {name}")
                     prop:checked=is_selected
@@ -823,8 +814,8 @@ fn upload_hold_note(at: Timestamp, now: Timestamp) -> String {
     }
 }
 
-fn waiting_note(file: &Transfer, refreshed: Option<u32>, now: Timestamp) -> String {
-    let place = file.place_in_queue.or(refreshed).filter(|place| *place > 0);
+fn waiting_note(file: &Transfer, now: Timestamp) -> String {
+    let place = file.place_in_queue.filter(|place| *place > 0);
     if let Some(at) = file.next_attempt_at.filter(|_| file.state.is_queued()) {
         if file.direction == TransferDirection::Upload {
             return upload_hold_note(at, now);

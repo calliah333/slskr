@@ -149,6 +149,9 @@ pub fn Shares() -> impl IntoView {
                     }
                 })>
                 {move || match shares.get() {
+                    None if !loading.get() => view! {
+                        <EmptyState icon="circle-alert" title="The shares could not be loaded"/>
+                    }.into_any(),
                     None => view! { <div class="loading" role="status"><span class="spinner"></span>"Loading shares…"</div> }.into_any(),
                     Some(list) if list.is_empty() => {
                         let href = settings_href_empty.clone();

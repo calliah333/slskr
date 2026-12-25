@@ -89,6 +89,7 @@ fn Directory(root: &'static str) -> impl IntoView {
     let path = RwSignal::new(String::new());
     let listing = RwSignal::new(None::<(String, Vec<Entry>)>);
     let error = RwSignal::new(None::<String>);
+    let delete_error = RwSignal::new(None::<String>);
     let revision = RwSignal::new(0_u64);
     let loading = RwSignal::new(false);
     let deleting = RwSignal::new(false);
@@ -103,6 +104,7 @@ fn Directory(root: &'static str) -> impl IntoView {
         if previous.as_deref() != Some(current.as_str()) {
             listing.set(None);
             selected.set(BTreeSet::new());
+            delete_error.set(None);
         }
         loading.set(true);
         error.set(None);
@@ -150,18 +152,21 @@ fn Directory(root: &'static str) -> impl IntoView {
             return;
         }
         deleting.set(true);
-        error.set(None);
+        delete_error.set(None);
         leptos::task::spawn_local(async move {
             let mut failures = Vec::new();
             for target in &targets {
-                if let Err(err) = api::delete::<()>(&endpoint(root, target)).await {
-                    failures.push(format!("{target}: {err}"));
+                match api::delete::<()>(&endpoint(root, target)).await {
+                    // What could not be deleted stays selected.
+                    Ok(()) => {
+                        selected.try_update(|s| s.remove(target));
+                    }
+                    Err(err) => failures.push(format!("{target}: {err}")),
                 }
             }
             if !failures.is_empty() {
-                error.try_set(Some(format!("Could not delete {}", failures.join("; "))));
+                delete_error.try_set(Some(format!("Could not delete {}", failures.join("; "))));
             }
-            selected.try_update(|s| s.retain(|p| !targets.contains(p)));
             revision.try_update(|r| *r += 1);
             deleting.try_set(false);
         });
@@ -245,6 +250,10 @@ fn Directory(root: &'static str) -> impl IntoView {
                     <Icon name="refresh-cw" spin=Signal::derive(move || loading.get())/>
                 </button>
             </div>
+            {move || delete_error.get().map(|message| view! {
+                <div class="files-error"><Alert variant="danger"
+                    on_dismiss=Callback::new(move |()| delete_error.set(None))>{message}</Alert></div>
+            })}
             {move || error.get().map(|message| view! {
                 <div class="files-error"><Alert variant="danger">{message}</Alert></div>
             })}

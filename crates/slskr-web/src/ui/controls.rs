@@ -135,6 +135,7 @@ pub fn DropdownMenu(
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     let root = NodeRef::<Div>::new();
+    let trigger = NodeRef::<leptos::html::Button>::new();
     let icon_only = text.is_none();
     let trigger_class = join_classes(&[
         "btn",
@@ -155,6 +156,10 @@ pub fn DropdownMenu(
     });
     let escape = window_event_listener(leptos::ev::keydown, move |ev: KeyboardEvent| {
         if ev.key() == "Escape" && open.get_untracked() {
+            // Before the menu, and with it the focused entry, goes.
+            if let Some(trigger) = trigger.get_untracked() {
+                let _ = trigger.focus();
+            }
             open.set(false);
         }
     });
@@ -165,7 +170,7 @@ pub fn DropdownMenu(
     let aria = label.clone();
     view! {
         <div class="dropdown" node_ref=root>
-            <button type="button" class=trigger_class aria-haspopup="menu"
+            <button type="button" class=trigger_class node_ref=trigger aria-haspopup="menu"
                 aria-expanded=move || open.get().to_string()
                 aria-label=icon_only.then(|| aria.clone()) title=icon_only.then_some(label)
                 on:click=move |_| open.update(|o| *o = !*o)>

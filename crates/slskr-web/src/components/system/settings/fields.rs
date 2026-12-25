@@ -90,13 +90,12 @@ pub fn use_form() -> Form {
 
 /// Deletes the stored value of `key` (back to its default).
 fn reset(form: Form, key: String) {
+    form.revert(&key);
     leptos::task::spawn_local(async move {
         let path = format!("/settings/{}", util::encode_uri_component(&key));
         match api::delete::<slskr_types::settings::Settings>(&path).await {
-            Ok(settings) => {
-                form.revert(&key);
-                form.load(settings);
-            }
+            // Keeps what was typed meanwhile.
+            Ok(settings) => form.load(settings),
             Err(error) => {
                 form.top_error.try_set(Some(error.message));
             }

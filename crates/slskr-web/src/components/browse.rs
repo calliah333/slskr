@@ -80,6 +80,9 @@ pub fn Browse() -> impl IntoView {
     };
     provide_context(actions);
 
+    let tree_open = RwSignal::new(true);
+    let filter = RwSignal::new(String::new());
+
     // Forgets the current browse (and makes its requests stale) for one of `name`.
     let reset = move |name: &str| {
         let ticket = generation.get_untracked().wrapping_add(1);
@@ -87,6 +90,10 @@ pub fn Browse() -> impl IntoView {
         actions.menu.set(None);
         selected.set(None);
         results.set(None);
+        if username.get_untracked() != name {
+            tree_open.set(true);
+            filter.set(String::new());
+        }
         username.set(name.to_owned());
         input.set(name.to_owned());
         progress.set(None);
@@ -209,8 +216,6 @@ pub fn Browse() -> impl IntoView {
             )
         });
     };
-    let tree_open = RwSignal::new(true);
-    let filter = RwSignal::new(String::new());
     let tree_scroll = NodeRef::<leptos::html::Div>::new();
     let on_select = Callback::new(move |index: usize| {
         actions.menu.set(None);

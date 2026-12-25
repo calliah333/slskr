@@ -16,7 +16,7 @@ use crate::{
     services::{
         api,
         events::{Event, Topic, use_events},
-        util::{self, download_file, encode_uri_component, format_bytes, relative_time},
+        util::{self, download_text, encode_uri_component, format_bytes, relative_time},
     },
     ui::{Alert, Card, EmptyState, Icon, Modal},
 };
@@ -42,18 +42,6 @@ struct Line {
 impl PartialEq for Line {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
-    }
-}
-
-fn normalize_level(level: Option<&str>) -> &'static str {
-    let level = level.unwrap_or("info").to_ascii_lowercase();
-    match level.as_str() {
-        "warning" => "warn",
-        other => LEVELS
-            .iter()
-            .find(|l| **l == other)
-            .copied()
-            .unwrap_or("info"),
     }
 }
 
@@ -159,7 +147,10 @@ fn LiveLog() -> impl IntoView {
         next_id.set_value(id + 1);
         Line {
             id,
-            level: normalize_level(record.level.as_deref()),
+            level: LEVELS
+                .into_iter()
+                .find(|level| record.level.as_deref() == Some(level))
+                .unwrap_or("info"),
             record: record.clone(),
         }
     };
@@ -240,7 +231,7 @@ fn LiveLog() -> impl IntoView {
                 .collect()
         });
         let name = format!("slskr-{}.log", Timestamp::now().strftime("%Y%m%d-%H%M%S"));
-        if let Err(err) = download_file(text.as_bytes(), &name, Some("text/plain")) {
+        if let Err(err) = download_text(&text, &name) {
             error.set(Some(format!("Could not save the log: {err:?}")));
         }
     };

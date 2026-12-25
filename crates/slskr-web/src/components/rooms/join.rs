@@ -27,10 +27,14 @@ pub fn RoomJoin(
     let loading = RwSignal::new(false);
     let joining = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
+    // Counts how often the dialog opened: answers to an earlier one leave it alone.
+    let opened = StoredValue::new(0_u32);
     Effect::new(move |_| {
         if !open.get() {
             return;
         }
+        let ticket = opened.get_value().wrapping_add(1);
+        opened.set_value(ticket);
         filter.set(String::new());
         custom.set(String::new());
         error.set(None);
@@ -42,11 +46,14 @@ pub fn RoomJoin(
                 Ok(value) => {
                     let _ = rooms.try_set(value);
                 }
-                Err(e) => {
+                Err(e) if opened.try_get_value() == Some(ticket) => {
                     let _ = error.try_set(Some(e.to_string()));
                 }
+                Err(_) => {}
             }
-            let _ = loading.try_set(false);
+            if opened.try_get_value() == Some(ticket) {
+                let _ = loading.try_set(false);
+            }
         });
     });
     let join = move |name: String| {
@@ -61,8 +68,12 @@ pub fn RoomJoin(
         }
         error.set(None);
         joining.set(Some(name.clone()));
+        let ticket = opened.get_value();
         spawn_local(async move {
             let result = join_room(&name).await;
+            if opened.try_get_value() != Some(ticket) {
+                return;
+            }
             let _ = joining.try_set(None);
             match result {
                 Ok(()) => {

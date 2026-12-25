@@ -230,6 +230,16 @@ impl TreeContext {
     fn expanded(&self, index: usize) -> RwSignal<bool> {
         self.expanded.with_value(|expanded| expanded[index])
     }
+
+    /// Whether the selected folder has a row in the tree: every folder above it is expanded.
+    fn shows_selection(&self) -> bool {
+        self.selected.get().is_some_and(|index| {
+            let mut parents = std::iter::successors(self.shares.nodes[index].parent, |&parent| {
+                self.shares.nodes[parent].parent
+            });
+            parents.all(|parent| self.expanded(parent).get())
+        })
+    }
 }
 
 /// Shows the folders of `shares` as a keyboard navigable tree (`role="tree"`).
@@ -303,9 +313,14 @@ pub fn DirectoryTree(
                     });
                     let first = rows.first().copied();
                     let shown = rows.len();
+                    let selected = context.selected;
+                    let listed = rows.clone();
+                    let selection_shown = Memo::new(move |_| {
+                        selected.get().is_some_and(|index| listed.contains(&index))
+                    });
                     let items = rows
                         .into_iter()
-                        .map(|index| tree_row(index, &context, true, first == Some(index)))
+                        .map(|index| tree_row(index, &context, true, tab_stop(first, index, selection_shown)))
                         .collect_view();
                     view! {
                         {items}
@@ -318,10 +333,12 @@ pub fn DirectoryTree(
                 .into_any()
             } else {
                 let first = context.shares.roots().next();
+                let selection = context.clone();
+                let selection_shown = Memo::new(move |_| selection.shows_selection());
                 context
                     .shares
                     .roots()
-                    .map(|index| tree_row(index, &context, false, first == Some(index)))
+                    .map(|index| tree_row(index, &context, false, tab_stop(first, index, selection_shown)))
                     .collect_view()
                     .into_any()
             }}
@@ -329,9 +346,20 @@ pub fn DirectoryTree(
     }
 }
 
+fn tab_stop(first: Option<usize>, index: usize, selection_shown: Memo<bool>) -> Option<Memo<bool>> {
+    (first == Some(index)).then_some(selection_shown)
+}
+
 /// One folder row, followed (when expanded and not `flat`) by its children's rows. All rows
 /// are siblings in the DOM so arrow keys can move between them.
-fn tree_row(index: usize, context: &Arc<TreeContext>, flat: bool, first: bool) -> AnyView {
+///
+/// `selection_shown` is given to the first row, which Tab reaches while no row is selected.
+fn tree_row(
+    index: usize,
+    context: &Arc<TreeContext>,
+    flat: bool,
+    selection_shown: Option<Memo<bool>>,
+) -> AnyView {
     let node = &context.shares.nodes[index];
     let has_children = !flat && context.shares.has_children(index);
     let expanded = context.expanded(index);
@@ -350,11 +378,10 @@ fn tree_row(index: usize, context: &Arc<TreeContext>, flat: bool, first: bool) -
     });
     let selector = context.selector.clone();
     let is_selected = move || selector.selected(&Some(index));
-    let selected = context.selected;
     let tabindex = {
         let is_selected = is_selected.clone();
         move || {
-            if is_selected() || (first && selected.with(Option::is_none)) {
+            if is_selected() || selection_shown.is_some_and(|shown| !shown.get()) {
                 "0"
             } else {
                 "-1"
@@ -379,7 +406,7 @@ fn tree_row(index: usize, context: &Arc<TreeContext>, flat: bool, first: bool) -
                 context
                     .shares
                     .children(index)
-                    .map(|child| tree_row(child, &context, false, false))
+                    .map(|child| tree_row(child, &context, false, None))
                     .collect_view()
             })
         }

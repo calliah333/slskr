@@ -151,11 +151,12 @@ async fn response_text(response: Response, path: &str) -> Result<String, ApiErro
         .headers()
         .get("Retry-After")
         .and_then(|value| value.trim().parse().ok());
-    let text = response.text().await.unwrap_or_default();
+    let text = response.text().await;
 
     if response.ok() {
-        return Ok(text);
+        return text.map_err(ApiError::local);
     }
+    let text = text.unwrap_or_default();
 
     if status == 401 && path != "/session" {
         reload();
