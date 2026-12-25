@@ -22,8 +22,7 @@ What the checks cannot judge:
 - Peers see masked share paths only; never resolve a peer request outside its share root.
 - Reuse the existing helper, component or class before adding another; delete what nothing
   uses.
-- For UI changes, build with `--ui`, run the daemon with `--web-dir dist` and a temporary
-  data directory (`[soulseek] connect = false`, `[web] url_base = "/client"`), and try the
-  change under `/client` at desktop and 360px width.
+- For UI changes, build with `--ui`, start a temporary offline daemon with
+  `scripts/serve.sh`, and try the change under `/client` at desktop and 360px width.
 - Never test against the public Soulseek network without an authorized account configured
   outside the repository. Do not print or ask for credentials.
