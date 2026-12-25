@@ -34,18 +34,13 @@ const ENDPOINT_TTL: Duration = Duration::from_mins(10);
 pub(crate) struct ServerConnection {
     // Owns all resources of one session, including a reservation during DNS.
     // Transitions and synchronous dispatch share this lock; no I/O awaits under it.
-    lifecycle: Mutex<Lifecycle>,
+    lifecycle: Mutex<Option<Active>>,
     // Serialize initial configuration and live patches, without blocking disconnect.
     configuration: tokio::sync::Mutex<()>,
 }
 
-#[derive(Default)]
-struct Lifecycle {
-    generation: u64,
-    active: Option<Active>,
-}
-
 struct Active {
+    /// Identifies the session: cancelled when it is dropped, under the lifecycle lock.
     cancel: CancellationToken,
     listener: Option<Listener>,
     transport: Option<MessageConnection>,
@@ -62,21 +57,19 @@ impl Drop for Active {
     }
 }
 
-impl Lifecycle {
-    fn current(&self, generation: u64) -> bool {
-        self.generation == generation && self.active.is_some()
-    }
-
-    fn active_mut(&mut self, generation: u64) -> Result<&mut Active> {
-        if self.generation != generation {
-            return Err(Error::Cancelled);
-        }
-        self.active.as_mut().ok_or(Error::Cancelled)
-    }
+/// The active session, if it is still `session`.
+fn current<'a>(
+    active: &'a mut Option<Active>,
+    session: &CancellationToken,
+) -> Result<&'a mut Active> {
+    active
+        .as_mut()
+        .filter(|_| !session.is_cancelled())
+        .ok_or(Error::Cancelled)
 }
 
 impl ServerConnection {
-    fn lock(&self) -> MutexGuard<'_, Lifecycle> {
+    fn lock(&self) -> MutexGuard<'_, Option<Active>> {
         self.lifecycle.locked()
     }
 
@@ -99,7 +92,6 @@ impl ServerConnection {
             )));
         }
         let transport = lifecycle
-            .active
             .as_ref()
             .and_then(|active| active.transport.clone())
             .ok_or_else(server_closed)?;
@@ -121,14 +113,14 @@ impl ServerConnection {
 
     pub(super) fn cached_endpoint(&self, username: &str) -> Option<SocketAddr> {
         let lifecycle = self.lock();
-        let (endpoint, expires) = lifecycle.active.as_ref()?.endpoints.get(username)?;
+        let (endpoint, expires) = lifecycle.as_ref()?.endpoints.get(username)?;
         (*expires > Instant::now()).then_some(*endpoint)
     }
 
     /// Drops a cached address that a direct dial could not reach, so the next
     /// dial asks the server again.
     pub(super) fn forget_endpoint(&self, username: &str) {
-        if let Some(active) = self.lock().active.as_mut() {
+        if let Some(active) = self.lock().as_mut() {
             active.endpoints.remove(username);
         }
     }
@@ -137,15 +129,15 @@ impl ServerConnection {
 /// Dropping `connect` at any await releases its reservation and closes partial setup.
 struct ConnectAttempt<'a> {
     client: &'a SoulseekClient,
-    generation: u64,
+    session: &'a CancellationToken,
     armed: bool,
 }
 
 impl Drop for ConnectAttempt<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.client.disconnect_generation(
-                Some(self.generation),
+            self.client.disconnect_session(
+                Some(self.session),
                 "Cancelled connection setup",
                 Some(Error::Cancelled),
             );
@@ -174,9 +166,10 @@ impl SoulseekClient {
             ));
         }
 
-        let (generation, cancel) = {
+        let cancel = CancellationToken::new();
+        {
             let mut lifecycle = self.inner.server.lock();
-            if lifecycle.active.is_some() {
+            if lifecycle.is_some() {
                 let message = if self.state().is_logged_in() {
                     "The client is already connected"
                 } else {
@@ -184,30 +177,27 @@ impl SoulseekClient {
                 };
                 return Err(Error::InvalidState(message.into()));
             }
-            lifecycle.generation = lifecycle.generation.wrapping_add(1);
-            let cancel = CancellationToken::new();
-            lifecycle.active = Some(Active {
+            *lifecycle = Some(Active {
                 cancel: cancel.clone(),
                 listener: None,
                 transport: None,
                 endpoints: HashMap::new(),
             });
-            (lifecycle.generation, cancel)
-        };
+        }
         let mut attempt = ConnectAttempt {
             client: self,
-            generation,
+            session: &cancel,
             armed: true,
         };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = self.establish(generation, &cancel, address, port, username, password) => result,
+            result = self.establish(&cancel, address, port, username, password) => result,
         };
         attempt.armed = false;
         if let Err(error) = result {
             let (error, event_error) = connect_errors(error);
-            self.disconnect_generation(Some(generation), &error.to_string(), Some(event_error));
+            self.disconnect_session(Some(&cancel), &error.to_string(), Some(event_error));
             return Err(error);
         }
         Ok(())
@@ -215,7 +205,6 @@ impl SoulseekClient {
 
     async fn establish(
         &self,
-        generation: u64,
         cancel: &CancellationToken,
         address: &str,
         port: u16,
@@ -228,7 +217,7 @@ impl SoulseekClient {
         options.validate()?;
         {
             let mut lifecycle = self.inner.server.lock();
-            let active = lifecycle.active_mut(generation)?;
+            let active = current(&mut lifecycle, cancel)?;
             self.inner
                 .set_state(ClientState::CONNECTING, Some("Connecting".into()), None);
             if let Some(endpoint) = listen_endpoint(&options).filter(|_| options.enable_listener) {
@@ -238,10 +227,8 @@ impl SoulseekClient {
         }
         let mut conn = Connection::connect(endpoint, &options.server_connection_options).await?;
         {
-            let lifecycle = self.inner.server.lock();
-            if !lifecycle.current(generation) {
-                return Err(Error::Cancelled);
-            }
+            let mut lifecycle = self.inner.server.lock();
+            current(&mut lifecycle, cancel)?;
             {
                 let mut session = self.inner.session.writing();
                 session.address = Some(address.into());
@@ -275,22 +262,20 @@ impl SoulseekClient {
         conn.write_all(&request).await?;
         let (transport, mut incoming) = {
             let mut lifecycle = self.inner.server.lock();
-            let active = lifecycle.active_mut(generation)?;
+            let active = current(&mut lifecycle, cancel)?;
             let (transport, incoming) = MessageConnection::spawn(conn);
             active.transport = Some(transport.clone());
             (transport, incoming)
         };
-        let response = tokio::time::timeout(
-            MESSAGE_TIMEOUT,
-            self.wait_for_login(generation, &mut incoming),
-        )
-        .await
-        .map_err(|_| {
-            Error::Timeout(format!(
-                "The server did not answer the login within {} s",
-                MESSAGE_TIMEOUT.as_secs()
-            ))
-        })??;
+        let response =
+            tokio::time::timeout(MESSAGE_TIMEOUT, self.wait_for_login(cancel, &mut incoming))
+                .await
+                .map_err(|_| {
+                    Error::Timeout(format!(
+                        "The server did not answer the login within {} s",
+                        MESSAGE_TIMEOUT.as_secs()
+                    ))
+                })??;
         if !response.succeeded {
             return Err(Error::LoginRejected(format!(
                 "The server rejected login attempt: {}",
@@ -299,10 +284,8 @@ impl SoulseekClient {
         }
 
         {
-            let lifecycle = self.inner.server.lock();
-            if !lifecycle.current(generation) {
-                return Err(Error::Cancelled);
-            }
+            let mut lifecycle = self.inner.server.lock();
+            current(&mut lifecycle, cancel)?;
             {
                 let mut session = self.inner.session.writing();
                 session.server_info.is_supporter = Some(response.is_supporter);
@@ -314,7 +297,7 @@ impl SoulseekClient {
                 None,
             );
             self.inner.emit(Event::LoggedIn);
-            self.inner.distributed.on_logged_in(self);
+            self.inner.distributed.on_logged_in(self, transport.clone());
         }
 
         transport
@@ -337,7 +320,6 @@ impl SoulseekClient {
         send_distributed(&transport, &options, info, username).await?;
         tokio::spawn(read_server(
             Arc::downgrade(self.inner()),
-            generation,
             cancel.clone(),
             incoming,
         ));
@@ -346,7 +328,7 @@ impl SoulseekClient {
 
     async fn wait_for_login(
         &self,
-        generation: u64,
+        cancel: &CancellationToken,
         incoming: &mut mpsc::Receiver<Bytes>,
     ) -> Result<LoginResponse> {
         while let Some(body) = incoming.recv().await {
@@ -354,7 +336,7 @@ impl SoulseekClient {
                 continue;
             };
             let mut lifecycle = self.inner.server.lock();
-            let active = lifecycle.active_mut(generation)?;
+            let active = current(&mut lifecycle, cancel)?;
             match message {
                 ServerIncoming::Login(response) => return Ok(response),
                 ServerIncoming::KickedFromServer => {
@@ -370,18 +352,28 @@ impl SoulseekClient {
     /// Disconnects the server and listener, closes peer and distributed connections,
     /// and fails pending waits, searches and transfers. Does nothing if disconnected.
     pub async fn disconnect(&self, message: &str, error: Option<Error>) {
-        self.disconnect_generation(None, message, error);
+        self.disconnect_session(None, message, error);
     }
 
-    fn disconnect_generation(&self, generation: Option<u64>, message: &str, error: Option<Error>) {
+    fn disconnect_session(
+        &self,
+        session: Option<&CancellationToken>,
+        message: &str,
+        error: Option<Error>,
+    ) {
         let mut lifecycle = self.inner.server.lock();
-        if generation.is_none_or(|generation| lifecycle.current(generation)) {
+        if session.is_none_or(|session| !session.is_cancelled()) {
             self.disconnect_locked(&mut lifecycle, message, error);
         }
     }
 
-    fn disconnect_locked(&self, lifecycle: &mut Lifecycle, message: &str, error: Option<Error>) {
-        let Some(active) = lifecycle.active.take() else {
+    fn disconnect_locked(
+        &self,
+        lifecycle: &mut Option<Active>,
+        message: &str,
+        error: Option<Error>,
+    ) {
+        let Some(active) = lifecycle.take() else {
             return;
         };
         let error = error.map(Arc::new);
@@ -420,11 +412,10 @@ impl SoulseekClient {
         let (live, reconnect) = {
             let mut lifecycle = self.inner.server.lock();
             if old.listener_changed_by(&patch) {
-                self.reconfigure_listener(lifecycle.active.as_mut(), &old, &options)?;
+                self.reconfigure_listener(lifecycle.as_mut(), &old, &options)?;
             }
             let live = if self.state().is_logged_in() {
                 lifecycle
-                    .active
                     .as_ref()
                     .and_then(|active| Some((active.transport.clone()?, active.cancel.clone())))
             } else {
@@ -621,7 +612,6 @@ fn decode(body: Bytes) -> Option<ServerIncoming> {
 
 async fn read_server(
     client: Weak<ClientInner>,
-    generation: u64,
     cancel: CancellationToken,
     mut incoming: mpsc::Receiver<Bytes>,
 ) {
@@ -638,7 +628,7 @@ async fn read_server(
         };
         let client = SoulseekClient::from_inner(inner);
         let mut lifecycle = client.inner.server.lock();
-        if !lifecycle.current(generation) {
+        if cancel.is_cancelled() {
             return;
         }
         let Some(message) = message else {
@@ -661,7 +651,7 @@ async fn read_server(
             }
             Some(ServerIncoming::Login(_)) | None => {}
             Some(message) => {
-                if let Some(active) = lifecycle.active.as_mut() {
+                if let Some(active) = lifecycle.as_mut() {
                     dispatch(&client, active, message);
                 }
             }

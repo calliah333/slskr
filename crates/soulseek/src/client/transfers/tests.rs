@@ -45,8 +45,11 @@ async fn with_peer<F: Future<Output = ()>>(
         let incoming = async {
             loop {
                 // This future stays alive if another branch needs to send a notice.
-                let length = reader.read_u32_le().await.unwrap() as usize;
-                let mut body = vec![0; length];
+                let Ok(length) = reader.read_u32_le().await else {
+                    // The client disconnected; the scenario ends the server.
+                    std::future::pending().await
+                };
+                let mut body = vec![0; length as usize];
                 reader.read_exact(&mut body).await.unwrap();
                 if body[..4] == (ServerCode::GetPeerAddress as u32).to_le_bytes() {
                     addresses.send(()).unwrap();
@@ -371,6 +374,79 @@ async fn stalled_download_uses_the_transfer_socket_idle_timeout() {
             assert_eq!(file.read(&mut [0]).await.unwrap(), 0);
         };
         tokio::join!(downloader, remote);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_offer_reusing_another_downloads_token_fails_the_waiting_one() {
+    with_peer(|client, peer, _| async move {
+        let download = async |file, token| {
+            let (options, cancel) = (TransferOptions::default(), CancellationToken::new());
+            client
+                .enqueue_download(PEER, file, discard(), Some(3), 0, Some(token), options, cancel)
+                .await
+                .unwrap()
+        };
+        let offer = |file: &str| {
+            let filename = file.into();
+            TransferRequest { direction: Direction::Upload, token: 42, filename, file_size: 3 }.to_bytes()
+        };
+        let queue = async |message: &mut TcpStream| {
+            let PeerIncoming::TransferRequest(incoming) =
+                PeerIncoming::decode(read_frame(message).await).unwrap()
+            else {
+                panic!("peer did not receive TransferRequest");
+            };
+            let queued = TransferResponse::rejected(incoming.token, "Queued").to_bytes();
+            message.write_all(&queued).await.unwrap();
+        };
+        let mut remote = None;
+        let (_first, ()) = tokio::join!(download("first", 100), async {
+            queue(remote.insert(accept_init(&peer, "P").await)).await;
+        });
+        let mut message = remote.unwrap();
+        let (second, ()) = tokio::join!(download("second", 101), queue(&mut message));
+        message.write_all(&offer("first")).await.unwrap();
+        read_frame(&mut message).await;
+        message.write_all(&offer("second")).await.unwrap();
+        assert_matches!(second.wait().await, Err(Error::Connection(message)) if message.contains("token 42"));
+        assert_matches!(
+            PeerIncoming::decode(read_frame(&mut message).await).unwrap(),
+            PeerIncoming::TransferResponse(response) if !response.is_allowed
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sent_upload_succeeds_although_the_server_connection_drops() {
+    with_peer(|client, peer, _| async move {
+        let source = UploadInput {
+            size: 3,
+            factory: Box::new(|_| {
+                Box::pin(async { Ok(Box::new(Cursor::new(b"new")) as Box<dyn TransferInput>) })
+            }),
+        };
+        let (options, cancel) = (TransferOptions::default(), CancellationToken::new());
+        let handle = client
+            .enqueue_upload(PEER, FILE, source, None, options, cancel)
+            .await
+            .unwrap();
+        let mut message = accept_init(&peer, "P").await;
+        let incoming = request(&mut message).await;
+        let allowed = TransferResponse::allowed(incoming.token, None).to_bytes();
+        message.write_all(&allowed).await.unwrap();
+        let mut file = accept_init(&peer, "F").await;
+        file.read_u32_le().await.unwrap();
+        file.write_u64_le(0).await.unwrap();
+        file.read_exact(&mut [0; 3]).await.unwrap();
+        // The peer has it all, but keeps the connection open.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client.disconnect("bye", None).await;
+        drop(file);
+        let transfer = handle.wait().await.unwrap();
+        assert_eq!(transfer.state, State::COMPLETED | State::SUCCEEDED);
     })
     .await;
 }

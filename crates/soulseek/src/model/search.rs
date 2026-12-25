@@ -2,7 +2,10 @@
 
 use std::{borrow::Cow, collections::HashSet, fmt};
 
-use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_normalizer::{
+    ComposingNormalizerBorrowed,
+    properties::{CanonicalDecompositionBorrowed, Decomposed},
+};
 
 /// A search query: space-separated terms plus `-`-prefixed exclusions.
 ///
@@ -262,30 +265,16 @@ fn contains_phrase(words: &[String], phrase: &[String], wildcard: bool) -> bool 
     })
 }
 
-/// Strips diacritics from lowercase Latin letters.
+/// Strips diacritics from lowercase Latin letters. Other scripts keep theirs, which tell
+/// letters apart (й and и).
 fn fold_diacritic(c: char) -> char {
-    match c {
-        'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'ď' => 'd',
-        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
-        'ĥ' => 'h',
-        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
-        'ĵ' => 'j',
-        'ķ' => 'k',
-        'ĺ' | 'ļ' | 'ľ' => 'l',
-        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
-        'ò'..='ö' | 'ō' | 'ŏ' | 'ő' => 'o',
-        'ŕ' | 'ŗ' | 'ř' => 'r',
-        'ś' | 'ŝ' | 'ş' | 'š' => 's',
-        'ţ' | 'ť' => 't',
-        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'ŵ' => 'w',
-        'ý' | 'ÿ' | 'ŷ' => 'y',
-        'ź' | 'ż' | 'ž' => 'z',
-        other => other,
+    let mut base = c;
+    while let Decomposed::Expansion(first, _) =
+        CanonicalDecompositionBorrowed::new().decompose(base)
+    {
+        base = first;
     }
+    if base.is_ascii() { base } else { c }
 }
 
 /// The kind of a [`SearchScope`].
@@ -425,9 +414,12 @@ mod tests {
             ("ガラス", "カ\u{3099}ラス.flac"),
             ("мой", "Мои\u{306} дом.mp3"),
             ("istanbul", "İstanbul.mp3"),
+            ("tara mea", "Țara mea.mp3"),
+            ("viet", "Việt Nam.mp3"),
         ] {
             assert!(SearchQuery::parse(query).matches(file), "{query} {file}");
         }
+        assert!(!SearchQuery::parse("мои").matches("Мой дом.mp3"));
     }
 
     #[test]

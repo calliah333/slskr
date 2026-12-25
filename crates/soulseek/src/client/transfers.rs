@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
@@ -257,8 +258,21 @@ impl TransferManager {
                     })
                     .map(|entry| entry.filename == request.filename);
                 if let Some(duplicate) = known {
-                    drop(registry);
                     if !duplicate {
+                        // The peer reused the token of another download, as after a restart.
+                        // It drops the refused file, so a download still waiting for this
+                        // offer must ask again.
+                        let waiting = registry.find_map_user(username, |entry| {
+                            (entry.wants(&request.filename) && entry.offer.is_some())
+                                .then(|| entry.failure.take())
+                                .flatten()
+                        });
+                        drop(registry);
+                        if let Some(waiting) = waiting {
+                            let _ = waiting.send(Error::Connection(format!(
+                                "The peer offered the file with token {token}, which another transfer uses"
+                            )));
+                        }
                         reply(Reply::RejectOffer(token));
                     }
                     return;
@@ -770,7 +784,7 @@ impl ActiveTransfer {
         source: UploadInput,
         cancel: &CancellationToken,
         peer: &mut Option<MessageConnection>,
-    ) -> Result<()> {
+    ) -> Result<TcpStream> {
         if let Some(wait) = &self.options.slot_awaiter {
             wait(&self.snapshot).await?;
         }
@@ -1052,6 +1066,13 @@ impl SoulseekClient {
                 _ = cancel.cancelled() => Err(Error::Cancelled),
                 _ = session.cancelled() => Err(Error::Disconnected),
                 result = transfer.upload(input, &cancel, &mut peer) => result,
+            };
+            let result = match result {
+                Ok(socket) => cancel
+                    .run_until_cancelled(stream::linger(socket))
+                    .await
+                    .ok_or(Error::Cancelled),
+                Err(error) => Err(error),
             };
             transfer.finish(&result);
             if let Err(error) = &result

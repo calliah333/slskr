@@ -79,11 +79,13 @@ async fn receive_data(
     output.flush().await.map_err(stream_error)
 }
 
+/// Sends the file from the offset the peer asks for. Returns the socket, to
+/// [`linger`] on: by then the upload is complete, whatever happens to the session.
 pub(super) async fn upload(
     transfer: &mut ActiveTransfer,
     mut conn: Connection,
     source: UploadInput,
-) -> Result<()> {
+) -> Result<TcpStream> {
     let mut raw_offset = [0; 8];
     conn.read_exact(&mut raw_offset)
         .await
@@ -115,7 +117,7 @@ async fn transmit_data(
     transfer: &mut ActiveTransfer,
     conn: Connection,
     mut input: impl AsyncRead + Unpin,
-) -> Result<()> {
+) -> Result<TcpStream> {
     let size = transfer.snapshot.size;
     let offset = transfer.snapshot.start_offset;
     let (mut socket, _) = conn.into_parts();
@@ -156,9 +158,7 @@ async fn transmit_data(
             )));
         }
     }
-    drop(input);
-    linger(&mut socket).await;
-    Ok(())
+    Ok(socket)
 }
 
 fn settings(transfer: &ActiveTransfer, direction: Direction) -> (Option<Duration>, usize) {
@@ -227,7 +227,7 @@ fn stream_error(error: io::Error) -> Error {
 /// After an upload completes, how long to wait for the downloader to close the connection.
 const MAXIMUM_LINGER_TIME: Duration = Duration::from_secs(3);
 
-async fn linger(socket: &mut TcpStream) {
+pub(super) async fn linger(mut socket: TcpStream) {
     let _ = timeout(MAXIMUM_LINGER_TIME, async {
         let mut scratch = [0; 256];
         while let Ok(1..) = socket.read(&mut scratch).await {}

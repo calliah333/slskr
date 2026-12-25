@@ -48,7 +48,8 @@ struct State {
 struct Scope {
     client: Weak<ClientInner>,
     stop: CancellationToken,
-    status: Arc<StatusFeed>,
+    /// Feeds [`send_status`], which lasts the whole login, across tree resets.
+    status: watch::Sender<Option<Status>>,
     username: String,
     enabled: bool,
     accept_children: bool,
@@ -71,18 +72,6 @@ struct Parent {
 struct Child {
     conn: MessageConnection,
     depth: i32,
-}
-
-// Serialize status writes for the entire login, including across tree resets.
-struct StatusFeed {
-    stop: CancellationToken,
-    updates: watch::Sender<Option<Status>>,
-}
-
-impl Drop for StatusFeed {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -178,7 +167,7 @@ impl Scope {
             no_parents: self.enabled && self.parent.is_none(),
             depth: depth as u32,
         });
-        self.status.updates.send_if_modified(|old| {
+        self.status.send_if_modified(|old| {
             if *old == status {
                 return false;
             }
@@ -250,10 +239,15 @@ impl DistributedManager {
             .map_or_else(DistributedNetworkInfo::default, Scope::info)
     }
 
-    pub(crate) fn on_logged_in(&self, client: &SoulseekClient) {
-        let options = client.options();
+    pub(crate) fn on_logged_in(&self, client: &SoulseekClient, transport: MessageConnection) {
+        let (status, updates) = watch::channel(None);
+        tokio::spawn(send_status(transport, updates));
         let mut state = self.lock();
-        Self::start_scope(&mut state, client, &options, false);
+        let scope = Self::start_scope(&mut state, client, &client.options(), status);
+        client
+            .inner()
+            .emit(Event::DistributedNetworkStateChanged(scope.info()));
+        Self::select_parent(&mut state);
     }
 
     pub(crate) fn on_disconnected(&self) {
@@ -287,7 +281,7 @@ impl DistributedManager {
             if !options.enable_distributed_network {
                 state.candidates.clear();
             }
-            Self::start_scope(&mut state, client, options, true);
+            Self::reset_scope(&mut state, client, options);
         } else if let Some(scope) = state.scope.as_mut()
             && (scope.child_limit != options.distributed_child_limit
                 || scope.accept_children != options.accept_distributed_children)
@@ -315,24 +309,25 @@ impl DistributedManager {
         }
     }
 
-    fn start_scope(
-        state: &mut State,
+    /// Leaves the tree and starts over in the same login.
+    fn reset_scope(state: &mut State, client: &SoulseekClient, options: &ClientOptions) {
+        let Some(old) = state.scope.take() else {
+            return;
+        };
+        Self::emit_departures(&old, client.inner());
+        let scope = Self::start_scope(state, client, options, old.status.clone());
+        scope.publish(client.inner());
+        Self::select_parent(state);
+    }
+
+    fn start_scope<'a>(
+        state: &'a mut State,
         client: &SoulseekClient,
         options: &ClientOptions,
-        announce: bool,
-    ) {
-        let weak = Arc::downgrade(client.inner());
-        let status = if let Some(old) = state.scope.take() {
-            Self::emit_departures(&old, client.inner());
-            Arc::clone(&old.status)
-        } else {
-            let (updates, receiver) = watch::channel(None);
-            let stop = CancellationToken::new();
-            tokio::spawn(send_status(weak.clone(), stop.clone(), receiver));
-            Arc::new(StatusFeed { stop, updates })
-        };
-        let scope = Scope {
-            client: weak,
+        status: watch::Sender<Option<Status>>,
+    ) -> &'a mut Scope {
+        state.scope.insert(Scope {
+            client: Arc::downgrade(client.inner()),
             stop: CancellationToken::new(),
             status,
             username: client.username().unwrap_or_default(),
@@ -344,16 +339,7 @@ impl DistributedManager {
             parent: None,
             children: BTreeMap::new(),
             last_search: None,
-        };
-        if announce {
-            scope.publish(client.inner());
-        } else {
-            client
-                .inner()
-                .emit(Event::DistributedNetworkStateChanged(scope.info()));
-        }
-        state.scope = Some(scope);
-        Self::select_parent(state);
+        })
     }
 
     pub(crate) fn handle_server_message(&self, client: &SoulseekClient, message: &ServerIncoming) {
@@ -386,9 +372,7 @@ impl DistributedManager {
             }
             ServerIncoming::DistributedReset => {
                 state.candidates.clear();
-                if state.scope.is_some() {
-                    Self::start_scope(&mut state, client, &client.options(), true);
-                }
+                Self::reset_scope(&mut state, client, &client.options());
             }
             ServerIncoming::ParentInactivityTimeout(seconds) => {
                 state.parent_idle = duration(*seconds);
@@ -540,26 +524,13 @@ fn duration(seconds: u32) -> Option<Duration> {
     (seconds != 0).then(|| Duration::from_secs(u64::from(seconds)))
 }
 
-async fn send_status(
-    client: Weak<ClientInner>,
-    stop: CancellationToken,
-    mut updates: watch::Receiver<Option<Status>>,
-) {
-    // Capturing the connection once prevents writes crossing a server reconnect.
-    let transport = {
-        let Some(client) = client.upgrade() else {
-            return;
+/// Sends status changes in order until the login ends: that closes `transport` and drops
+/// the sender.
+async fn send_status(transport: MessageConnection, mut updates: watch::Receiver<Option<Status>>) {
+    while updates.changed().await.is_ok() {
+        let Some(status) = updates.borrow_and_update().clone() else {
+            continue;
         };
-        let Ok(transport) = client.server.logged_in_transport(&client) else {
-            return;
-        };
-        transport
-    };
-    while let Some(status) = tokio::select! {
-        biased;
-        _ = stop.cancelled() => None,
-        result = updates.changed() => result.ok().and_then(|()| updates.borrow_and_update().clone()),
-    } {
         for frame in [
             BranchLevelCommand {
                 level: status.level,
@@ -649,7 +620,7 @@ async fn select_parent(
             DistributedManager::select_parent(&mut state);
         } else if let Some(scope) = &state.scope {
             scope.publish_status();
-            scope.status.updates.send_modify(|_| {});
+            scope.status.send_modify(|_| {});
         }
         return;
     };
