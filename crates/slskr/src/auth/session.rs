@@ -2,9 +2,8 @@
 //!
 //! A token is 32 random bytes, base64url encoded, handed to the browser once. Only its
 //! SHA-256 hash is kept: in memory for synchronous lookups and in `db/sessions.db` so
-//! sessions survive restarts. Expiry slides: a session used at least
-//! [`REFRESH_INTERVAL`] after its last refresh is extended by the configured TTL, which
-//! keeps writes to roughly one per session per hour. Database writes go through a single
+//! sessions survive restarts. Active sessions refresh after half the TTL or one hour,
+//! whichever comes first. Database writes go through a single
 //! task, in order, so a refresh can never resurrect a deleted session.
 
 use crate::sync::Shared as _;
@@ -15,7 +14,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use jiff::{SignedDuration, Timestamp};
+#[cfg(test)]
+use jiff::SignedDuration;
+use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -27,7 +28,7 @@ use crate::db::Database;
 
 /// Name of the session cookie.
 pub const COOKIE_NAME: &str = "slskr_session";
-/// Minimum time between two expiry refreshes of one session.
+/// Upper bound on the interval between refreshes of an active session.
 pub const REFRESH_INTERVAL: Duration = Duration::from_hours(1);
 /// How often expired sessions are removed.
 pub const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
@@ -79,6 +80,8 @@ type Command = (Write, Option<oneshot::Sender<anyhow::Result<()>>>);
 
 struct Inner {
     sessions: RwLock<HashMap<TokenHash, SessionRecord>>,
+    /// Advanced under the sessions write lock on credential changes.
+    generation: AtomicU64,
     ttl_ms: AtomicU64,
     /// Salt of the credential fingerprint stored next to the sessions.
     salt: [u8; 16],
@@ -95,10 +98,6 @@ pub struct SessionStore {
 fn timestamp(time: Timestamp) -> String {
     // Fixed width, so SQL text comparison orders like time.
     format!("{time:.3}")
-}
-
-fn delta(duration: Duration) -> SignedDuration {
-    SignedDuration::try_from(duration).unwrap_or(SignedDuration::MAX)
 }
 
 /// SHA-256 of a presented token; `None` unless it is a well-formed token.
@@ -206,6 +205,7 @@ impl SessionStore {
         Self {
             inner: Arc::new(Inner {
                 sessions: RwLock::new(sessions),
+                generation: AtomicU64::new(0),
                 ttl_ms: AtomicU64::new(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)),
                 salt,
                 writer,
@@ -314,43 +314,47 @@ impl SessionStore {
         );
     }
 
-    fn sessions(&self) -> std::sync::RwLockReadGuard<'_, HashMap<TokenHash, SessionRecord>> {
-        self.inner.sessions.reading()
-    }
-
-    fn sessions_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<TokenHash, SessionRecord>> {
-        self.inner.sessions.writing()
-    }
-
     fn send(&self, write: Write) {
         if let Some(writer) = &self.inner.writer {
             let _ = writer.send((write, None));
         }
     }
 
-    async fn send_and_wait(&self, write: Write) -> anyhow::Result<()> {
-        let Some(writer) = &self.inner.writer else {
-            return Ok(());
-        };
-        let (done, wait) = oneshot::channel();
-        writer
-            .send((write, Some(done)))
-            .map_err(|_| anyhow::anyhow!("sessions database writer stopped"))?;
-        wait.await
-            .map_err(|_| anyhow::anyhow!("sessions database writer stopped"))?
+    // Enqueue synchronously so callers can order the write against reset under the lock.
+    fn send_and_wait(&self, write: Write) -> impl Future<Output = anyhow::Result<()>> {
+        let wait = self.inner.writer.as_ref().map(|writer| {
+            let (done, wait) = oneshot::channel();
+            let _ = writer.send((write, Some(done)));
+            wait
+        });
+        async move {
+            match wait {
+                Some(wait) => wait
+                    .await
+                    .map_err(|_| anyhow::anyhow!("sessions database writer stopped"))?,
+                None => Ok(()),
+            }
+        }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Relaxed)
     }
 
     /// Creates a session and returns its token.
     pub async fn create(&self, username: &str, role: Role) -> anyhow::Result<String> {
-        self.create_at(username, role, Timestamp::now()).await
+        self.create_at(username, role, Timestamp::now(), self.generation())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("credentials changed during session creation"))
     }
 
-    async fn create_at(
+    pub(super) async fn create_at(
         &self,
         username: &str,
         role: Role,
         now: Timestamp,
-    ) -> anyhow::Result<String> {
+        generation: u64,
+    ) -> anyhow::Result<Option<String>> {
         let raw: [u8; TOKEN_BYTES] = crate::random();
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         let hash: TokenHash = Sha256::digest(raw).into();
@@ -358,13 +362,23 @@ impl SessionStore {
             username: username.to_owned(),
             role,
             created_at: now,
-            expires_at: now + delta(self.ttl()),
+            expires_at: now + self.ttl(),
             last_seen_at: now,
         };
-        self.send_and_wait(Write::Insert(hash, record.clone()))
-            .await?;
-        self.sessions_mut().insert(hash, record);
-        Ok(token)
+        let written = {
+            let _sessions = self.inner.sessions.reading();
+            if generation != self.generation() {
+                return Ok(None);
+            }
+            self.send_and_wait(Write::Insert(hash, record.clone()))
+        };
+        written.await?;
+        let mut sessions = self.inner.sessions.writing();
+        if generation != self.generation() {
+            return Ok(None);
+        }
+        sessions.insert(hash, record);
+        Ok(Some(token))
     }
 
     /// The unexpired session for `token`, without refreshing it.
@@ -374,18 +388,17 @@ impl SessionStore {
 
     fn lookup_at(&self, token: &str, now: Timestamp) -> Option<SessionRecord> {
         let hash = hash_token(token)?;
-        let record = self.sessions().get(&hash).cloned()?;
+        let record = self.inner.sessions.reading().get(&hash).cloned()?;
         if record.expires_at > now {
             return Some(record);
         }
-        if self.sessions_mut().remove(&hash).is_some() {
+        if self.inner.sessions.writing().remove(&hash).is_some() {
             self.send(Write::Delete(hash));
         }
         None
     }
 
-    /// Extends an unexpired session when its last refresh is at least
-    /// [`REFRESH_INTERVAL`] old. Returns true when it was extended (re-send the cookie).
+    /// Returns true when the session was extended and the cookie needs to be re-sent.
     pub fn touch(&self, token: &str) -> bool {
         self.touch_at(token, Timestamp::now())
     }
@@ -394,15 +407,15 @@ impl SessionStore {
         let Some(hash) = hash_token(token) else {
             return false;
         };
-        let due = |record: &SessionRecord| {
-            record.expires_at > now && now - record.last_seen_at >= delta(REFRESH_INTERVAL)
-        };
-        if !self.sessions().get(&hash).is_some_and(due) {
+        let ttl = self.ttl();
+        let cutoff = now - REFRESH_INTERVAL.min(ttl / 2);
+        let due = |record: &SessionRecord| record.expires_at > now && record.last_seen_at <= cutoff;
+        if !self.inner.sessions.reading().get(&hash).is_some_and(due) {
             return false;
         }
-        let expires_at = now + delta(self.ttl());
+        let expires_at = now + ttl;
         {
-            let mut sessions = self.sessions_mut();
+            let mut sessions = self.inner.sessions.writing();
             let Some(record) = sessions.get_mut(&hash).filter(|record| due(record)) else {
                 return false;
             };
@@ -422,7 +435,7 @@ impl SessionStore {
         let Some(hash) = hash_token(token) else {
             return Ok(());
         };
-        if self.sessions_mut().remove(&hash).is_some() {
+        if self.inner.sessions.writing().remove(&hash).is_some() {
             self.send_and_wait(Write::Delete(hash)).await?;
         }
         Ok(())
@@ -431,29 +444,26 @@ impl SessionStore {
     /// Invalidates every session because the web credentials changed.
     pub fn reset(&self, username: &str, password: &str) {
         let count = {
-            let mut sessions = self.sessions_mut();
+            let mut sessions = self.inner.sessions.writing();
             let count = sessions.len();
             sessions.clear();
+            self.inner.generation.fetch_add(1, Ordering::Relaxed);
+            self.send(Write::Reset(fingerprint(
+                &self.inner.salt,
+                username,
+                password,
+            )));
             count
         };
         if count > 0 {
             tracing::info!(count, "web credentials changed; signed out every session");
         }
-        self.send(Write::Reset(fingerprint(
-            &self.inner.salt,
-            username,
-            password,
-        )));
     }
 
     /// Removes expired sessions; returns how many were removed from memory.
-    pub fn prune(&self) -> usize {
-        self.prune_at(Timestamp::now())
-    }
-
-    fn prune_at(&self, now: Timestamp) -> usize {
+    fn prune(&self, now: Timestamp) -> usize {
         let removed = {
-            let mut sessions = self.sessions_mut();
+            let mut sessions = self.inner.sessions.writing();
             let before = sessions.len();
             sessions.retain(|_, record| record.expires_at > now);
             before - sessions.len()
@@ -464,14 +474,14 @@ impl SessionStore {
 
     /// True when no session is in memory (not even an expired one not pruned yet).
     pub fn is_empty(&self) -> bool {
-        self.sessions().is_empty()
+        self.inner.sessions.reading().is_empty()
     }
 
     /// Moves a session's timestamps `by` into the past.
     #[cfg(test)]
     pub(crate) fn backdate(&self, token: &str, by: SignedDuration) {
         let hash = hash_token(token).expect("token");
-        if let Some(record) = self.sessions_mut().get_mut(&hash) {
+        if let Some(record) = self.inner.sessions.writing().get_mut(&hash) {
             record.created_at -= by;
             record.last_seen_at -= by;
             record.expires_at -= by;
@@ -489,7 +499,7 @@ impl SessionStore {
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(PRUNE_INTERVAL);
             while shutdown.run_until_cancelled(timer.tick()).await.is_some() {
-                let removed = store.prune();
+                let removed = store.prune(Timestamp::now());
                 if removed > 0 {
                     tracing::debug!(removed, "pruned expired sessions");
                 }
@@ -522,7 +532,7 @@ mod tests {
         let record = store.lookup(&token).unwrap();
         assert_eq!(record.username, "admin");
         assert_eq!(record.role, Role::Administrator);
-        assert_eq!(record.expires_at - record.created_at, delta(TTL));
+        assert_eq!(record.expires_at, record.created_at + TTL);
 
         let other = store.create("admin", Role::Administrator).await.unwrap();
         assert_ne!(token, other);
@@ -546,8 +556,9 @@ mod tests {
         let store = SessionStore::memory(Duration::from_hours(10));
         let start = Timestamp::now();
         let token = store
-            .create_at("admin", Role::Administrator, start)
+            .create_at("admin", Role::Administrator, start, store.generation())
             .await
+            .unwrap()
             .unwrap();
 
         // Not due within the refresh interval.
@@ -571,20 +582,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_sessions_refresh_before_expiry() {
+        let ttl = Duration::from_mins(5);
+        let store = SessionStore::memory(ttl);
+        let token = store.create("admin", Role::Administrator).await.unwrap();
+        let start = store.lookup(&token).unwrap().created_at;
+        assert!(!store.touch_at(&token, start + ttl / 4));
+        assert!(store.touch_at(&token, start + ttl / 2));
+        assert!(store.lookup_at(&token, start + ttl).is_some());
+    }
+
+    #[tokio::test]
     async fn prune_removes_only_expired() {
         let store = SessionStore::memory(Duration::from_hours(1));
         let start = Timestamp::now();
         let old = store
-            .create_at("a", Role::Administrator, start)
+            .create_at("a", Role::Administrator, start, store.generation())
             .await
+            .unwrap()
             .unwrap();
         let new = store
-            .create_at("a", Role::Administrator, start + hours(1))
+            .create_at(
+                "a",
+                Role::Administrator,
+                start + hours(1),
+                store.generation(),
+            )
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(store.prune_at(start + hours(1)), 1);
+        assert_eq!(store.prune(start + hours(1)), 1);
         assert!(store.lookup_at(&old, start).is_none());
         assert!(store.lookup_at(&new, start + hours(1)).is_some());
+    }
+
+    #[tokio::test]
+    async fn reset_rejects_verified_and_pending_sign_ins() {
+        let (writer, mut commands) = mpsc::unbounded_channel();
+        let store = SessionStore::with(HashMap::new(), TTL, [0; 16], Some(writer));
+        let generation = store.generation();
+        let issue = || store.create_at("admin", Role::Administrator, Timestamp::now(), generation);
+        let pending = issue();
+        tokio::pin!(pending);
+        assert!(futures::poll!(&mut pending).is_pending());
+        let (Write::Insert(..), Some(done)) = commands.try_recv().unwrap() else {
+            panic!("expected a pending insert");
+        };
+        store.reset("admin", "new");
+        done.send(Ok(())).unwrap();
+        assert!(pending.await.unwrap().is_none());
+        assert!(matches!(
+            futures::poll!(std::pin::pin!(issue())),
+            std::task::Poll::Ready(Ok(None))
+        ));
+        assert!(store.is_empty());
+        assert!(matches!(commands.try_recv(), Ok((Write::Reset(_), None))));
+        assert!(commands.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -640,8 +693,14 @@ mod tests {
             .await
             .unwrap();
         let token = store
-            .create_at("a", Role::Administrator, Timestamp::now() - hours(1))
+            .create_at(
+                "a",
+                Role::Administrator,
+                Timestamp::now() - hours(1),
+                store.generation(),
+            )
             .await
+            .unwrap()
             .unwrap();
         store.flush().await.unwrap();
         drop(store);

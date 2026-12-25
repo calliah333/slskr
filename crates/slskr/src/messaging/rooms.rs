@@ -90,11 +90,15 @@ impl RoomService {
         self.0.rooms.reading().keys().cloned().collect()
     }
 
-    fn with_room<T>(&self, name: &str, read: impl FnOnce(&JoinedRoom) -> T) -> ApiResult<T> {
+    fn with_room<T>(
+        &self,
+        name: &str,
+        read: impl FnOnce(&JoinedRoom, Option<&str>) -> T,
+    ) -> ApiResult<T> {
         if self.0.client.state().is_logged_in() {
             let rooms = self.0.rooms.reading();
             if let Some(room) = rooms.get(name) {
-                return Ok(read(room));
+                return Ok(read(room, self.0.client.username().as_deref()));
             }
         }
         Err(ApiError::NotFound(String::new()))
@@ -380,7 +384,7 @@ impl Session {
     fn command(&mut self, command: Command) {
         match command {
             Command::Join(name, reply) => {
-                if self.service.with_room(&name, |_| ()).is_ok() {
+                if self.service.with_room(&name, |_, _| ()).is_ok() {
                     let _ = reply.send(Ok(None));
                 } else if !self.logged_in {
                     Action::Join(Some(reply)).fail(ApiError::conflict("Not logged in to Soulseek"));
@@ -389,7 +393,7 @@ impl Session {
                 }
             }
             Command::Leave(name, reply) => {
-                if self.service.with_room(&name, |_| ()).is_err() {
+                if self.service.with_room(&name, |_, _| ()).is_err() {
                     let _ = reply.send(Ok(false));
                 } else {
                     self.begin(name, Action::Leave(reply));
@@ -597,15 +601,12 @@ impl Session {
             let bus = &self.service.0.bus;
             let mut rooms = self.service.0.rooms.writing();
             rooms.get_mut(name).and_then(|room| {
-                let live = bus
-                    .wants(Topic::Rooms)
-                    .then(|| update.live_event(name, self.last_username.as_deref()))
-                    .flatten();
-                let message = update.apply(room);
-                if let Some(live) = live {
+                if bus.wants(Topic::Rooms)
+                    && let Some(live) = update.live_event(name, self.last_username.as_deref())
+                {
                     bus.publish(&live);
                 }
-                message
+                update.apply(room)
             })
         };
         if let Some(message) = message {
@@ -738,32 +739,20 @@ async fn joined(
     Ok(Json(rooms.names()))
 }
 
-fn room_response(app: &AppState, name: &str) -> ApiResult<Room> {
-    let username = app.client.username();
-    app.services
-        .messaging
-        .rooms
-        .with_room(name, |room| room.response(username.as_deref()))
-}
-
 async fn room(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(rooms): State<RoomService>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Room>> {
-    room_response(&app, &name).map(Json)
+    rooms.with_room(&name, JoinedRoom::response).map(Json)
 }
 
 async fn users(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(rooms): State<RoomService>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Vec<RoomUser>>> {
-    let username = app.client.username();
-    app.services
-        .messaging
-        .rooms
-        .with_room(&name, |room| Json(room.users(username.as_deref())))
+    rooms.with_room(&name, |room, me| Json(room.users(me)))
 }
 
 async fn messages(
@@ -771,19 +760,19 @@ async fn messages(
     State(rooms): State<RoomService>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Vec<RoomMessage>>> {
-    rooms.with_room(&name, |room| Json(room.messages.iter().cloned().collect()))
+    rooms.with_room(&name, |room, _| {
+        Json(room.messages.iter().cloned().collect())
+    })
 }
 
 async fn ticker(
     _: Authenticated,
-    State(app): State<AppState>,
+    State(rooms): State<RoomService>,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Ticker>> {
-    let username = app.client.username();
-    app.services.messaging.rooms.with_room(&name, |room| {
+    rooms.with_room(&name, |room, username| {
         Json(Ticker {
             ticker: username
-                .as_ref()
                 .and_then(|username| room.tickers.get(username))
                 .cloned()
                 .unwrap_or_default(),
@@ -794,21 +783,18 @@ async fn ticker(
 /// Joins a room: 201 with the room, or 200 with it when already joined.
 async fn join(
     _: RequireReadWrite,
-    State(app): State<AppState>,
+    State(rooms): State<RoomService>,
     Json(JoinRoom { name }): Json<JoinRoom>,
 ) -> ApiResult<Response> {
     if name.trim().is_empty() {
         return Err(ApiError::bad_request("The room name must not be blank"));
     }
-    let joined = app
-        .services
-        .messaging
-        .rooms
+    let joined = rooms
         .request(|reply| Command::Join(name.clone(), reply))
         .await?;
     Ok(match joined {
         Some(room) => (StatusCode::CREATED, Json(room)).into_response(),
-        None => Json(room_response(&app, &name)?).into_response(),
+        None => Json(rooms.with_room(&name, JoinedRoom::response)?).into_response(),
     })
 }
 
@@ -826,7 +812,7 @@ async fn send_message(
     Path(name): Path<String>,
     Json(request): Json<slskr_types::conversations::SendMessage>,
 ) -> ApiResult<StatusCode> {
-    app.services.messaging.rooms.with_room(&name, |_| ())?;
+    app.services.rooms.with_room(&name, |_, _| ())?;
     app.client
         .send_room_message(&name, &request.message)
         .await?;
@@ -839,7 +825,7 @@ async fn set_ticker(
     Path(name): Path<String>,
     Json(request): Json<Ticker>,
 ) -> ApiResult<StatusCode> {
-    app.services.messaging.rooms.with_room(&name, |_| ())?;
+    app.services.rooms.with_room(&name, |_, _| ())?;
     app.client.set_room_ticker(&name, &request.ticker).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -850,11 +836,8 @@ async fn add_member(
     Path(name): Path<String>,
     Json(AddMember { username }): Json<AddMember>,
 ) -> ApiResult<StatusCode> {
-    let self_username = app.client.username();
-    let allowed = app.services.messaging.rooms.with_room(&name, |room| {
-        self_username
-            .as_deref()
-            .is_some_and(|username| room.can_add_member(username))
+    let allowed = app.services.rooms.with_room(&name, |room, me| {
+        me.is_some_and(|username| room.can_add_member(username))
     })?;
     if !allowed {
         return Err(ApiError::forbidden(
@@ -936,7 +919,7 @@ mod tests {
         let app = crate::bootstrap::test_app(dir.path(), "[soulseek]\nconnect = false\n", &[])
             .await
             .unwrap();
-        let service = app.services.messaging.rooms.clone();
+        let service = app.services.rooms.clone();
         let mut session = Session {
             last_username: Some("me".into()),
             logged_in: true,

@@ -86,7 +86,7 @@ pub type TransferSummaryByState = BTreeMap<TransferState, TransferSummary>;
 /// `GET /api/reports/transfers/summary`: direction → final state → summary.
 pub type TransferSummaryReport = BTreeMap<TransferDirection, TransferSummaryByState>;
 
-/// `GET /api/reports/transfers/histogram`: bucket start → direction → state → summary.
+/// `GET /api/reports/transfers/chart`: bucket start → direction → state → summary.
 pub type TransferHistogram = BTreeMap<Timestamp, TransferSummaryReport>;
 
 /// `GET /api/reports/transfers/leaderboard`.

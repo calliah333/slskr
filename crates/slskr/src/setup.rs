@@ -46,7 +46,7 @@ use soulseek::{ClientOptions, ClientState, SoulseekClient};
 
 use crate::{
     app::AppState,
-    auth::{self, AuthMethod, Policy, Principal, Role, limit::FailureLimiter},
+    auth::{self, AuthMethod, Principal, Role, limit::FailureLimiter},
     config::{self, store},
     core_api::applied,
     http::{ApiError, ApiResult, Json, Query, Routes, error_response, optional_json},
@@ -131,14 +131,10 @@ pub enum CodeError {
 }
 
 impl Setup {
-    fn stored(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.0.code.locked()
-    }
-
     /// Creates a code when `required` and none exists, returning it (formatted) to announce;
     /// forgets the code and the failure counts when setup is not required.
     pub fn refresh(&self, required: bool) -> Option<String> {
-        let mut stored = self.stored();
+        let mut stored = self.0.code.locked();
         if !required {
             *stored = None;
             self.0.failures.reset();
@@ -154,7 +150,7 @@ impl Setup {
 
     /// The current setup code, formatted as announced.
     pub fn code(&self) -> Option<String> {
-        self.stored().as_deref().map(format_code)
+        self.0.code.locked().as_deref().map(format_code)
     }
 
     /// Checks `candidate` for a caller at `ip`: refused while the address is over its limit,
@@ -172,7 +168,9 @@ impl Setup {
             return Err(CodeError::Missing);
         };
         let matches = self
-            .stored()
+            .0
+            .code
+            .locked()
             .as_deref()
             .is_some_and(|code| auth::constant_time_eq(code.as_bytes(), candidate.as_bytes()));
         if matches {
@@ -304,7 +302,7 @@ impl Caller {
             && host.is_some_and(auth::loopback_host)
     }
 
-    fn cross_site(&self) -> bool {
+    pub fn cross_site(&self) -> bool {
         auth::cross_site(&self.method, &self.headers, &self.uri)
     }
 
@@ -334,12 +332,6 @@ impl IntoResponse for Refused {
 
 impl From<ApiError> for Refused {
     fn from(error: ApiError) -> Self {
-        Self(Box::new(error.into_response()))
-    }
-}
-
-impl From<auth::AuthError> for Refused {
-    fn from(error: auth::AuthError) -> Self {
         Self(Box::new(error.into_response()))
     }
 }
@@ -400,7 +392,7 @@ impl FromRequestParts<AppState> for SetupAccess {
             authorize_code(app, &caller, caller.header_code()).await?;
         } else {
             app.auth
-                .authorize(parts, caller.remote, Role::Administrator, Policy::Any)?;
+                .authorize(parts, caller.remote, Role::Administrator, false)?;
         }
         Ok(Self)
     }
@@ -522,7 +514,7 @@ fn setup_patch(
             return;
         }
         if let Some(path) = store::split_key(key) {
-            store::insert(&mut patch, &path, value);
+            slskr_types::settings::insert(&mut patch, &path, value);
         }
     };
     set(
@@ -568,12 +560,7 @@ fn rescan(app: &AppState) {
     let app = app.clone();
     tokio::spawn(async move {
         while !app.shutdown.is_cancelled() {
-            if app
-                .services
-                .shares
-                .launch_scan(app.shutdown.child_token())
-                .is_some()
-            {
+            if app.services.shares.launch_scan().is_some() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -787,7 +774,6 @@ fn login_failure(error: &soulseek::Error) -> LoginTestResult {
 
 #[derive(Deserialize)]
 struct DirsQuery {
-    #[serde(default)]
     path: Option<String>,
 }
 

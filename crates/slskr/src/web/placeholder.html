@@ -17,6 +17,6 @@
     <p>Build the UI, then either point the daemon at it or embed it in a release build:</p>
     <pre>(cd crates/slskr-web &amp;&amp; trunk build --release)
 slskr --web-dir dist
-SLSKR_EMBED_UI="$PWD/dist" cargo build --release -p slskr</pre>
+SLSKR_EMBED_UI="$PWD/dist" cargo build --release -p slskr --features embed-ui</pre>
   </body>
 </html>

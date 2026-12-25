@@ -31,14 +31,10 @@ impl FailureLimiter {
         }
     }
 
-    fn failures(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Failures>> {
-        self.failures.locked()
-    }
-
     /// How long `ip` must wait before trying again, or `None` when it may try now.
     pub fn limited(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
         let key = bucket(ip);
-        let mut failures = self.failures();
+        let mut failures = self.failures.locked();
         let elapsed = now.saturating_duration_since(failures.get(&key)?.since);
         if elapsed >= self.window {
             failures.remove(&key);
@@ -51,7 +47,7 @@ impl FailureLimiter {
     /// is full of recent failures, so spraying addresses cannot evict an attacker's count.
     pub fn fail(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
         let key = bucket(ip);
-        let mut failures = self.failures();
+        let mut failures = self.failures.locked();
         if !failures.contains_key(&key) && failures.len() >= self.tracked {
             failures.retain(|_, f| now.saturating_duration_since(f.since) < self.window);
             if failures.len() >= self.tracked {
@@ -70,12 +66,12 @@ impl FailureLimiter {
 
     /// Forgets the failures of `ip` (after a success).
     pub fn clear(&self, ip: IpAddr) {
-        self.failures().remove(&bucket(ip));
+        self.failures.locked().remove(&bucket(ip));
     }
 
     /// Forgets every failure.
     pub fn reset(&self) {
-        self.failures().clear();
+        self.failures.locked().clear();
     }
 }
 

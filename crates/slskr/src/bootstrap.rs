@@ -1,7 +1,6 @@
 //! Command line, application construction and HTTP server lifetime.
 
 use std::{
-    ffi::OsString,
     fs::{File, TryLockError},
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -25,7 +24,7 @@ use crate::cli::Cli;
 use crate::{
     app::{AppInner, AppState, Core, Paths, Services},
     auth::{self, Auth, SessionStore},
-    config::{self, ConfigStore, Overrides, Sources},
+    config::{self, ConfigStore, Sources},
     core_api, events, files,
     http::{self, Routes},
     logging, messaging,
@@ -55,12 +54,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             dir.display()
         );
     }
-    let sources = Sources::from_env(
-        data_dir.clone(),
-        Overrides {
-            no_connect: cli.no_connect,
-        },
-    )?;
+    let sources = Sources::from_env(data_dir.clone(), cli.no_connect)?;
     let options = ConfigStore::load(config_file.clone(), sources).await?;
     let listen = options.startup().web.listen;
     let tcp = TcpListener::bind(listen)
@@ -212,7 +206,8 @@ async fn assemble(
     let transfers = transfers::TransferService::new(&core, &events, &users, &shares)?;
     let telemetry = telemetry::TelemetryService::new(&core, &transfers)?;
     let search = search::SearchService::new(&core).await?;
-    let messaging = messaging::MessagingService::new(&core, &events)?;
+    let conversations = messaging::conversations::ConversationService::new(&core, &events)?;
+    let rooms = messaging::rooms::RoomService::new(&core);
     let services = Services {
         events,
         users,
@@ -220,7 +215,8 @@ async fn assemble(
         transfers,
         telemetry,
         search,
-        messaging,
+        conversations,
+        rooms,
     };
     let app = AppState(Arc::new(AppInner::new(core, services)));
     resolvers.bind(&app);
@@ -420,9 +416,8 @@ async fn termination_signal() -> Result<()> {
 }
 
 fn restart() -> Result<()> {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let mut process = std::process::Command::new(std::env::current_exe()?);
-    process.args(args);
+    process.args(std::env::args_os().skip(1));
     // `exec` only returns on failure; elsewhere the new process outlives this one.
     #[cfg(unix)]
     let started = {
@@ -452,7 +447,7 @@ pub(crate) async fn test_app(
     let config_file = data_dir.join(config::FILE_NAME);
     std::fs::write(&config_file, file)?;
     let vars = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
-    let sources = Sources::new(data_dir.into(), vars, Overrides::default())?;
+    let sources = Sources::new(data_dir.into(), vars, false)?;
     let options = ConfigStore::load(config_file.clone(), sources).await?;
     let paths = Paths::new(data_dir.into(), config_file, None);
     create_dirs(&paths, options.startup()).await?;

@@ -1,6 +1,6 @@
 use jiff::Timestamp;
-use rusqlite::{Connection, OptionalExtension, Row, params, types::Type};
-use serde::{Serialize, de::DeserializeOwned};
+use rusqlite::{Connection, Row, params, types::Type};
+use serde::Serialize;
 use slskr_types::search::{Search, SearchResponse, SearchState};
 
 /// `searches.record` and `search_responses.response` hold the API JSON of [`Search`] and
@@ -123,12 +123,6 @@ pub(super) fn update(db: &Connection, search: &Search) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn get(db: &Connection, id: &str) -> rusqlite::Result<Option<Search>> {
-    db.prepare_cached("SELECT record FROM searches WHERE id = ?1")?
-        .query_row([id], decode::<Search>)
-        .optional()
-}
-
 /// The API JSON array of a search's responses in arrival order, assembled from the stored
 /// JSON without decoding it; `None` when there is no such search.
 pub(super) fn responses_json(db: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
@@ -153,12 +147,6 @@ pub(super) fn responses_json(db: &Connection, id: &str) -> rusqlite::Result<Opti
     Ok(Some(json))
 }
 
-pub(super) fn search_text(db: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
-    db.prepare_cached("SELECT json_extract(record, '$.query') FROM searches WHERE id = ?1")?
-        .query_row([id], |row| row.get(0))
-        .optional()
-}
-
 pub(super) fn remove(db: &Connection, id: &str) -> rusqlite::Result<()> {
     db.prepare_cached("DELETE FROM searches WHERE id = ?1")?
         .execute([id])?;
@@ -170,7 +158,7 @@ fn encode(value: &impl Serialize) -> rusqlite::Result<String> {
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
-fn decode<T: DeserializeOwned>(row: &Row<'_>) -> rusqlite::Result<T> {
+fn decode(row: &Row<'_>) -> rusqlite::Result<Search> {
     serde_json::from_str(row.get_ref(0)?.as_str()?)
         .map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))
 }

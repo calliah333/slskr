@@ -1,14 +1,13 @@
 //! IPv4/IPv6 address range matching (CIDR, netmask, explicit ranges, single addresses),
 //! accepting the formats of NetTools' `IPAddressRange.Parse` used by slskd.
 
-use std::net::{IpAddr, Ipv4Addr};
-use std::str::FromStr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// An inclusive range of addresses of one family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IpRange {
-    V4 { start: u32, end: u32 },
-    V6 { start: u128, end: u128 },
+pub struct IpRange {
+    start: IpAddr,
+    end: IpAddr,
 }
 
 impl IpRange {
@@ -37,9 +36,9 @@ impl IpRange {
                     };
                     let mask = u32::MAX.unbounded_shl(32 - prefix);
                     let start = v4.to_bits() & mask;
-                    Ok(Self::V4 {
-                        start,
-                        end: start | !mask,
+                    Ok(Self {
+                        start: Ipv4Addr::from_bits(start).into(),
+                        end: Ipv4Addr::from_bits(start | !mask).into(),
                     })
                 }
                 IpAddr::V6(v6) => {
@@ -49,79 +48,54 @@ impl IpRange {
                     };
                     let mask = u128::MAX.unbounded_shl(128 - prefix);
                     let start = v6.to_bits() & mask;
-                    Ok(Self::V6 {
-                        start,
-                        end: start | !mask,
+                    Ok(Self {
+                        start: Ipv6Addr::from_bits(start).into(),
+                        end: Ipv6Addr::from_bits(start | !mask).into(),
                     })
                 }
             };
         }
 
         if let Some((first, last)) = input.split_once('-') {
-            let first = parse_addr(first)?;
+            let start = parse_addr(first)?;
             let last = last.trim();
-
-            let v4 = |start, end| Self::V4 { start, end };
-            return match (first, last.parse::<IpAddr>()) {
-                (IpAddr::V4(a), Ok(IpAddr::V4(b))) => ordered(a.to_bits(), b.to_bits(), v4),
-                (IpAddr::V6(a), Ok(IpAddr::V6(b))) => {
-                    ordered(a.to_bits(), b.to_bits(), |start, end| Self::V6 {
-                        start,
-                        end,
-                    })
-                }
+            let end = match (start, last.parse::<IpAddr>()) {
+                (_, Ok(end)) if start.is_ipv4() == end.is_ipv4() => end,
                 (IpAddr::V4(a), Err(_)) => {
                     let octet: u8 = last
                         .parse()
                         .map_err(|_| format!("invalid range end '{last}'"))?;
                     let [x, y, z, _] = a.octets();
-                    ordered(a.to_bits(), u32::from_be_bytes([x, y, z, octet]), v4)
+                    Ipv4Addr::new(x, y, z, octet).into()
                 }
-                _ => Err(format!("address family mismatch in range '{input}'")),
+                _ => return Err(format!("address family mismatch in range '{input}'")),
             };
+            if start > end {
+                return Err("range start is greater than range end".into());
+            }
+            return Ok(Self { start, end });
         }
 
-        Ok(match parse_addr(input)? {
-            IpAddr::V4(v4) => {
-                let v = v4.to_bits();
-                Self::V4 { start: v, end: v }
-            }
-            IpAddr::V6(v6) => {
-                let v = v6.to_bits();
-                Self::V6 { start: v, end: v }
-            }
+        let addr = parse_addr(input)?;
+        Ok(Self {
+            start: addr,
+            end: addr,
         })
     }
 
     /// True when the range covers its whole address family (e.g. `0.0.0.0/0`, `::/0`).
     pub fn is_full(&self) -> bool {
-        matches!(
-            self,
-            Self::V4 {
-                start: 0,
-                end: u32::MAX
-            } | Self::V6 {
-                start: 0,
-                end: u128::MAX
+        self.start.is_unspecified()
+            && match self.end {
+                IpAddr::V4(end) => end == Ipv4Addr::BROADCAST,
+                IpAddr::V6(end) => end.to_bits() == u128::MAX,
             }
-        )
     }
 
     /// True when `ip` lies in the range. IPv4-mapped IPv6 callers are matched as IPv4.
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self, ip.to_canonical()) {
-            (Self::V4 { start, end }, IpAddr::V4(v4)) => (*start..=*end).contains(&v4.to_bits()),
-            (Self::V6 { start, end }, IpAddr::V6(v6)) => (*start..=*end).contains(&v6.to_bits()),
-            _ => false,
-        }
-    }
-}
-
-impl FromStr for IpRange {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
+        // Every IPv4 address sorts before every IPv6 one, so families never mix.
+        (self.start..=self.end).contains(&ip.to_canonical())
     }
 }
 
@@ -150,13 +124,6 @@ fn mask_prefix(mask: &str) -> Result<u32, String> {
     }
 
     Ok(m.leading_ones())
-}
-
-fn ordered<T: Ord>(start: T, end: T, range: impl Fn(T, T) -> IpRange) -> Result<IpRange, String> {
-    if start > end {
-        return Err("range start is greater than range end".into());
-    }
-    Ok(range(start, end))
 }
 
 #[cfg(test)]

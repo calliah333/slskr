@@ -78,15 +78,7 @@ pub struct UserPrivilegeState {
     pub privileges_remaining: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UserStatisticsState {
-    /// Bytes per second.
-    pub average_speed: u32,
-    pub directory_count: u32,
-    pub file_count: u32,
-    pub upload_count: u64,
-}
+pub use crate::users::Statistics as UserStatisticsState;
 
 /// Distributed (search) network membership.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

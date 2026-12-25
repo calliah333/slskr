@@ -3,14 +3,16 @@
 //! The file holds only what was changed (a sparse tree shaped like
 //! [`slskr_types::config::Config`]) plus the web password hash and the digests of API keys
 //! created from the UI. It is written by the daemon alone, atomically with mode 0600. Unlike
-//! `slskr.toml` it is read leniently: an unreadable file, unknown keys and invalid values are
-//! logged and ignored, so the app-managed layer can never prevent startup.
+//! `slskr.toml`, unknown keys and invalid values in this file are logged and ignored.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use slskr_types::config::{Config, ManagedApiKey};
+use slskr_types::{
+    config::{Config, ManagedApiKey},
+    settings::insert,
+};
 use toml::Table;
 
 /// Settings store file name inside the data directory.
@@ -37,20 +39,15 @@ pub struct StoreFile {
 }
 
 impl StoreFile {
-    /// Reads `path` leniently: anything that can not be used is logged and dropped.
-    pub async fn load(path: &Path) -> Self {
-        let text = match tokio::fs::read_to_string(path).await {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "could not read the settings store; starting without it");
-                return Self::default();
-            }
-        };
-        Self::parse(&text, &path.display().to_string())
+    /// Loads a store for startup. Only a missing file starts an empty store.
+    pub async fn load(path: &Path) -> anyhow::Result<Self> {
+        Ok(super::read_optional(path)
+            .await?
+            .map(|text| Self::parse(&text, &path.display().to_string()))
+            .unwrap_or_default())
     }
 
-    /// Parses the file's text, dropping what can not be used (see [`Self::load`]).
+    /// Parses the file, dropping invalid entries.
     pub fn parse(text: &str, origin: &str) -> Self {
         let root = match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(root)) => root,
@@ -177,41 +174,19 @@ pub fn leaves(tree: &Map<String, Value>) -> Vec<(Vec<String>, &Value)> {
     out
 }
 
-/// Sets `path` to `value`, creating (or replacing non-object) parents.
-pub fn insert(tree: &mut Map<String, Value>, path: &[String], value: Value) {
-    let Some((last, parents)) = path.split_last() else {
+/// Removes `path` (a leaf or a whole subtree) and prunes parents left empty.
+pub fn remove(tree: &mut Map<String, Value>, path: &[String]) {
+    let Some((first, rest)) = path.split_first() else {
         return;
     };
-    let mut node = tree;
-    for key in parents {
-        let child = node
-            .entry(key.clone())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !child.is_object() {
-            *child = Value::Object(Map::new());
-        }
-        node = child.as_object_mut().expect("created object");
-    }
-    node.insert(last.clone(), value);
-}
-
-/// Removes `path` (a leaf or a whole subtree) and prunes parents left empty. Returns true
-/// when something was removed.
-pub fn remove(tree: &mut Map<String, Value>, path: &[String]) -> bool {
-    let Some((first, rest)) = path.split_first() else {
-        return false;
-    };
     if rest.is_empty() {
-        return tree.remove(first).is_some();
-    }
-    let Some(Value::Object(child)) = tree.get_mut(first) else {
-        return false;
-    };
-    let removed = remove(child, rest);
-    if child.is_empty() {
         tree.remove(first);
+    } else if let Some(Value::Object(child)) = tree.get_mut(first) {
+        remove(child, rest);
+        if child.is_empty() {
+            tree.remove(first);
+        }
     }
-    removed
 }
 
 /// `Ok` when `value` at `path` is a valid configuration value on its own; errors name the
@@ -258,14 +233,10 @@ mod tests {
     #[test]
     fn sparse_round_trip() {
         let mut store = StoreFile::default();
+        insert(&mut store.settings, ["uploads", "slots"], json!(5));
         insert(
             &mut store.settings,
-            &["uploads".into(), "slots".into()],
-            json!(5),
-        );
-        insert(
-            &mut store.settings,
-            &["groups".into(), "friends".into(), "members".into()],
+            ["groups", "friends", "members"],
             json!(["alice"]),
         );
         store.web_password_hash = crate::auth::hash_password("pw").unwrap();
@@ -283,16 +254,9 @@ mod tests {
         assert!(json.get("api_keys").is_none());
         assert_eq!(store.table()["uploads"]["slots"].as_integer(), Some(5));
 
-        assert!(remove(
-            &mut store.settings,
-            &["uploads".into(), "slots".into()]
-        ));
+        remove(&mut store.settings, &["uploads".into(), "slots".into()]);
         assert!(store.settings.get("uploads").is_none());
-        assert!(!remove(
-            &mut store.settings,
-            &["uploads".into(), "slots".into()]
-        ));
-        assert!(remove(&mut store.settings, &["groups".into()]));
+        remove(&mut store.settings, &["groups".into()]);
         assert!(store.settings.is_empty());
     }
 

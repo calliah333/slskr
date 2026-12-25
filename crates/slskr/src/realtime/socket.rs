@@ -38,7 +38,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::EventBus;
-use crate::auth::{Auth, AuthError, Principal, Role, remote_addr};
+use crate::auth::{Auth, Principal, Role, remote_addr};
+use crate::http::ApiError;
 
 /// How long the writer may take to deliver the close frame before the socket is dropped.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -323,7 +324,7 @@ fn allowed(principal: &Principal, topic: Topic) -> bool {
     topic != Topic::Logs || principal.role.satisfies(Role::Administrator)
 }
 
-fn reauthenticate(auth: &Auth, credentials: &Credentials) -> Result<Principal, AuthError> {
+fn reauthenticate(auth: &Auth, credentials: &Credentials) -> Result<Principal, ApiError> {
     let mut request = Request::new(());
     *request.method_mut() = credentials.method.clone();
     *request.uri_mut() = credentials.uri.clone();

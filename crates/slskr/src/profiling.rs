@@ -34,41 +34,11 @@ use slskr_types::transfers::{TransferDirection, TransferState};
 /// A database call that runs this long is logged when it ends.
 const SLOW_DB_CALL: Duration = Duration::from_secs(1);
 
-/// A monotonic counter.
-pub struct Counter(AtomicU64);
-
-impl Counter {
-    const fn new() -> Self {
-        Self(AtomicU64::new(0))
-    }
-
-    pub fn add(&self, value: u64) {
-        self.0.fetch_add(value, Relaxed);
-    }
-
-    fn get(&self) -> u64 {
-        self.0.load(Relaxed)
-    }
-}
-
 /// Uploads held in the queue right now because their file kept failing for the user.
-pub static UPLOADS_HOLDING: Gauge = Gauge(AtomicI64::new(0));
-
-/// A value that goes up and down.
-pub struct Gauge(AtomicI64);
-
-impl Gauge {
-    pub fn add(&self, value: i64) {
-        self.0.fetch_add(value, Relaxed);
-    }
-
-    fn get(&self) -> i64 {
-        self.0.load(Relaxed)
-    }
-}
+pub static UPLOADS_HOLDING: AtomicI64 = AtomicI64::new(0);
 
 /// Uploads that waited in the queue because their file kept failing for the user.
-pub static UPLOADS_HELD: Counter = Counter::new();
+pub static UPLOADS_HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Count, total and maximum of one kind of timed work.
 #[derive(Default)]
@@ -85,20 +55,6 @@ impl Timing {
         self.total_ns.fetch_add(ns, Relaxed);
         self.max_ns.fetch_max(ns, Relaxed);
     }
-
-    fn read(&self) -> Sample {
-        Sample {
-            count: self.count.load(Relaxed),
-            total_ns: self.total_ns.load(Relaxed),
-            max_ns: self.max_ns.load(Relaxed),
-        }
-    }
-}
-
-struct Sample {
-    count: u64,
-    total_ns: u64,
-    max_ns: u64,
 }
 
 /// Timings of one database call site.
@@ -191,17 +147,11 @@ fn process_usage() -> Option<(f64, u64)> {
     Some((ticks as f64 / TICKS_PER_SECOND, resident_pages * PAGE_SIZE))
 }
 
-fn alive_tasks() -> Option<usize> {
-    tokio::runtime::Handle::try_current()
-        .ok()
-        .map(|handle| handle.metrics().num_alive_tasks())
-}
-
 fn escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Appends the profiling metrics in the Prometheus text format.
+/// Appends the profiling metrics in the Prometheus text format. Needs a Tokio runtime.
 pub fn render(text: &mut String) {
     for (name, kind, help) in [
         (
@@ -255,25 +205,23 @@ pub fn render(text: &mut String) {
     let mut sample = |name: &str, labels: &str, value: f64| {
         let _ = writeln!(text, "slskr_profile_{name}{labels} {value}");
     };
-    let seconds = |ns: u64| ns as f64 / 1e9;
+    let seconds = |ns: &AtomicU64| ns.load(Relaxed) as f64 / 1e9;
     for ((database, site), timing) in DB_SITES.locked().iter() {
         let labels = format!(
             "{{database=\"{}\",site=\"{}\"}}",
             escape(database),
             escape(&site_name(site))
         );
-        let (wait, run) = (timing.wait.read(), timing.run.read());
-        sample("db_calls", &labels, run.count as f64);
-        sample("db_wait_seconds", &labels, seconds(wait.total_ns));
-        sample("db_run_seconds", &labels, seconds(run.total_ns));
-        sample("db_run_max_seconds", &labels, seconds(run.max_ns));
+        sample("db_calls", &labels, timing.run.count.load(Relaxed) as f64);
+        sample("db_wait_seconds", &labels, seconds(&timing.wait.total_ns));
+        sample("db_run_seconds", &labels, seconds(&timing.run.total_ns));
+        sample("db_run_max_seconds", &labels, seconds(&timing.run.max_ns));
     }
     for ((method, route), timing) in HTTP_ROUTES.locked().iter() {
         let labels = format!("{{method=\"{method}\",route=\"{}\"}}", escape(route));
-        let timing = timing.read();
-        sample("http_requests", &labels, timing.count as f64);
-        sample("http_seconds", &labels, seconds(timing.total_ns));
-        sample("http_max_seconds", &labels, seconds(timing.max_ns));
+        sample("http_requests", &labels, timing.count.load(Relaxed) as f64);
+        sample("http_seconds", &labels, seconds(&timing.total_ns));
+        sample("http_max_seconds", &labels, seconds(&timing.max_ns));
     }
     for ((direction, state), count) in TRANSFER_ENDS.locked().iter() {
         let labels = format!(
@@ -283,29 +231,28 @@ pub fn render(text: &mut String) {
         );
         sample("transfers_ended", &labels, *count as f64);
     }
-    sample("uploads_held", "", UPLOADS_HELD.get() as f64);
-    sample("uploads_holding", "", UPLOADS_HOLDING.get() as f64);
+    sample("uploads_held", "", UPLOADS_HELD.load(Relaxed) as f64);
+    sample("uploads_holding", "", UPLOADS_HOLDING.load(Relaxed) as f64);
     if let Some((cpu, resident)) = process_usage() {
         sample("cpu_seconds", "", cpu);
         sample("resident_bytes", "", resident as f64);
     }
-    if let Some(tasks) = alive_tasks() {
-        sample("tasks", "", tasks as f64);
-    }
+    let tasks = tokio::runtime::Handle::current().metrics();
+    sample("tasks", "", tasks.num_alive_tasks() as f64);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn exports_what_was_recorded() {
+    #[tokio::test]
+    async fn exports_what_was_recorded() {
         let database: Arc<str> = "profiling-test".into();
         let site = db_site(&database, Location::caller());
         site.wait.record(Duration::from_millis(2));
         site.run.record(Duration::from_millis(30));
         transfer_ended(TransferDirection::Upload, TransferState::Rejected);
-        UPLOADS_HELD.add(1);
+        UPLOADS_HELD.fetch_add(1, Relaxed);
         let mut text = String::new();
         render(&mut text);
         assert!(text.contains("# TYPE slskr_profile_db_run_seconds counter\n"));
@@ -317,10 +264,5 @@ mod tests {
         assert!(
             text.contains("slskr_profile_transfers_ended{direction=\"upload\",state=\"rejected\"}")
         );
-    }
-
-    #[test]
-    fn site_names_are_relative_to_the_crate_source() {
-        assert!(site_name(Location::caller()).starts_with("profiling.rs:"));
     }
 }

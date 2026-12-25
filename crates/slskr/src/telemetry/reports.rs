@@ -20,12 +20,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-/// The completed transfer state bits, spliced into constant SQL with `concat!`.
-macro_rules! completed_states {
-    () => {
-        "16, 48, 80, 144, 272, 528, 1040"
-    };
-}
+const COMPLETED: &str = "state IN (16, 48, 80, 144, 272, 528, 1040)";
 // Reference genesis (2020-12-30 06:22 UTC), and the widest default window: year 1 to the latest
 // time jiff represents.
 const GENESIS: Timestamp = utc(1_609_309_320, 0);
@@ -125,16 +120,13 @@ fn user_rows() -> String {
             started_at - enqueued_at + 0.0, started_at - enqueued_at IS NOT NULL,
             ended_at - started_at + 0.0, ended_at - started_at IS NOT NULL",
         "transfers",
-        concat!("state IN (", completed_states!(), ")"),
+        COMPLETED,
     )
 }
 
 /// The averages over [`user_rows`]: speed, then wait and duration in seconds.
-const USER_AVERAGES: &str = "SUM(speed) / SUM(files),
+const USER_AVERAGES: &str = "SUM(speed) / SUM(files) AS average_speed,
     SUM(wait) / NULLIF(SUM(waits), 0) / 1e9, SUM(duration) / NULLIF(SUM(durations), 0) / 1e9";
-
-/// A failed transfer's error ('' for none), as `transfer_error_hours` keeps it.
-const ERROR_TEXT: &str = "coalesce(exception, '')";
 
 /// One page of a report list: at most `limit` rows after skipping `offset`.
 #[derive(Clone, Copy, Debug)]
@@ -198,7 +190,17 @@ impl ReportsService {
             let mut rows = stmt.query(rusqlite::params![a, b, c, d, e, f, direction, username])?;
             let mut report = empty_summary();
             while let Some(row) = rows.next()? {
-                let (direction, state, record) = summary_row(row, 0)?;
+                let direction = parse_direction(&row.get::<_, String>(0)?);
+                let state = state_from_bits(row.get(1)?);
+                let record = TransferSummary {
+                    total_bytes: row.get(2)?,
+                    count: row.get(3)?,
+                    distinct_users: row.get(4)?,
+                    average_speed: row.get::<_, Option<f64>>(5)?.unwrap_or_default(),
+                    average_wait_ms: ms(row.get(6)?),
+                    average_duration_ms: ms(row.get(7)?),
+                    ..Default::default()
+                };
                 report.entry(direction).or_default().insert(state, record);
             }
             Ok(report)
@@ -217,21 +219,32 @@ impl ReportsService {
             .call(move |db| {
                 let mut histogram = empty_histogram(start, end, seconds);
                 let mut stmt = db.prepare_cached(&format!(
-                    "SELECT hour / ?7 * ?7, direction, state, SUM(bytes), SUM(files), 0, NULL,
-                        NULL, NULL
+                    "SELECT hour / ?7 * ?7, direction, state, SUM(bytes), SUM(files)
                      FROM ({}) GROUP BY 1, 2, 3",
                     windowed(
                         "SELECT hour, direction, state, bytes, files FROM transfer_chart_hours",
                         "SELECT ended_at / 3600000000000 * 3600, direction, state, size, 1",
                         "transfers",
-                        concat!("state IN (", completed_states!(), ")"),
+                        COMPLETED,
                     )
                 ))?;
                 let [a, b, c, d, e, f] = split.params();
-                fill(
-                    &mut histogram,
-                    stmt.query(rusqlite::params![a, b, c, d, e, f, seconds])?,
-                )?;
+                let mut rows = stmt.query(rusqlite::params![a, b, c, d, e, f, seconds])?;
+                while let Some(row) = rows.next()? {
+                    let bucket = Timestamp::from_second(row.get(0)?).ok();
+                    if let Some(summary) = bucket.and_then(|at| histogram.get_mut(&at)) {
+                        let direction = parse_direction(&row.get::<_, String>(1)?);
+                        let state = state_from_bits(row.get(2)?);
+                        summary.entry(direction).or_default().insert(
+                            state,
+                            TransferSummary {
+                                total_bytes: row.get(3)?,
+                                count: row.get(4)?,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
                 Ok(histogram)
             })
             .await
@@ -259,9 +272,7 @@ impl ReportsService {
             .call(move |db| {
                 let sql = format!(
                     "SELECT username, SUM(bytes) AS total_bytes, SUM(files) AS count,
-                    SUM(speed) / SUM(files) AS average_speed,
-                    SUM(wait) / NULLIF(SUM(waits), 0) / 1e9,
-                    SUM(duration) / NULLIF(SUM(durations), 0) / 1e9
+                    {USER_AVERAGES}
                  FROM ({}) WHERE direction = ?7 AND state = 48
                  GROUP BY username ORDER BY {field} {ordering}, username DESC LIMIT ?8 OFFSET ?9",
                     user_rows()
@@ -343,7 +354,7 @@ impl ReportsService {
                  GROUP BY error ORDER BY SUM(files) DESC, error LIMIT ?9 OFFSET ?10",
                     windowed(
                         "SELECT direction, error, username, files FROM transfer_error_hours",
-                        &format!("SELECT direction, {ERROR_TEXT}, username, 1"),
+                        "SELECT direction, coalesce(exception, ''), username, 1",
                         "transfer_details",
                         "(state & ~48) != 0",
                     )
@@ -448,40 +459,6 @@ impl ReportsService {
             Ok(out)
         }).await
     }
-}
-
-/// A summary from the columns from `i` on: direction, state, bytes, files, users, then the
-/// average speed, wait and duration (in seconds).
-fn summary_row(
-    row: &rusqlite::Row<'_>,
-    i: usize,
-) -> rusqlite::Result<(TransferDirection, TransferState, TransferSummary)> {
-    Ok((
-        parse_direction(&row.get::<_, String>(i)?),
-        state_from_bits(row.get(i + 1)?),
-        TransferSummary {
-            total_bytes: row.get(i + 2)?,
-            count: row.get(i + 3)?,
-            distinct_users: row.get(i + 4)?,
-            average_speed: row.get::<_, Option<f64>>(i + 5)?.unwrap_or_default(),
-            average_wait_ms: ms(row.get(i + 6)?),
-            average_duration_ms: ms(row.get(i + 7)?),
-            ..Default::default()
-        },
-    ))
-}
-
-/// Adds rows of a bucket's epoch second and then a [`summary_row`] to `histogram`; rows
-/// outside its buckets are skipped.
-fn fill(histogram: &mut TransferHistogram, mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<()> {
-    while let Some(row) = rows.next()? {
-        let bucket = Timestamp::from_second(row.get(0)?).ok();
-        if let Some(summary) = bucket.and_then(|at| histogram.get_mut(&at)) {
-            let (direction, state, record) = summary_row(row, 1)?;
-            summary.entry(direction).or_default().insert(state, record);
-        }
-    }
-    Ok(())
 }
 
 /// `ASC` or `DESC`.

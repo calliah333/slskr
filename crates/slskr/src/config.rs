@@ -24,7 +24,7 @@ use base64::Engine as _;
 use serde_json::Value as JsonValue;
 use slskr_types::{
     config::{ApiKeyRole, Config, ManagedApiKey, RESERVED_GROUPS},
-    settings::{ApiKeyInfo, CreateApiKey, CreatedApiKey, Settings},
+    settings::{self, ApiKeyInfo, CreateApiKey, CreatedApiKey, Settings},
 };
 use soulseek::{ClientOptions, ClientOptionsPatch, ConnectionOptions, ProxyOptions};
 use tokio::{io::AsyncWriteExt, sync::watch};
@@ -42,24 +42,18 @@ pub const RESERVED_ENV: [&str; 3] = ["SLSKR_DATA_DIR", "SLSKR_CONFIG", "SLSKR_WE
 /// Longest name of an API key created from the settings API.
 const API_KEY_NAME_LIMIT: usize = 64;
 
-/// Command-line settings that override the file and environment.
-#[derive(Clone, Debug, Default)]
-pub struct Overrides {
-    pub no_connect: bool,
-}
-
 /// The layers above the configuration file, captured once at startup so every settings
 /// change builds on the same layers.
 #[derive(Clone, Debug)]
 pub struct Sources {
     data_dir: PathBuf,
     env: Table,
-    overrides: Overrides,
+    no_connect: bool,
 }
 
 impl Sources {
     /// Reads `SLSKR_*` variables from the process environment.
-    pub fn from_env(data_dir: PathBuf, overrides: Overrides) -> Result<Self> {
+    pub fn from_env(data_dir: PathBuf, no_connect: bool) -> Result<Self> {
         let mut vars = Vec::new();
         for (name, value) in std::env::vars_os() {
             let Some(name) = name.to_str().filter(|n| n.starts_with(ENV_PREFIX)) else {
@@ -70,18 +64,18 @@ impl Sources {
                 .map_err(|_| anyhow!("{name} is not valid UTF-8"))?;
             vars.push((name.to_owned(), value));
         }
-        Self::new(data_dir, vars, overrides)
+        Self::new(data_dir, vars, no_connect)
     }
 
     pub fn new(
         data_dir: PathBuf,
         vars: impl IntoIterator<Item = (String, String)>,
-        overrides: Overrides,
+        no_connect: bool,
     ) -> Result<Self> {
         Ok(Self {
             data_dir,
             env: env_layer(vars)?,
-            overrides,
+            no_connect,
         })
     }
 
@@ -97,7 +91,7 @@ impl Sources {
 
     fn cli_layer(&self) -> Table {
         let mut layer = Table::new();
-        if self.overrides.no_connect {
+        if self.no_connect {
             insert(
                 &mut layer,
                 &["soulseek".into(), "connect".into()],
@@ -125,7 +119,13 @@ impl Sources {
 
     /// Merges every layer and validates the result. `file` is the parsed `slskr.toml`.
     fn build(&self, store: &StoreFile, file: &Table) -> Result<Config> {
-        let mut table = store.table();
+        // A partial leechers table would otherwise inherit ordinary GroupConfig defaults.
+        let mut table = Table::new();
+        table.insert(
+            "groups".into(),
+            Value::try_from(slskr_types::config::GroupsConfig::default())?,
+        );
+        merge(&mut table, store.table());
         merge(&mut table, file.clone());
         merge(&mut table, self.env.clone());
         merge(&mut table, self.cli_layer());
@@ -143,8 +143,7 @@ impl Sources {
     }
 
     /// Like [`Self::build`], but entries of `store` that make the configuration invalid are
-    /// logged and removed from it instead of failing. Errors only when the file and
-    /// environment are invalid on their own.
+    /// logged and removed. Never recover by dropping metrics authentication.
     fn build_lenient(&self, store: &mut StoreFile, file: &Table) -> Result<Config> {
         let error = match self.build(store, file) {
             Ok(config) => return Ok(config),
@@ -155,10 +154,23 @@ impl Sources {
             web_password_hash: store.web_password_hash.clone(),
             ..StoreFile::default()
         };
+        // Neither credential validates alone. Keep both when recovering unrelated
+        // settings, and fail closed if the effective pair is incomplete.
+        if let Some(metrics) = store
+            .settings
+            .get_mut("metrics")
+            .and_then(JsonValue::as_object_mut)
+        {
+            for key in ["username", "password"] {
+                if let Some(value) = metrics.remove(key) {
+                    settings::insert(&mut kept.settings, ["metrics", key], value);
+                }
+            }
+        }
         let mut config = self.build(&kept, file)?;
         tracing::warn!(error = %format!("{error:#}"), "the settings store does not fit the configuration; ignoring the conflicting settings");
         for (path, value) in store::leaves(&store.settings) {
-            store::insert(&mut kept.settings, &path, value.clone());
+            settings::insert(&mut kept.settings, &path, value.clone());
             match self.build(&kept, file) {
                 Ok(next) => config = next,
                 Err(error) => {
@@ -185,16 +197,14 @@ impl Sources {
 /// Refusal of a settings API change.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
-    /// 409: the key is set by the file, the environment or the command line.
-    #[error("{0}")]
-    Pinned(String),
     /// 400: the change makes the configuration invalid; the message names the key.
     #[error("{0}")]
     Invalid(String),
     /// 404.
     #[error("{0}")]
     NotFound(String),
-    /// 409: e.g. an API key name already in use.
+    /// 409: the key is set by the file, the environment or the command line, or an API key
+    /// name is already in use.
     #[error("{0}")]
     Conflict(String),
     #[error(transparent)]
@@ -214,7 +224,6 @@ struct Inner {
     layers: tokio::sync::Mutex<Layers>,
 }
 
-#[derive(Default)]
 struct Layers {
     /// Parsed `slskr.toml` (empty when it does not exist).
     file: Table,
@@ -229,7 +238,7 @@ impl ConfigStore {
         let text = read_optional(&path).await?;
         let file =
             parse_file(text.as_deref()).with_context(|| format!("loading {}", path.display()))?;
-        let mut store = StoreFile::load(&settings_path).await;
+        let mut store = StoreFile::load(&settings_path).await?;
         let config = sources
             .build_lenient(&mut store, &file)
             .with_context(|| format!("loading {}", path.display()))?;
@@ -346,7 +355,7 @@ impl ConfigStore {
                 }
                 (_, value) => {
                     store::check_leaf(&path, value).map_err(SettingsError::Invalid)?;
-                    store::insert(&mut next.settings, &path, value.clone());
+                    settings::insert(&mut next.settings, &path, value.clone());
                 }
             }
         }
@@ -369,9 +378,9 @@ impl ConfigStore {
         check_pinned(&self.0.sources.pinned(&layers.file), "blacklist.users")?;
         users.push(username.to_owned());
         let mut next = layers.store.clone();
-        store::insert(
+        settings::insert(
             &mut next.settings,
-            &["blacklist".into(), "users".into()],
+            ["blacklist", "users"],
             serde_json::json!(users),
         );
         self.commit(&mut layers, next).await?;
@@ -456,7 +465,7 @@ impl ConfigStore {
     pub async fn delete_api_key(&self, name: &str) -> Result<Settings, SettingsError> {
         let mut layers = self.0.layers.lock().await;
         if self.get().web.api_keys.iter().any(|key| key.name == name) {
-            return Err(SettingsError::Pinned(format!(
+            return Err(SettingsError::Conflict(format!(
                 "API key {name:?} is set by slskr.toml and can not be deleted here"
             )));
         }
@@ -494,14 +503,11 @@ impl ConfigStore {
 
 /// Refuses changing `key` when it, a key below it or a key above it is pinned.
 fn check_pinned(pinned: &BTreeMap<String, &'static str>, key: &str) -> Result<(), SettingsError> {
-    let below = format!("{key}.");
-    let hit = pinned.iter().find(|(pinned, _)| {
-        pinned.as_str() == key
-            || pinned.starts_with(&below)
-            || key.starts_with(&format!("{pinned}."))
-    });
+    let hit = pinned
+        .iter()
+        .find(|(pinned, _)| settings::related(pinned, key));
     match hit {
-        Some((pinned, source)) => Err(SettingsError::Pinned(format!(
+        Some((pinned, source)) => Err(SettingsError::Conflict(format!(
             "{pinned} is set by {source} and can not be changed here"
         ))),
         None => Ok(()),
@@ -561,12 +567,8 @@ async fn read_optional(path: &Path) -> Result<Option<String>> {
 /// Writes `content` to a temporary file (mode 0600) next to `path` and renames it over
 /// `path`.
 async fn replace_file(path: &Path, content: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    tokio::fs::create_dir_all(parent).await?;
-    let temp = parent.join(format!(".slskr-settings-{}.tmp", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(path.parent().expect("settings path has a parent")).await?;
+    let temp = path.with_file_name(format!(".slskr-settings-{}.tmp", uuid::Uuid::new_v4()));
     let mut open = tokio::fs::OpenOptions::new();
     open.write(true).create_new(true);
     #[cfg(unix)]
@@ -724,18 +726,14 @@ fn env_value(name: &str, default: &Value, raw: &str) -> Result<Value> {
 }
 
 fn insert(into: &mut Table, path: &[String], value: Value) {
-    let Some((last, parents)) = path.split_last() else {
-        return;
-    };
+    let (last, parents) = path.split_last().expect("nonempty configuration path");
     let mut table = into;
     for key in parents {
-        let child = table
+        table = table
             .entry(key.clone())
-            .or_insert_with(|| Value::Table(Table::new()));
-        if !child.is_table() {
-            *child = Value::Table(Table::new());
-        }
-        table = child.as_table_mut().expect("created table");
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .expect("configuration sections are tables");
     }
     table.insert(last.clone(), value);
 }
@@ -1019,13 +1017,9 @@ fn proxy(url: &str) -> Result<Option<ProxyOptions>> {
 pub(crate) fn client_options(c: &Config) -> Result<ClientOptions> {
     let s = &c.soulseek;
     let connection = ConnectionOptions {
-        read_buffer_size: 16_384,
-        write_buffer_size: 16_384,
         write_queue_size: 50,
-        connect_timeout: Duration::from_secs(10),
-        solicitation_timeout: Duration::from_secs(30),
-        inactivity_timeout: Some(Duration::from_secs(15)),
         proxy: proxy(&s.proxy).context("soulseek.proxy")?,
+        ..ConnectionOptions::default()
     };
     let transfer = ConnectionOptions {
         read_buffer_size: 262_144,
@@ -1145,7 +1139,7 @@ mod tests {
         Sources::new(
             PathBuf::from("/data"),
             vars.iter().map(|(k, v)| (k.to_string(), v.to_string())),
-            Overrides::default(),
+            false,
         )
     }
 
@@ -1242,15 +1236,12 @@ mod tests {
         assert_eq!(config.uploads.limits.queued_files, 7);
         assert_eq!(config.shares.directories, ["/a", "[B]/b"]);
         assert_eq!(config.groups.leechers.min_shared_files, Some(3));
+        assert_eq!(config.groups.leechers.min_shared_directories, Some(1));
+        assert_eq!(config.groups.leechers.priority, 999);
         assert_eq!(config.retention.searches, None);
         assert!(config.soulseek.connect);
 
-        let cli = Sources::new(
-            PathBuf::from("/data"),
-            Vec::new(),
-            Overrides { no_connect: true },
-        )
-        .unwrap();
+        let cli = Sources::new(PathBuf::from("/data"), Vec::new(), true).unwrap();
         assert!(!cli.resolve(Some(file)).unwrap().soulseek.connect);
     }
 
@@ -1439,7 +1430,7 @@ mod tests {
     struct Fixture {
         dir: tempfile::TempDir,
         vars: Vec<(String, String)>,
-        overrides: Overrides,
+        no_connect: bool,
     }
 
     impl Fixture {
@@ -1447,7 +1438,7 @@ mod tests {
             Self {
                 dir: tempfile::tempdir().unwrap(),
                 vars: Vec::new(),
-                overrides: Overrides::default(),
+                no_connect: false,
             }
         }
 
@@ -1469,11 +1460,7 @@ mod tests {
         }
 
         async fn load(&self) -> Result<ConfigStore> {
-            let sources = Sources::new(
-                self.dir.path().into(),
-                self.vars.clone(),
-                self.overrides.clone(),
-            )?;
+            let sources = Sources::new(self.dir.path().into(), self.vars.clone(), self.no_connect)?;
             ConfigStore::load(self.dir.path().join(FILE_NAME), sources).await
         }
     }
@@ -1501,7 +1488,7 @@ mod tests {
     async fn layering_precedence_and_pinned_keys() {
         let mut fixture = Fixture::new();
         fixture.vars = vec![("SLSKR_SOULSEEK_DESCRIPTION".into(), "env".into())];
-        fixture.overrides.no_connect = true;
+        fixture.no_connect = true;
         fixture
             .store_text(
                 &json!({"version": 1, "settings": {
@@ -1533,24 +1520,26 @@ mod tests {
 
         let pinned = store.patch(json!({"downloads": {"speed_limit": 1}})).await;
         match pinned {
-            Err(SettingsError::Pinned(message)) => {
+            Err(SettingsError::Conflict(message)) => {
                 assert!(message.contains("downloads.speed_limit"), "{message}");
                 assert!(message.contains("slskr.toml"), "{message}");
             }
             other => panic!("{other:?}"),
         }
         match store.patch(json!({"soulseek": {"description": "x"}})).await {
-            Err(SettingsError::Pinned(message)) => assert!(message.contains("SLSKR_"), "{message}"),
+            Err(SettingsError::Conflict(message)) => {
+                assert!(message.contains("SLSKR_"), "{message}")
+            }
             other => panic!("{other:?}"),
         }
         // A whole pinned section can not be patched or reset either.
         assert_matches!(
             store.patch(json!({"downloads": null})).await,
-            Err(SettingsError::Pinned(_))
+            Err(SettingsError::Conflict(_))
         );
         assert_matches!(
             store.reset("soulseek.connect").await,
-            Err(SettingsError::Pinned(_))
+            Err(SettingsError::Conflict(_))
         );
     }
 
@@ -1656,6 +1645,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreadable_store_prevents_startup() {
+        let fixture = Fixture::new();
+        std::fs::create_dir(fixture.dir.path().join(store::FILE_NAME)).unwrap();
+        let error = fixture.load().await.err().expect("store read must fail");
+        assert!(error.to_string().contains(store::FILE_NAME));
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_metrics_authentication() {
+        let fixture = Fixture::new();
+        let metrics = json!({"enabled": true, "username": "test", "password": "secret"});
+        fixture
+            .store_text(
+                &json!({"version": 1, "settings": {
+                    "metrics": metrics, "downloads": {"retry_delay": "2m"}
+                }})
+                .to_string(),
+            )
+            .file("[downloads]\nretry_max_delay = '1m'\n");
+        let store = fixture.load().await.unwrap();
+        let config = store.get();
+        assert!(config.metrics.enabled);
+        assert_eq!(config.metrics.username, "test");
+        assert_eq!(config.metrics.password, "secret");
+        store.patch(json!({"uploads": {"slots": 5}})).await.unwrap();
+        assert_eq!(fixture.store_on_disk()["settings"]["metrics"], metrics);
+    }
+
+    #[tokio::test]
+    async fn incomplete_metrics_authentication_prevents_startup() {
+        let fixture = Fixture::new();
+        fixture.store_text(r#"{"settings":{"metrics":{"enabled":true,"username":"test"}}}"#);
+        let error = fixture
+            .load()
+            .await
+            .err()
+            .expect("missing metrics password");
+        assert!(format!("{error:#}").contains("metrics.username and metrics.password"));
+    }
+
+    #[tokio::test]
     async fn invalid_store_entries_do_not_fail_startup() {
         let fixture = Fixture::new();
         let defaults = fixture.load().await.unwrap().get();
@@ -1737,7 +1767,7 @@ mod tests {
         assert_eq!(store.get().soulseek.password, "slsk-secret");
         assert_matches!(
             store.patch(json!({"metrics": {"password": "x"}})).await,
-            Err(SettingsError::Pinned(_))
+            Err(SettingsError::Conflict(_))
         );
 
         // A password from the file wins over the UI's hash, and pins the key.
@@ -1747,7 +1777,7 @@ mod tests {
         assert_eq!(store.get().web.password_hash, "");
         assert_matches!(
             store.patch(json!({"web": {"password": "again"}})).await,
-            Err(SettingsError::Pinned(_))
+            Err(SettingsError::Conflict(_))
         );
     }
 
@@ -1887,7 +1917,7 @@ mod tests {
 
         assert_matches!(
             store.delete_api_key("file").await,
-            Err(SettingsError::Pinned(_))
+            Err(SettingsError::Conflict(_))
         );
         store.delete_api_key("automation").await.unwrap();
         assert_matches!(

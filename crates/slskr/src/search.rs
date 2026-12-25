@@ -444,17 +444,15 @@ impl SearchService {
         (seq, self.0.list())
     }
 
-    pub(crate) async fn search_text(&self, id: &str) -> anyhow::Result<Option<String>> {
-        let id = id.to_owned();
-        self.0.db.call(move |db| store::search_text(db, &id)).await
+    pub(crate) fn search_text(&self, id: &str) -> Option<String> {
+        Some(self.0.searches().get(id)?.search.query.clone())
     }
 
-    async fn get(&self, id: &str) -> ApiResult<Search> {
-        let id = id.to_owned();
+    fn get(&self, id: &str) -> ApiResult<Search> {
         self.0
-            .db
-            .call(move |db| store::get(db, &id))
-            .await?
+            .searches()
+            .get(id)
+            .map(|entry| entry.search.clone())
             .ok_or_else(ApiError::not_found)
     }
 
@@ -670,7 +668,7 @@ async fn get_one(
     State(search): State<SearchService>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Search>> {
-    search.get(&search_id(&id)?).await.map(Json)
+    search.get(&search_id(&id)?).map(Json)
 }
 
 async fn responses(
@@ -855,12 +853,12 @@ mod tests {
         );
         service.remove(id.clone()).await.unwrap();
         assert!(service.0.list().is_empty());
-        assert!(service.search_text(&id).await.unwrap().is_none());
+        assert!(service.search_text(&id).is_none());
         service
             .change_state(&first, SearchState::Cancelled)
             .await
             .unwrap();
-        assert_matches!(service.get(&id).await, Err(ApiError::NotFound(_)));
+        assert_matches!(service.get(&id), Err(ApiError::NotFound(_)));
 
         let second = insert_active(&service, sample).await;
         assert!(
@@ -874,10 +872,7 @@ mod tests {
             .change_state(&first, SearchState::Cancelled)
             .await
             .unwrap();
-        assert_eq!(
-            service.get(&id).await.unwrap().state,
-            SearchState::Requested
-        );
+        assert_eq!(service.get(&id).unwrap().state, SearchState::Requested);
 
         service
             .change_state(&second, SearchState::InProgress)
@@ -892,7 +887,7 @@ mod tests {
         );
         let terminal = SearchState::ResponseLimitReached;
         service.change_state(&second, terminal).await.unwrap();
-        let search = service.get(&id).await.unwrap();
+        let search = service.get(&id).unwrap();
         assert_eq!(search.state, terminal);
         assert!(search.state.is_complete());
         assert!(search.ended_at.is_some());
@@ -951,7 +946,7 @@ mod tests {
             .unwrap();
         assert_eq!(stored[0].username, "d");
 
-        let search = service.get(&id).await.unwrap();
+        let search = service.0.db.call(store::load).await.unwrap().pop().unwrap();
         assert_eq!(
             (
                 search.response_count,
@@ -1007,9 +1002,9 @@ mod tests {
 
         service.prune(Duration::from_mins(5)).await.unwrap();
         assert_eq!(service.0.list().len(), 2);
-        assert!(service.get(&current.id).await.unwrap().state.is_complete());
-        assert!(!service.get(&active.id).await.unwrap().state.is_complete());
-        assert_matches!(service.get(&expired.id).await, Err(ApiError::NotFound(_)));
+        assert!(service.get(&current.id).unwrap().state.is_complete());
+        assert!(!service.get(&active.id).unwrap().state.is_complete());
+        assert_matches!(service.get(&expired.id), Err(ApiError::NotFound(_)));
         let response_rows: i64 = service
             .0
             .db
@@ -1068,14 +1063,6 @@ mod tests {
         assert_eq!(loaded[0].query, "example");
         assert_eq!(loaded[0].response_count, 2);
         assert!(loaded[0].ended_at.is_some());
-        let text_id = id.clone();
-        assert_eq!(
-            db.call(move |db| store::search_text(db, &text_id))
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("example")
-        );
         let json = db
             .call(move |db| store::responses_json(db, &id))
             .await

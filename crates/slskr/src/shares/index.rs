@@ -7,7 +7,7 @@
 //! check handles constraints the index cannot prove, so results and their
 //! order are exactly those of a linear scan.
 
-use std::{collections::BTreeMap, collections::HashMap, fmt};
+use std::{collections::BTreeMap, collections::HashMap};
 
 use itertools::{Either, Itertools};
 use soulseek::{RequiredToken, SearchMatcher, SearchTokenizer};
@@ -166,15 +166,6 @@ impl SearchIndex {
     #[cfg(test)]
     pub(super) fn postings_len(&self) -> usize {
         self.postings.values().map(Vec::len).sum()
-    }
-}
-
-impl fmt::Debug for SearchIndex {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SearchIndex")
-            .field("directories", &self.directories.len())
-            .field("words", &self.postings.len())
-            .finish_non_exhaustive()
     }
 }
 

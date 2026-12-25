@@ -1,10 +1,7 @@
 //! Stores queued uploads in groups.
 //!
-//! Peers queue a whole folder at once: one request per file, each of which used to be its
-//! own transaction. A burst of a few hundred files then queued on the writer connection
-//! for seconds (28 s of waiting in one 15-minute window on the live instance). Instead,
-//! each new upload joins a queue, and one writer task stores everything queued so far in
-//! a single transaction, then whatever arrived meanwhile, until the queue is empty.
+//! Peers queue whole folders one file at a time. One writer stores all waiting
+//! uploads in a transaction, then repeats for arrivals until the queue is empty.
 
 use crate::sync::Locked as _;
 use std::mem;

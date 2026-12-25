@@ -579,7 +579,6 @@ async fn send(
     }
     let message = app
         .services
-        .messaging
         .conversations
         .send(username, request.message)
         .await?;
@@ -665,7 +664,7 @@ mod tests {
         let app = crate::bootstrap::test_app(dir.path(), "[soulseek]\nconnect = false\n", &[])
             .await
             .unwrap();
-        let service = app.services.messaging.conversations.clone();
+        let service = app.services.conversations.clone();
         let incoming = || soulseek::PrivateMessage {
             id: 7,
             timestamp: std::time::SystemTime::UNIX_EPOCH,

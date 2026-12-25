@@ -83,7 +83,7 @@ impl ShareService {
                     if self.0.core.options.get().shares.rescan_interval.is_none() {
                         continue;
                     }
-                    if self.launch_scan(shutdown.child_token()).is_none() {
+                    if self.launch_scan().is_none() {
                         // The running scan may have missed this change.
                         changed.notify_one();
                     }

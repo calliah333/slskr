@@ -9,7 +9,7 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
+    process::Command,
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -45,14 +45,6 @@ async fn error(response: reqwest::Response, status: StatusCode) -> String {
     body["error"].as_str().expect("a JSON error").to_owned()
 }
 
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.0.start_kill();
-    }
-}
-
 #[tokio::test]
 async fn daemon_http_smoke() {
     let data_dir = tempfile::tempdir().unwrap();
@@ -77,20 +69,24 @@ async fn daemon_http_smoke() {
     );
     std::fs::write(data_dir.path().join("slskr.toml"), &config).unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_slskr"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_slskr"));
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"SLSKR_") {
+            command.env_remove(name);
+        }
+    }
+    let mut daemon = command
+        .arg("--no-connect")
         .arg("--data-dir")
         .arg(data_dir.path())
         .arg("--web-dir")
         .arg(&content_dir)
-        .env_remove("SLSKR_DATA_DIR")
-        .env_remove("SLSKR_CONFIG")
         .kill_on_drop(true)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut daemon = Daemon(child);
-    let mut stderr = BufReader::new(daemon.0.stderr.take().unwrap()).lines();
+    let mut stderr = BufReader::new(daemon.stderr.take().unwrap()).lines();
     let base = format!("http://127.0.0.1:{port}");
     // The session cookie's path is the url_base, so use the prefixed API.
     let api = format!("{base}/client/api");
@@ -102,7 +98,7 @@ async fn daemon_http_smoke() {
 
     timeout(Duration::from_secs(30), async {
         loop {
-            if daemon.0.try_wait().unwrap().is_some() {
+            if daemon.try_wait().unwrap().is_some() {
                 panic!("slskr exited before the HTTP listener became ready");
             }
             if client
@@ -345,13 +341,7 @@ async fn daemon_http_smoke() {
     assert!(snapshot["data"]["shares"].get("scan_progress").is_some());
     events.close(None).await.unwrap();
 
-    let authorized = client
-        .get(format!("{api}/application"))
-        .sent()
-        .await
-        .error_for_status()
-        .unwrap();
-    let state: Value = authorized.json().await.unwrap();
+    let state = client.get(format!("{api}/application")).ok_json().await;
     assert!(state["shares"].get("scan_progress").is_some());
     assert!(state.get("distributed_network").is_some());
     assert_eq!(state["server"]["state"], "disconnected");
@@ -491,12 +481,8 @@ async fn daemon_http_smoke() {
             .contains("logged in")
     );
     // Server-dependent reads and sends answer 409 too, not 500.
-    for (method, path) in [
-        (reqwest::Method::GET, "users/someone/info"),
-        (reqwest::Method::GET, "users/someone/browse"),
-        (reqwest::Method::GET, "rooms"),
-    ] {
-        let response = client.request(method, format!("{api}/{path}")).sent().await;
+    for path in ["users/someone/info", "users/someone/browse", "rooms"] {
+        let response = client.get(format!("{api}/{path}")).sent().await;
         assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
     }
     let message = client
@@ -618,9 +604,8 @@ async fn daemon_http_smoke() {
     let anonymous = reqwest::get(&report).await.unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 
-    let download_url = format!("{api}/transfers/downloads");
     let snapshot = client
-        .get(&download_url)
+        .get(&downloads)
         .sent()
         .await
         .error_for_status()
@@ -630,7 +615,7 @@ async fn daemon_http_smoke() {
     let snapshot: Value = snapshot.json().await.unwrap();
     assert_eq!(snapshot[0]["id"], TRANSFER_ID);
     let unchanged = client
-        .get(&download_url)
+        .get(&downloads)
         .header(reqwest::header::IF_NONE_MATCH, tag.clone())
         .sent()
         .await;
@@ -638,8 +623,8 @@ async fn daemon_http_smoke() {
     assert_eq!(unchanged.headers()[reqwest::header::ETAG], tag);
     assert!(unchanged.bytes().await.unwrap().is_empty());
     for url in [
-        format!("{download_url}?include_removed=true"),
-        format!("{download_url}?username=someone-else"),
+        format!("{downloads}?include_removed=true"),
+        format!("{downloads}?username=someone-else"),
         format!("{api}/transfers/uploads"),
     ] {
         let scoped = client
@@ -651,12 +636,12 @@ async fn daemon_http_smoke() {
         assert_ne!(scoped.headers()[reqwest::header::ETAG], tag);
     }
     let removed = client
-        .delete(format!("{download_url}/{TRANSFER_ID}"))
+        .delete(format!("{downloads}/{TRANSFER_ID}"))
         .sent()
         .await;
     assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     let changed = client
-        .get(&download_url)
+        .get(&downloads)
         .header(reqwest::header::IF_NONE_MATCH, tag.clone())
         .sent()
         .await;
@@ -671,7 +656,7 @@ async fn daemon_http_smoke() {
         "share scan returned {}",
         scan.status()
     );
-    let contents = timeout(Duration::from_secs(30), async {
+    timeout(Duration::from_secs(30), async {
         loop {
             let shares: Value = client.get(format!("{api}/shares")).ok_json().await;
             let id = shares[0]["id"].as_str().unwrap();
@@ -682,7 +667,7 @@ async fn daemon_http_smoke() {
             if response.status().is_success() {
                 let body: Value = response.json().await.unwrap();
                 if body.to_string().contains("sample.txt") {
-                    break body;
+                    break;
                 }
             }
             sleep(Duration::from_millis(100)).await;
@@ -690,7 +675,6 @@ async fn daemon_http_smoke() {
     })
     .await
     .expect("share scan did not expose the local sample through browse");
-    assert!(contents.to_string().contains("sample.txt"));
 
     let asset = client
         .get(format!("{base}/client/assets/smoke.txt"))
@@ -744,6 +728,6 @@ async fn daemon_http_smoke() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
 
-    daemon.0.start_kill().unwrap();
-    daemon.0.wait().await.unwrap();
+    daemon.start_kill().unwrap();
+    daemon.wait().await.unwrap();
 }

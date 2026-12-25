@@ -150,7 +150,13 @@ fn directory(path: &FsPath, relative: &FsPath, recursive: bool) -> ApiResult<Fil
         if file_type.is_symlink() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        // A lossy name or a literal separator could address a different entry on DELETE.
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.contains('\\') {
+            continue;
+        }
         let child_relative = relative.join(&name);
         let metadata = entry.metadata().map_err(map_io)?;
         if file_type.is_dir() {
@@ -192,4 +198,23 @@ fn date(value: io::Result<std::time::SystemTime>) -> Timestamp {
         .ok()
         .and_then(|time| Timestamp::try_from(time).ok())
         .unwrap_or_else(Timestamp::now)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn listed_paths_identify_the_original_entry() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("a/b"), []).unwrap();
+    fs::write(root.join(r"a\b"), []).unwrap();
+    fs::write(root.join(OsStr::from_bytes(b"\xff")), []).unwrap();
+    fs::write(root.join("\u{fffd}"), []).unwrap();
+
+    let listing = directory(root, FsPath::new(""), true).unwrap();
+    assert_eq!(listing.files.len(), 1);
+    assert_eq!(listing.files[0].path, "\u{fffd}");
+    assert_eq!(listing.directories[0].files[0].path, "a/b");
 }

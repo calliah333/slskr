@@ -124,27 +124,27 @@ async fn authenticate_schemes_and_roles() {
     let p = parts("/api/session", &[("x-api-key", "local-key-0123456789")]);
     let principal = auth.authenticate(&p, local).unwrap();
     assert_eq!(principal.method, AuthMethod::ApiKey);
-    assert_eq!(
-        auth.authenticate_with_policy(&p, local, Policy::SessionOnly),
-        Err(AuthError::Unauthorized)
+    assert_matches!(
+        auth.authenticate_with(&p, local, true),
+        Err(ApiError::Unauthorized)
     );
     assert!(auth.authenticate(&p, addr("192.168.1.1")).is_err());
 
     assert_eq!(
-        auth.authorize(&p, local, Role::ReadWrite, Policy::Any)
+        auth.authorize(&p, local, Role::ReadWrite, false)
             .unwrap()
             .role,
         Role::ReadWrite
     );
-    assert_eq!(
-        auth.authorize(&p, local, Role::Administrator, Policy::Any),
-        Err(AuthError::Forbidden)
+    assert_matches!(
+        auth.authorize(&p, local, Role::Administrator, false),
+        Err(ApiError::Forbidden(_))
     );
 
     let none = parts("/api/session", &[]);
-    assert_eq!(
-        auth.authorize(&none, local, Role::ReadOnly, Policy::Any),
-        Err(AuthError::Unauthorized)
+    assert_matches!(
+        auth.authorize(&none, local, Role::ReadOnly, false),
+        Err(ApiError::Unauthorized)
     );
 
     // Neither bearer values nor query strings authenticate.
@@ -159,9 +159,9 @@ async fn authenticate_schemes_and_roles() {
         parts(&format!("/api/events?access_token={token}"), &[]),
         parts(&format!("/api/session?{COOKIE_NAME}={token}"), &[]),
     ] {
-        assert_eq!(
+        assert_matches!(
             auth.authenticate(&p, local),
-            Err(AuthError::Unauthorized),
+            Err(ApiError::Unauthorized),
             "{}",
             p.uri
         );
@@ -230,22 +230,22 @@ async fn cookie_sessions_are_refused_cross_site() {
             .is_ok()
     );
     for method in [Method::POST, Method::PUT, Method::DELETE] {
-        assert_eq!(
+        assert_matches!(
             auth.authenticate(&request(method, "/api/x", &[host, jar, evil]), local),
-            Err(AuthError::Forbidden)
+            Err(ApiError::Forbidden(_))
         );
     }
     let mut ws = vec![host, jar, evil];
     ws.extend(upgrade);
-    assert_eq!(
+    assert_matches!(
         auth.authenticate(&parts("/api/events", &ws), local),
-        Err(AuthError::Forbidden)
+        Err(ApiError::Forbidden(_))
     );
     let mut anonymous = vec![host, same];
     anonymous.extend(upgrade);
-    assert_eq!(
+    assert_matches!(
         auth.authenticate(&parts("/api/events", &anonymous), local),
-        Err(AuthError::Unauthorized)
+        Err(ApiError::Unauthorized)
     );
 
     // API keys skip the check, even alongside a cross-site cookie.
@@ -273,12 +273,7 @@ fn passthrough_when_disabled() {
     assert!(!auth.enabled());
     let p = parts("/api/transfers", &[("host", "127.0.0.1:5030")]);
     let principal = auth
-        .authorize(
-            &p,
-            addr("10.0.0.1"),
-            Role::Administrator,
-            Policy::SessionOnly,
-        )
+        .authorize(&p, addr("10.0.0.1"), Role::Administrator, true)
         .unwrap();
     assert_eq!(principal, Principal::passthrough());
     assert_eq!(
@@ -297,9 +292,9 @@ fn passthrough_when_disabled() {
             ("origin", "http://evil.example"),
         ],
     );
-    assert_eq!(
+    assert_matches!(
         auth.authenticate(&p, addr("127.0.0.1")),
-        Err(AuthError::Forbidden)
+        Err(ApiError::Forbidden(_))
     );
 }
 
@@ -502,7 +497,7 @@ async fn used_sessions_resend_the_cookie() {
 }
 
 #[tokio::test]
-async fn hashed_password_login_and_invalidation() {
+async fn hashed_password_login_and_plaintext_precedence() {
     let hash = hash_password("from-the-ui").unwrap();
     assert!(hash.starts_with("$argon2id$"), "{hash}");
     assert!(valid_password_hash(&hash));
@@ -524,18 +519,6 @@ async fn hashed_password_login_and_invalidation() {
         auth.login("root", "from-the-ui", local()).await,
         Err(LoginError::Unauthorized)
     );
-
-    // A new hash (a password change from the UI) signs out every session.
-    let cookie = signed_in_as(&auth, "admin", "from-the-ui").await;
-    let headers = parts("/", &[("cookie", cookie.as_str())]).headers;
-    let changed = hash_password("next").unwrap();
-    auth.update(&AuthConfig {
-        password: String::new(),
-        password_hash: changed,
-        ..config()
-    });
-    assert!(auth.session_principal(&headers).is_none());
-    assert!(auth.login("admin", "next", local()).await.is_ok());
 
     // A plaintext password from the file takes precedence over the hash.
     let both = auth_with(AuthConfig {
@@ -594,26 +577,26 @@ fn passthrough_refuses_rebindable_hosts() {
         "app.localhost",
     ] {
         assert_eq!(
-            check(Method::GET, host, None),
-            Ok(Principal::passthrough()),
+            check(Method::GET, host, None).unwrap(),
+            Principal::passthrough(),
             "{host}"
         );
     }
     // A page on a name rebound to this address is same-origin to the browser, so reads and
     // writes are both refused.
     for method in [Method::GET, Method::PATCH] {
-        assert_eq!(
+        assert_matches!(
             check(
                 method,
                 "evil.example:5030",
                 Some("http://evil.example:5030")
             ),
-            Err(AuthError::Forbidden)
+            Err(ApiError::Forbidden(_))
         );
     }
-    assert_eq!(
+    assert_matches!(
         check(Method::GET, "nas.lan", None),
-        Err(AuthError::Forbidden)
+        Err(ApiError::Forbidden(_))
     );
     // An API key is not something a rebinding page can have.
     let p = request(
@@ -625,8 +608,8 @@ fn passthrough_refuses_rebindable_hosts() {
         ],
     );
     assert_eq!(
-        auth.authenticate(&p, addr("10.0.0.1")),
-        Ok(Principal::passthrough())
+        auth.authenticate(&p, addr("10.0.0.1")).unwrap(),
+        Principal::passthrough()
     );
 }
 

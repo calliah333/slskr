@@ -11,8 +11,40 @@
 //! [`Settings::api_keys`] without their keys.
 
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value};
 
 use crate::config::{ApiKeyRole, Config};
+
+/// Inserts `value` at the key segments in `path` of a JSON object tree.
+pub fn insert(
+    tree: &mut Map<String, Value>,
+    path: impl IntoIterator<Item = impl AsRef<str>>,
+    value: Value,
+) {
+    let mut parts = path.into_iter().peekable();
+    let mut node = tree;
+    while let Some(part) = parts.next() {
+        let part = part.as_ref();
+        if parts.peek().is_none() {
+            node.insert(part.to_owned(), value);
+            return;
+        }
+        let child = node
+            .entry(part.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !child.is_object() {
+            *child = Value::Object(Map::new());
+        }
+        node = child.as_object_mut().expect("object");
+    }
+}
+
+/// True when `a` is `b` or a key above or below it.
+pub fn related(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
+}
 
 /// `GET`/`PATCH /api/settings` response.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -91,5 +123,23 @@ mod tests {
         let back: Settings = serde_json::from_value(json).unwrap();
         assert_eq!(back.values.web.password, "");
         assert_eq!(back.secrets_set, ["web.password"]);
+    }
+
+    #[test]
+    fn dotted_settings_paths() {
+        let mut tree = Map::new();
+        insert(
+            &mut tree,
+            "uploads.limits.daily_files".split('.'),
+            Value::from(1),
+        );
+        insert(&mut tree, "uploads.slots".split('.'), Value::from(2));
+        assert_eq!(
+            Value::Object(tree),
+            serde_json::json!({"uploads": {"slots": 2, "limits": {"daily_files": 1}}})
+        );
+        assert!(related("web.listen", "web.listen"));
+        assert!(related("groups.friends.members", "groups.friends"));
+        assert!(!related("web.listen", "web.listener"));
     }
 }

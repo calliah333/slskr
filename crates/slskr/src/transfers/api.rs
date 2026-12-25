@@ -432,13 +432,12 @@ async fn enqueue_folder(
             cached,
         ))
     })
-    .await?
-    .filter(|plan| !plan.files.is_empty() || !plan.rejected.is_empty())
-    .ok_or_else(|| {
-        ApiError::NotFound(format!(
+    .await?;
+    if plan.files.is_empty() && plan.rejected.is_empty() {
+        return Err(ApiError::NotFound(format!(
             "Folder {root} of user {username} does not exist or has no files"
-        ))
-    })?;
+        )));
+    }
     let transfers = &app.services.transfers;
     let _permit = transfers.request_permit().ok_or_else(throttled)?;
     let mut response = if plan.files.is_empty() {
@@ -493,7 +492,7 @@ async fn create_batch(
     }
     let id = batch.id.clone();
     let username = batch.username.clone();
-    let context = DownloadContext::new(&app, Some(batch)).await;
+    let context = DownloadContext::new(&app, Some(batch));
     let response = service
         .enqueue_downloads(username, request.files, None, context)
         .await?;
@@ -559,7 +558,6 @@ mod tests {
 
     #[test]
     fn enqueue_validation_and_status() {
-        let _ = routes();
         let files = |json: &str| serde_json::from_str::<Vec<DownloadFile>>(json).unwrap();
         assert!(validate_files(&files(r#"[{"filename":"Music\\a.flac","size":3}]"#)).is_ok());
         for invalid in [

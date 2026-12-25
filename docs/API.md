@@ -202,6 +202,9 @@ purpose, so keep administrator access to trusted people.
 | GET | `/api/files/{root}` | readonly | `?path=&recursive=false` | `FilesystemDirectory`; `{root}` is `downloads` or `incomplete` |
 | DELETE | `/api/files/{root}` | readwrite | `?path=` | 204; deletes a file or a directory tree below the root |
 
+File listings omit symlinks and names that cannot be represented unambiguously as API paths
+(invalid UTF-8 or a literal backslash).
+
 Outside `/api`: `GET {url_base}/health` answers `200` without authentication, and with
 `metrics.enabled` the Prometheus exposition is served at `metrics.path` (Basic auth with
 `metrics.username`/`metrics.password` when set).
@@ -260,8 +263,7 @@ transfer's `bytes_transferred` includes those bytes so it reflects file progress
 | `LoginTestFailure` | `invalid_password`, `invalid_username`, `server_full`, `server_private`, `invalid_version`, `rejected`, `unreachable`, `timeout`, `error` |
 
 Transfer reports key their maps by direction and then by final `TransferState`
-(`{"upload": {"succeeded": {...}}}`). Reports with explicit start and end times may
-reuse a server snapshot for up to 60 seconds.
+(`{"upload": {"succeeded": {...}}}`).
 
 ## Live events
 
@@ -292,7 +294,7 @@ state). A row with `removed` set, or an id in `transfer_removed`, has left the l
 retention). `conversation_updated` follows every message, acknowledgement and close.
 Room tickers and operator changes have no events; reload the room for them.
 
-An invalid command is answered with `{"type": "error", "data": {"message", "topic"}}`.
+An invalid command is answered with `{"type": "error", "data": {"message": "invalid command: ..."}}`.
 Close codes: `4401` sign in again, `4408` idle, `4429` too slow (reconnect and
 resubscribe), `1001` shutdown.
 

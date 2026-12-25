@@ -151,7 +151,9 @@ pub(super) fn scan_roots(
     }
 
     let previous = Previous::new(previous);
-    let skip = Skip {
+    let walk = Walk {
+        previous: &previous,
+        cancel,
         roots: &roots,
         excludes: &excludes,
         filters: &filters,
@@ -164,11 +166,6 @@ pub(super) fn scan_roots(
         if excludes.iter().any(|path| root.starts_with(path)) {
             continue;
         }
-        let walk = Walk {
-            skip: &skip,
-            previous: &previous,
-            cancel,
-        };
         let (contents, ready) = walk.root(&spec, root, |count| {
             progress(resolved.saturating_add(count));
         })?;
@@ -188,16 +185,6 @@ pub(super) fn scan_roots(
         index: Default::default(),
         browse: Default::default(),
     })
-}
-
-/// What a share walk leaves out.
-struct Skip<'a> {
-    /// Other share roots: each is walked on its own.
-    roots: &'a HashSet<PathBuf>,
-    /// Excluded share directories.
-    excludes: &'a [PathBuf],
-    /// `shares.exclude` patterns.
-    filters: &'a RegexSet,
 }
 
 /// The last scan, whose audio properties are reused for unchanged files.
@@ -271,7 +258,12 @@ impl<'a> Previous<'a> {
 }
 
 struct Walk<'a, 'snapshot> {
-    skip: &'a Skip<'a>,
+    /// Other share roots: each is walked on its own.
+    roots: &'a HashSet<PathBuf>,
+    /// Excluded share directories.
+    excludes: &'a [PathBuf],
+    /// `shares.exclude` patterns.
+    filters: &'a RegexSet,
     previous: &'a Previous<'snapshot>,
     cancel: &'a CancellationToken,
 }
@@ -319,16 +311,15 @@ impl Walk<'_, '_> {
                 }
                 continue;
             };
-            let skip = self.skip;
             if depth > 0
                 && (!valid_remote_component(name)
                     || name.starts_with('.')
-                    || (is_dir && skip.roots.contains(path))
-                    || skip
+                    || (is_dir && self.roots.contains(path))
+                    || self
                         .excludes
                         .iter()
                         .any(|exclude| path.starts_with(exclude))
-                    || is_filtered(path, &root, spec.local, skip.filters))
+                    || is_filtered(path, &root, spec.local, self.filters))
             {
                 if is_dir {
                     entries.skip_current_dir();
@@ -486,7 +477,7 @@ fn is_filtered(path: &Path, root: &Path, configured_root: &Path, filters: &Regex
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shares::{Attribute, AttributeType, NamedAttribute};
+    use crate::shares::{Attribute, NamedAttribute};
 
     #[cfg(unix)]
     #[test]
@@ -596,7 +587,7 @@ mod tests {
 
         // A later scan keeps them under a new alias and after a move.
         let marked = Attribute {
-            kind: AttributeType::Named(NamedAttribute::BitRate),
+            kind: NamedAttribute::BitRate,
             value: 320,
         };
         first

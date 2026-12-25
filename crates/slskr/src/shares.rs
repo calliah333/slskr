@@ -62,7 +62,7 @@ impl ScanOptions {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Snapshot {
     options: ScanOptions,
     scanned_at: Timestamp,
@@ -119,7 +119,7 @@ impl ShareContents {
     }
 }
 
-/// Audio properties in the share cache, named as written by earlier versions.
+/// Audio properties; the names are part of the share cache format.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum NamedAttribute {
     BitRate,
@@ -132,29 +132,21 @@ enum NamedAttribute {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Attribute {
     #[serde(rename = "type")]
-    kind: AttributeType,
-    value: i32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum AttributeType {
-    Named(NamedAttribute),
-    Number(i32),
+    kind: NamedAttribute,
+    value: u32,
 }
 
 impl Attribute {
     fn wire(&self) -> soulseek::FileAttribute {
         use soulseek::FileAttributeType as Wire;
         let kind = match self.kind {
-            AttributeType::Named(NamedAttribute::BitRate) => Wire::BitRate,
-            AttributeType::Named(NamedAttribute::Length) => Wire::Duration,
-            AttributeType::Named(NamedAttribute::VariableBitRate) => Wire::VariableBitRate,
-            AttributeType::Named(NamedAttribute::SampleRate) => Wire::SampleRate,
-            AttributeType::Named(NamedAttribute::BitDepth) => Wire::BitDepth,
-            AttributeType::Number(number) => Wire::from(number as u32),
+            NamedAttribute::BitRate => Wire::BitRate,
+            NamedAttribute::Length => Wire::Duration,
+            NamedAttribute::VariableBitRate => Wire::VariableBitRate,
+            NamedAttribute::SampleRate => Wire::SampleRate,
+            NamedAttribute::BitDepth => Wire::BitDepth,
         };
-        soulseek::FileAttribute::new(kind, self.value as u32)
+        soulseek::FileAttribute::new(kind, self.value)
     }
 }
 
@@ -363,7 +355,7 @@ impl ShareService {
                         let options = service.0.core.options.get();
                         if options.shares.rescan_interval.is_some() && service.needs_scan(&options)
                         {
-                            service.launch_scan(service.0.core.shutdown.child_token());
+                            service.launch_scan();
                         }
                     },
                 }
@@ -371,7 +363,7 @@ impl ShareService {
         });
         tokio::spawn(self.clone().watch());
         if self.needs_scan(&startup) {
-            self.launch_scan(core.shutdown.child_token());
+            self.launch_scan();
         }
     }
 
@@ -410,17 +402,12 @@ impl ShareService {
         }
     }
 
-    pub async fn scan(&self, cancel: CancellationToken) -> Result<()> {
-        self.launch_scan(cancel)
-            .context("A share scan is already in progress")?
-            .await?
-    }
-
-    pub(crate) fn launch_scan(&self, cancel: CancellationToken) -> Option<JoinHandle<Result<()>>> {
+    pub(crate) fn launch_scan(&self) -> Option<JoinHandle<Result<()>>> {
         let mut active = self.0.active.locked();
         if active.is_some() {
             return None;
         }
+        let cancel = self.0.core.shutdown.child_token();
         *active = Some(cancel.clone());
         self.0.core.state.update(|s| {
             s.shares.scanning = true;
@@ -831,7 +818,7 @@ async fn share_contents(
 async fn start_scan(_: RequireReadWrite, State(s): State<AppState>) -> ApiResult<StatusCode> {
     s.services
         .shares
-        .launch_scan(s.core.shutdown.child_token())
+        .launch_scan()
         .ok_or_else(|| ApiError::conflict("A share scan is already in progress"))?;
     Ok(StatusCode::ACCEPTED)
 }
@@ -884,7 +871,7 @@ mod tests {
             .await
             .unwrap();
         let shares = &app.services.shares;
-        shares.scan(CancellationToken::new()).await.unwrap();
+        shares.launch_scan().unwrap().await.unwrap().unwrap();
         assert_eq!(shares.shares()[0].alias.as_deref(), Some("music"));
         let frame = shares.browse_frame();
         assert_eq!(
@@ -908,7 +895,7 @@ mod tests {
         assert_eq!(capped.len(), 1);
         assert_eq!(capped[0].filename, "music\\first.txt");
         assert!(shares.search(&txt, 0).is_empty());
-        shares.scan(CancellationToken::new()).await.unwrap();
+        shares.launch_scan().unwrap().await.unwrap().unwrap();
         assert_eq!(
             frame.as_ptr(),
             shares.browse_frame().as_ptr(),

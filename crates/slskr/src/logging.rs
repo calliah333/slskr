@@ -73,9 +73,9 @@ impl LogBuffer {
                 if records.len() == LOG_BUFFER_CAPACITY {
                     records.pop_front();
                 }
-                if self.0.bus.wants(Topic::Logs) {
-                    self.0.bus.publish(&LiveEvent::Log(record.clone()));
-                }
+                self.0
+                    .bus
+                    .publish_with(Topic::Logs, || LiveEvent::Log(record.clone()));
                 records.push_back(record);
             }
             buffering.set(false);

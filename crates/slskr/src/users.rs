@@ -79,14 +79,10 @@ struct ActiveBrowse<'a> {
     cache: &'a RwLock<Cache>,
     username: &'a str,
     id: u64,
-    completed: bool,
 }
 
 impl Drop for ActiveBrowse<'_> {
     fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
         let mut cache = self.cache.writing();
         if cache
             .browses
@@ -118,7 +114,11 @@ impl Policy {
         let b = &config.blacklist;
         let users = b.users.iter().map(|u| u.to_ascii_lowercase()).collect();
         let patterns = b.patterns.iter().map(|p| p.to_lowercase()).collect();
-        let cidrs = b.cidrs.iter().filter_map(|c| c.parse().ok()).collect();
+        let cidrs = b
+            .cidrs
+            .iter()
+            .filter_map(|c| IpRange::parse(c).ok())
+            .collect();
         let mut members = HashMap::new();
         for (name, group) in &config.groups.custom {
             let name: Arc<str> = name.as_str().into();
@@ -366,11 +366,10 @@ impl UserService {
             );
             id
         };
-        let mut active = ActiveBrowse {
+        let _active = ActiveBrowse {
             cache: &self.cache,
             username,
             id,
-            completed: false,
         };
         let remote = self
             .core
@@ -407,7 +406,6 @@ impl UserService {
             browse.progress.percent_complete = 100.0;
             browse.result = Some((Instant::now() + BROWSE_RETENTION, response.clone()));
         }
-        active.completed = true;
         Ok(response)
     }
 
@@ -436,7 +434,7 @@ pub(crate) fn convert_presence(presence: soulseek::UserPresence) -> UserPresence
     }
 }
 
-fn convert_statistics(remote: &soulseek::UserStatistics) -> Statistics {
+pub(crate) fn convert_statistics(remote: &soulseek::UserStatistics) -> Statistics {
     Statistics {
         average_speed: remote.average_speed,
         upload_count: remote.upload_count,
@@ -670,14 +668,12 @@ mod tests {
             cache: &cache,
             username: "peer",
             id: 1,
-            completed: false,
         });
         assert!(cache.reading().browses.contains_key("peer"));
         drop(ActiveBrowse {
             cache: &cache,
             username: "peer",
             id: 2,
-            completed: false,
         });
         assert!(cache.reading().browses.is_empty());
     }

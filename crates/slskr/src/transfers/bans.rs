@@ -1,14 +1,9 @@
 //! Bans peers whose uploads keep looping, and deletes banned users' failed uploads.
 //!
-//! The [backoff](super::backoff) limits what a looping peer costs. The ban is for a peer
-//! that keeps doing it with no other outcome: `blacklist.ban_upload_loops` adds a user to
-//! `blacklist.users` once [`LOOP_FILES`] of their files are looping, that is, the peer
-//! accepted and then aborted each of them [`super::backoff::LOOP_FAILURES`] times while
-//! not one upload to them succeeded (about half a day, given the backoff). Peers that are
-//! offline, firewalled, slow to answer or refusing are never counted, nor are failures
-//! reading the file here, and one success clears the counts. The own account and
-//! privileged users are never banned this way. The ban is logged, shows in the settings,
-//! and is undone by removing the name.
+//! The [backoff](super::backoff) determines which files count as looping.
+//! With `blacklist.ban_upload_loops`, a peer with [`LOOP_FILES`] looping files
+//! joins `blacklist.users`. The local account and privileged users are exempt.
+//! Remove the name from the blacklist to undo the ban.
 //!
 //! Whenever the blacklist changes, and at startup, the failed and cancelled uploads of
 //! blacklisted users are deleted from the store. Their successful uploads stay, for the
@@ -143,17 +138,9 @@ mod tests {
             ("fine", "a", TransferState::Errored),
         ];
         for (user, file, state) in rows {
-            let t = ended(user, file, state);
-            store::insert(db, vec![t.clone()]).await.unwrap();
-            let bits = store::state_to_bits(state);
-            db.call(move |db| {
-                db.execute(
-                    "UPDATE transfers SET state = ?1 WHERE id = ?2",
-                    params![bits, store::key(&t.id)],
-                )
-            })
-            .await
-            .unwrap();
+            store::insert(db, vec![ended(user, file, state)])
+                .await
+                .unwrap();
         }
         service.prune_banned().await;
         let left: Vec<(String, u32)> = db

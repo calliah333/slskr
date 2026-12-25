@@ -10,6 +10,7 @@ pub mod ip;
 pub mod limit;
 pub mod session;
 
+use crate::http::ApiError;
 use crate::sync::Shared as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
@@ -20,7 +21,7 @@ use axum::extract::{ConnectInfo, FromRef, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use tracing::warn;
 
 pub use ip::{IpRange, parse_ranges};
@@ -82,17 +83,6 @@ impl FromStr for Role {
                 format!("invalid role '{s}'; expected readonly, readwrite or administrator")
             })
     }
-}
-
-/// Which authentication schemes an endpoint accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum Policy {
-    /// Session cookie or API key.
-    #[default]
-    Any = 0,
-    /// Interactive sign-in only: API keys are refused.
-    SessionOnly = 1,
 }
 
 /// The secret of an API key: plaintext from `slskr.toml`, or the SHA-256 of a key created
@@ -257,31 +247,6 @@ impl Principal {
     }
 }
 
-/// Authorization failure: 401 (not authenticated) or 403 (role too low, or a cross-site
-/// request carrying the session cookie), answered with a JSON error body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum AuthError {
-    #[error("unauthorized")]
-    Unauthorized,
-    #[error("forbidden")]
-    Forbidden,
-}
-
-impl AuthError {
-    pub fn status(self) -> StatusCode {
-        match self {
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::Forbidden => StatusCode::FORBIDDEN,
-        }
-    }
-}
-
-impl IntoResponse for AuthError {
-    fn into_response(self) -> Response {
-        crate::http::error_response(self.status(), "")
-    }
-}
-
 /// Reason an API key was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiKeyError {
@@ -304,8 +269,6 @@ pub enum LoginError {
     Misconfigured,
     #[error("unauthorized")]
     Unauthorized,
-    #[error("forbidden")]
-    CrossSite,
     /// Too many failed sign-ins from this address; retry after the duration.
     #[error("Too many failed sign-ins; try again in {} s", limit::retry_seconds(*.0))]
     Limited(Duration),
@@ -313,27 +276,19 @@ pub enum LoginError {
     Internal(#[from] anyhow::Error),
 }
 
-impl From<LoginError> for crate::http::ApiError {
+impl From<LoginError> for ApiError {
     fn from(error: LoginError) -> Self {
-        use crate::http::ApiError;
         match error {
             LoginError::BadRequest(message) => ApiError::BadRequest(message.into()),
             LoginError::Misconfigured => {
                 ApiError::Status(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
             }
             LoginError::Unauthorized => ApiError::Unauthorized,
-            LoginError::CrossSite => ApiError::forbidden("Cross-site request refused"),
             LoginError::Limited(_) => {
                 ApiError::Status(StatusCode::TOO_MANY_REQUESTS, error.to_string())
             }
             LoginError::Internal(error) => ApiError::Internal(error),
         }
-    }
-}
-
-impl IntoResponse for LoginError {
-    fn into_response(self) -> Response {
-        crate::http::ApiError::from(self).into_response()
     }
 }
 
@@ -424,17 +379,6 @@ pub fn remote_addr(parts: &Parts) -> SocketAddr {
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map_or(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), |info| info.0)
-}
-
-/// Extractor for the caller address (see [`remote_addr`]); never rejects.
-pub struct RemoteAddr(pub SocketAddr);
-
-impl<S: Send + Sync> FromRequestParts<S> for RemoteAddr {
-    type Rejection = !;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(remote_addr(parts)))
-    }
 }
 
 /// Values of the session cookie in the request's `Cookie` headers.
@@ -596,14 +540,11 @@ impl Auth {
     /// Changing the username or password signs out every session. `disabled` requires a
     /// restart.
     pub fn update(&self, config: &AuthConfig) {
-        let changed = {
-            let mut credentials = self.inner.credentials.writing();
-            let changed = credentials.username != config.username
-                || credentials.password != config.password
-                || credentials.password_hash != config.password_hash;
-            *credentials = Credentials::from_config(config);
-            changed
-        };
+        let mut credentials = self.inner.credentials.writing();
+        let changed = credentials.username != config.username
+            || credentials.password != config.password
+            || credentials.password_hash != config.password_hash;
+        *credentials = Credentials::from_config(config);
         self.inner.sessions.set_ttl(config.session_ttl);
         if changed {
             self.inner
@@ -675,22 +616,22 @@ impl Auth {
         })
     }
 
-    /// Authenticates a request with the `Any` policy.
-    pub fn authenticate(&self, parts: &Parts, remote: SocketAddr) -> Result<Principal, AuthError> {
-        self.authenticate_with_policy(parts, remote, Policy::Any)
+    /// Authenticates a request by session cookie or API key.
+    pub fn authenticate(&self, parts: &Parts, remote: SocketAddr) -> Result<Principal, ApiError> {
+        self.authenticate_with(parts, remote, false)
     }
 
-    /// Authenticates using the schemes allowed by `policy`; the strongest role wins when
-    /// both schemes succeed. A session presented cross-site is refused with 403 unless an
+    /// Authenticates by session cookie or, unless `session_only`, API key; the strongest
+    /// role wins when both succeed. A session presented cross-site is refused with 403 unless an
     /// API key authenticates the request.
-    pub fn authenticate_with_policy(
+    pub fn authenticate_with(
         &self,
         parts: &Parts,
         remote: SocketAddr,
-        policy: Policy,
-    ) -> Result<Principal, AuthError> {
+        session_only: bool,
+    ) -> Result<Principal, ApiError> {
         let cross_site = cross_site(&parts.method, &parts.headers, &parts.uri);
-        let api_key = (policy == Policy::Any)
+        let api_key = (!session_only)
             .then(|| self.api_key_scheme(parts, remote.ip()))
             .flatten();
 
@@ -701,7 +642,7 @@ impl Auth {
             let rebindable =
                 !request_host(&parts.headers, &parts.uri).is_some_and(unrebindable_host);
             return if (cross_site || rebindable) && api_key.is_none() {
-                Err(AuthError::Forbidden)
+                Err(ApiError::forbidden(""))
             } else {
                 Ok(Principal::passthrough())
             };
@@ -710,14 +651,14 @@ impl Auth {
         match (api_key, self.session_principal(&parts.headers)) {
             (Some(key), Some(session)) if !cross_site && session.role > key.role => Ok(session),
             (Some(key), _) => Ok(key),
-            (None, Some(_)) if cross_site => Err(AuthError::Forbidden),
+            (None, Some(_)) if cross_site => Err(ApiError::forbidden("")),
             (None, Some(session)) => Ok(session),
-            (None, None) => Err(AuthError::Unauthorized),
+            (None, None) => Err(ApiError::Unauthorized),
         }
     }
 
     /// Authenticates using the caller address from `ConnectInfo` (see [`remote_addr`]).
-    pub fn authenticate_request(&self, parts: &Parts) -> Result<Principal, AuthError> {
+    pub fn authenticate_request(&self, parts: &Parts) -> Result<Principal, ApiError> {
         self.authenticate(parts, remote_addr(parts))
     }
 
@@ -728,13 +669,13 @@ impl Auth {
         parts: &Parts,
         remote: SocketAddr,
         role: Role,
-        policy: Policy,
-    ) -> Result<Principal, AuthError> {
-        let principal = self.authenticate_with_policy(parts, remote, policy)?;
+        session_only: bool,
+    ) -> Result<Principal, ApiError> {
+        let principal = self.authenticate_with(parts, remote, session_only)?;
         if principal.role.satisfies(role) {
             Ok(principal)
         } else {
-            Err(AuthError::Forbidden)
+            Err(ApiError::forbidden(""))
         }
     }
 
@@ -788,7 +729,7 @@ impl Auth {
             return Err(LoginError::Misconfigured);
         }
 
-        let matches = {
+        let (generation, matches) = {
             let _permit = self
                 .inner
                 .password_checks
@@ -797,9 +738,12 @@ impl Auth {
                 .map_err(|e| anyhow::anyhow!("checking credentials: {e}"))?;
             let (auth, username, password) =
                 (self.clone(), username.to_owned(), password.to_owned());
-            tokio::task::spawn_blocking(move || auth.check_credentials(&username, &password))
-                .await
-                .map_err(|e| anyhow::anyhow!("checking credentials: {e}"))?
+            tokio::task::spawn_blocking(move || {
+                let generation = auth.inner.sessions.generation();
+                (generation, auth.check_credentials(&username, &password))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("checking credentials: {e}"))?
         };
         if !matches {
             if let Err(wait) = self.inner.login_failures.fail(remote, Instant::now()) {
@@ -809,12 +753,18 @@ impl Auth {
             tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
             return Err(LoginError::Unauthorized);
         }
-        self.inner.login_failures.clear(remote);
         let token = self
             .inner
             .sessions
-            .create(username, Role::Administrator)
-            .await?;
+            .create_at(
+                username,
+                Role::Administrator,
+                jiff::Timestamp::now(),
+                generation,
+            )
+            .await?
+            .ok_or(LoginError::Unauthorized)?;
+        self.inner.login_failures.clear(remote);
         Ok((
             token,
             Principal {
@@ -887,9 +837,10 @@ pub async fn refresh_session_cookie(
 }
 
 /// Extractor requiring an authenticated caller with at least role `R` (a [`Role`] as `u8`)
-/// via policy `P` (a [`Policy`] as `u8`). Rejects with 401/403. Needs `Auth: FromRef<S>`.
+/// by session cookie or, unless `SESSION_ONLY`, API key. Rejects with 401/403. Needs
+/// `Auth: FromRef<S>`.
 #[derive(Debug, Clone)]
-pub struct RequireRole<const R: u8, const P: u8 = { Policy::Any as u8 }>(pub Principal);
+pub struct RequireRole<const R: u8, const SESSION_ONLY: bool = false>(pub Principal);
 
 /// Any authenticated caller.
 pub type Authenticated = RequireRole<{ Role::ReadOnly as u8 }>;
@@ -898,8 +849,7 @@ pub type RequireReadWrite = RequireRole<{ Role::ReadWrite as u8 }>;
 /// Administrator.
 pub type RequireAdmin = RequireRole<{ Role::Administrator as u8 }>;
 /// Administrator signed in interactively (API keys refused).
-pub type RequireAdminSession =
-    RequireRole<{ Role::Administrator as u8 }, { Policy::SessionOnly as u8 }>;
+pub type RequireAdminSession = RequireRole<{ Role::Administrator as u8 }, true>;
 
 const fn role_from_u8(v: u8) -> Role {
     match v {
@@ -909,22 +859,17 @@ const fn role_from_u8(v: u8) -> Role {
     }
 }
 
-impl<S, const R: u8, const P: u8> FromRequestParts<S> for RequireRole<R, P>
+impl<S, const R: u8, const SESSION_ONLY: bool> FromRequestParts<S> for RequireRole<R, SESSION_ONLY>
 where
     Auth: FromRef<S>,
     S: Send + Sync,
 {
-    type Rejection = AuthError;
+    type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let auth = Auth::from_ref(state);
         let remote = remote_addr(parts);
-        let policy = if P == Policy::SessionOnly as u8 {
-            Policy::SessionOnly
-        } else {
-            Policy::Any
-        };
-        auth.authorize(parts, remote, role_from_u8(R), policy)
+        auth.authorize(parts, remote, role_from_u8(R), SESSION_ONLY)
             .map(Self)
     }
 }

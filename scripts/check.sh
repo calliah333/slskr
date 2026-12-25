@@ -7,7 +7,7 @@
 #   scripts/check.sh --nix    also build the packaged binary with the embedded UI
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if ! command -v cargo >/dev/null; then exec nix develop -c "$0" "$@"; fi
+if ! command -v cargo >/dev/null; then exec nix develop -c scripts/check.sh "$@"; fi
 
 ui=false nix=false
 for arg in "$@"; do

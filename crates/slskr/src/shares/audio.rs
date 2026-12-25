@@ -13,7 +13,7 @@ use lofty::{
     probe::Probe,
 };
 
-use super::{Attribute, AttributeType, NamedAttribute};
+use super::{Attribute, NamedAttribute};
 
 /// The audio format whose properties are read for files with this lowercase
 /// extension; `None` for files that are not read.
@@ -97,8 +97,8 @@ fn attributes<const N: usize>(values: [(NamedAttribute, Option<u32>); N]) -> Vec
         .into_iter()
         .filter_map(|(kind, value)| {
             Some(Attribute {
-                kind: AttributeType::Named(kind),
-                value: i32::try_from(value?).ok()?,
+                kind,
+                value: value?,
             })
         })
         .collect()

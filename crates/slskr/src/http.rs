@@ -223,7 +223,6 @@ pub fn optional_json<T: DeserializeOwned>(
         || media.split_once('/').is_some_and(|(kind, subtype)| {
             kind.eq_ignore_ascii_case("application")
                 && subtype.len() >= 5
-                && subtype.is_char_boundary(subtype.len() - 5)
                 && subtype[subtype.len() - 5..].eq_ignore_ascii_case("+json")
         });
     if !json {
@@ -369,8 +368,8 @@ macro_rules! service_state {
 
 service_state! {
     crate::telemetry::reports::ReportsService => telemetry.reports;
-    crate::messaging::conversations::ConversationService => messaging.conversations;
-    crate::messaging::rooms::RoomService => messaging.rooms;
+    crate::messaging::conversations::ConversationService => conversations;
+    crate::messaging::rooms::RoomService => rooms;
     crate::search::SearchService => search;
     crate::transfers::TransferService => transfers;
 }

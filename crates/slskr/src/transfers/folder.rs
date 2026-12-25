@@ -30,16 +30,14 @@ pub(super) fn has_subfolders(root: &str, directories: &[Directory]) -> bool {
 }
 
 /// The files of `root` and, when `recursive`, of every folder below it. Other folders
-/// are ignored and a file listed twice is planned once. `None` when no listed folder
-/// is `root` or (when `recursive`) below it.
+/// are ignored and a file listed twice is planned once.
 pub(super) fn plan(
     root: &str,
     recursive: bool,
     directories: &[Directory],
     browse: &[Directory],
-) -> Option<FolderPlan> {
+) -> FolderPlan {
     let root = destination::trim_folder(root);
-    let mut found = false;
     let mut seen = HashSet::new();
     let mut plan = FolderPlan::default();
     // The direct reply is authoritative for the root, even if a cached
@@ -57,7 +55,6 @@ pub(super) fn plan(
         if !selected {
             continue;
         }
-        found = true;
         let separator = if name.contains('/') && !name.contains('\\') {
             '/'
         } else {
@@ -81,7 +78,7 @@ pub(super) fn plan(
             }
         }
     }
-    found.then_some(plan)
+    plan
 }
 
 #[cfg(test)]
@@ -121,7 +118,7 @@ mod tests {
 
     #[test]
     fn non_recursive_takes_only_the_folder() {
-        let plan = plan(r"@@m\Album\", false, &album(), &[]).unwrap();
+        let plan = plan(r"@@m\Album\", false, &album(), &[]);
         assert_eq!(names(&plan), [r"@@m\Album\cover.jpg"]);
         assert!(plan.rejected.is_empty());
         assert!(!has_subfolders(r"@@m\Album", &album()[..1]));
@@ -130,7 +127,7 @@ mod tests {
     #[test]
     fn recursive_takes_the_subtree() {
         assert!(has_subfolders(r"@@m\Album", &album()));
-        let plan = plan(r"@@m\Album", true, &album(), &[]).unwrap();
+        let plan = plan(r"@@m\Album", true, &album(), &[]);
         assert_eq!(
             names(&plan),
             [
@@ -142,7 +139,7 @@ mod tests {
             ]
         );
         // Only subfolders listed (the folder itself had no files).
-        let plan = super::plan(r"@@m\Album", true, &album()[1..], &[]).unwrap();
+        let plan = super::plan(r"@@m\Album", true, &album()[1..], &[]);
         assert_eq!(plan.files.len(), 4);
     }
 
@@ -150,31 +147,34 @@ mod tests {
     fn cached_descendants_supplement_but_never_replace_the_direct_listing() {
         let direct = [dir(r"@@m\Album", &["new.jpg"])];
         let cached = album();
-        let result = plan(r"@@m\Album", true, &direct, &cached).unwrap();
+        let result = plan(r"@@m\Album", true, &direct, &cached);
         assert_eq!(result.files.len(), 5);
         assert_eq!(result.files[0].filename, r"@@m\Album\new.jpg");
         assert_eq!(result.files[4].filename, r"@@m\Album\CD2\Bonus\x.flac");
-        assert_eq!(
-            plan(r"@@m\Album", false, &direct, &cached)
-                .unwrap()
-                .files
-                .len(),
-            1
-        );
+        assert_eq!(plan(r"@@m\Album", false, &direct, &cached).files.len(), 1);
     }
 
     #[test]
     fn missing_folder_and_duplicates() {
-        assert_eq!(plan(r"@@m\Missing", true, &album(), &[]), None);
-        assert_eq!(plan(r"@@m\Album\CD1", false, &[], &[]), None);
+        assert_eq!(
+            plan(r"@@m\Missing", true, &album(), &[]),
+            FolderPlan::default()
+        );
+        assert_eq!(
+            plan(r"@@m\Album\CD1", false, &[], &[]),
+            FolderPlan::default()
+        );
         // A subfolder alone does not satisfy a non-recursive request.
-        assert_eq!(plan(r"@@m\Album", false, &album()[1..], &[]), None);
+        assert_eq!(
+            plan(r"@@m\Album", false, &album()[1..], &[]),
+            FolderPlan::default()
+        );
         let mut listing = album();
         listing.extend(album());
-        let plan = plan(r"@@m\Album", true, &listing, &[]).unwrap();
+        let plan = plan(r"@@m\Album", true, &listing, &[]);
         assert_eq!(plan.files.len(), 5);
-        // An empty folder is found but plans nothing.
-        let empty = super::plan("x", false, &[dir("x", &[])], &[]).unwrap();
+        // An empty folder also plans nothing.
+        let empty = super::plan("x", false, &[dir("x", &[])], &[]);
         assert!(empty.files.is_empty() && empty.rejected.is_empty());
     }
 
@@ -184,7 +184,7 @@ mod tests {
             dir("@@m/Album", &["cover.jpg"]),
             dir("@@m/Album/CD1", &["01.flac"]),
         ];
-        let plan = plan("@@m/Album", true, &listing, &[]).unwrap();
+        let plan = plan("@@m/Album", true, &listing, &[]);
         assert_eq!(
             names(&plan),
             ["@@m/Album/cover.jpg", "@@m/Album/CD1/01.flac"]
@@ -198,7 +198,7 @@ mod tests {
             dir(r"@@m\Album\..\..\etc", &["passwd"]),
             dir(r"@@m\Album\.", &["dot"]),
         ];
-        let plan = plan(r"@@m\Album", true, &listing, &[]).unwrap();
+        let plan = plan(r"@@m\Album", true, &listing, &[]);
         assert_eq!(names(&plan), [r"@@m\Album\ok.flac"]);
         assert_eq!(plan.rejected.len(), 5);
         assert!(

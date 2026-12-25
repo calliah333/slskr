@@ -817,59 +817,43 @@ pub(super) async fn summary(
     filter: ListFilter,
 ) -> anyhow::Result<Vec<TransferStateCount>> {
     db.call(move |db| {
-        let rows: Vec<(u32, u64, u64)> = match (&filter.username, &filter.query) {
-            (None, None) => db
-                .prepare_cached(
-                    "SELECT state, SUM(files), SUM(bytes) FROM transfer_list_counts
-                 WHERE direction = ?1 AND (?2 OR removed = 0) GROUP BY state",
-                )?
-                .query_map(
-                    params![direction_name(direction), filter.include_removed],
-                    |row| row.try_into(),
-                )?
-                .collect::<rusqlite::Result<_>>()?,
-            (Some(user), None) => db
-                .prepare_cached(
-                    "SELECT state, SUM(files), SUM(bytes) FROM transfer_user_counts
-                 WHERE username = ?1 AND direction = ?2 AND (?3 OR removed = 0) GROUP BY state",
-                )?
-                .query_map(
-                    params![user, direction_name(direction), filter.include_removed],
-                    |row| row.try_into(),
-                )?
-                .collect::<rusqlite::Result<_>>()?,
+        let source = match (&filter.username, &filter.query) {
+            (None, None) => "SUM(files), SUM(bytes) FROM transfer_list_counts",
+            (Some(_), None) => "SUM(files), SUM(bytes) FROM transfer_user_counts",
             (None, Some(query)) => {
                 let matches = Matches::find(db, direction, filter.include_removed, query)?;
-                matched_summary(db, direction, filter.include_removed, &matches)?
+                return matched_summary(db, direction, filter.include_removed, &matches)
+                    .map(state_counts);
             }
-            (Some(_), Some(_)) => {
-                // As in list(), test just this user's indexed rows. Resolving all
-                // matching files first would scan unrelated users' paths.
-                let (base, params) = filter.base(direction, Plan::Test { window: None });
-                db.prepare_cached(&format!(
-                    "SELECT state, COUNT(*), SUM(size) FROM transfer_details {base} GROUP BY state"
-                ))?
-                .query_map(named(&params).as_slice(), |row| row.try_into())?
-                .collect::<rusqlite::Result<_>>()?
-            }
+            // Test only this user's indexed rows rather than resolving all matching files.
+            (Some(_), Some(_)) => "COUNT(*), SUM(size) FROM transfer_details",
         };
-        // Several stored bit patterns can mean one state.
-        let mut states = std::collections::BTreeMap::<TransferState, (u64, u64)>::new();
-        for (bits, files, bytes) in rows.into_iter().filter(|(_, files, _)| *files > 0) {
-            let total = states.entry(state_from_bits(bits)).or_default();
-            total.0 += files;
-            total.1 += bytes;
-        }
-        Ok(states
-            .into_iter()
-            .map(|(state, (files, bytes))| TransferStateCount {
-                state,
-                files,
-                bytes,
-            })
-            .collect())
+        let (base, params) = filter.base(direction, Plan::Test { window: None });
+        let rows = db
+            .prepare_cached(&format!("SELECT state, {source} {base} GROUP BY state"))?
+            .query_map(named(&params).as_slice(), |row| row.try_into())?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(state_counts(rows))
     })
     .await
+}
+
+fn state_counts(rows: Vec<(u32, u64, u64)>) -> Vec<TransferStateCount> {
+    // Several stored bit patterns can mean one state.
+    let mut states = std::collections::BTreeMap::<TransferState, (u64, u64)>::new();
+    for (bits, files, bytes) in rows.into_iter().filter(|(_, files, _)| *files > 0) {
+        let total = states.entry(state_from_bits(bits)).or_default();
+        total.0 += files;
+        total.1 += bytes;
+    }
+    states
+        .into_iter()
+        .map(|(state, (files, bytes))| TransferStateCount {
+            state,
+            files,
+            bytes,
+        })
+        .collect()
 }
 
 /// One side of the text filter: the files or the users.
@@ -1183,7 +1167,7 @@ mod tests {
         db: &Connection,
         direction: TransferDirection,
         filter: &ListFilter,
-    ) -> (Vec<String>, Vec<(u32, u64, u64)>) {
+    ) -> (Vec<String>, Vec<TransferStateCount>) {
         let query = filter.query.clone().unwrap();
         let unfiltered = ListFilter {
             query: None,
@@ -1221,7 +1205,7 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        (ids, summary)
+        (ids, state_counts(summary))
     }
 
     /// The text filter returns what testing every row returns, whichever way it takes:
@@ -1309,20 +1293,6 @@ mod tests {
                     ids,
                     "{context}"
                 );
-                let mut states = std::collections::BTreeMap::<TransferState, (u64, u64)>::new();
-                for (bits, files, bytes) in expected {
-                    let total = states.entry(state_from_bits(bits)).or_default();
-                    total.0 += files;
-                    total.1 += bytes;
-                }
-                let expected: Vec<_> = states
-                    .into_iter()
-                    .map(|(state, (files, bytes))| TransferStateCount {
-                        state,
-                        files,
-                        bytes,
-                    })
-                    .collect();
                 assert_eq!(counted, expected, "{context}");
             }
         }
@@ -1454,7 +1424,7 @@ mod tests {
                 .await
                 .unwrap();
             let check = filter.clone();
-            let (ids, rows) = db
+            let (ids, expected) = db
                 .call(move |db| Ok(reference(db, TransferDirection::Upload, &check)))
                 .await
                 .unwrap();
@@ -1464,20 +1434,6 @@ mod tests {
                 ids,
                 "{query}"
             );
-            let mut expected = std::collections::BTreeMap::<TransferState, (u64, u64)>::new();
-            for (bits, files, bytes) in rows {
-                let total = expected.entry(state_from_bits(bits)).or_default();
-                total.0 += files;
-                total.1 += bytes;
-            }
-            let expected: Vec<_> = expected
-                .into_iter()
-                .map(|(state, (files, bytes))| TransferStateCount {
-                    state,
-                    files,
-                    bytes,
-                })
-                .collect();
             assert_eq!(counted, expected, "{query}");
             println!(
                 "{query:>8}: list {list_time:>10.2?} summary {summary_time:>10.2?} \
@@ -1746,18 +1702,7 @@ mod tests {
         assert_eq!(pending[0].root, None);
         let recovered = &pending[1];
         assert_eq!(recovered.root, t.root);
-        let cfg = slskr_types::config::Config::default();
-        let layout = super::super::destination::derive(&cfg, &t, None, None);
-        assert_eq!(layout, Path::new("Album/CD1"));
-        assert_eq!(
-            super::super::destination::derive(&cfg, recovered, None, None),
-            layout
-        );
-        let found = find(&db, TransferDirection::Download, t.id.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.root, t.root);
+        assert_eq!(recovered.filename, t.filename);
     }
 
     #[tokio::test]

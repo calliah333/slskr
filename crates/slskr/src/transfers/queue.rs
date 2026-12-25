@@ -50,8 +50,16 @@ impl<'a> Groups<'a> {
     }
 }
 
-fn fifo(group: &GroupConfig) -> bool {
-    group.strategy == QueueStrategy::FirstInFirstOut
+fn fifo(name: &str, group: &GroupConfig) -> bool {
+    name == "privileged" || group.strategy == QueueStrategy::FirstInFirstOut
+}
+
+fn group_slots(name: &str, group: &GroupConfig, global: usize) -> usize {
+    if name == "privileged" || group.slots == 0 {
+        global
+    } else {
+        global.min(group.slots as usize)
+    }
 }
 
 /// Per-user limit: the group's own when set, else the global one; 0 is unlimited.
@@ -241,22 +249,22 @@ impl UploadQueue {
                 }
                 let group = groups.of(&p.username);
                 let options = group_options(cfg, &group);
-                let (priority, group_slots, fifo) = match &*group {
-                    "blacklisted" => return None,
-                    "privileged" => (0, slots, true),
-                    _ => (
-                        options.priority.max(1),
-                        match options.slots {
-                            0 => slots,
-                            group_slots => group_slots as usize,
-                        },
-                        fifo(options),
-                    ),
-                };
-                if running_groups.get(&*group).copied().unwrap_or(0) >= group_slots {
+                if &*group == "blacklisted"
+                    || running_groups.get(&*group).copied().unwrap_or(0)
+                        >= group_slots(&group, options, slots)
+                {
                     return None;
                 }
-                let turn = if fifo { 0 } else { self.turn_of(&p.username) };
+                let priority = if &*group == "privileged" {
+                    0
+                } else {
+                    options.priority.max(1)
+                };
+                let turn = if fifo(&group, options) {
+                    0
+                } else {
+                    self.turn_of(&p.username)
+                };
                 Some((group, (priority, turn, i)))
             });
             let mut nominees = HashMap::new();
@@ -330,7 +338,7 @@ impl UploadQueue {
         // requests the scheduler would skip until their holds expire.
         let paused = held(username) || self.file_held(&self.pending[target]);
         let eligible = |p: &Pending| paused || !self.file_held(p);
-        let position = if &*group == "privileged" || fifo(settings) {
+        let position = if fifo(&group, settings) {
             // Look each user up once.
             let mut counted = HashMap::<&str, bool>::new();
             self.pending[..target]
@@ -397,14 +405,7 @@ impl UploadQueue {
         }
         let global = global as usize;
         let settings = group_options(cfg, &group);
-        let slots = if &*group == "privileged" {
-            global
-        } else {
-            match settings.slots {
-                0 => global,
-                group_slots => global.min(group_slots as usize),
-            }
-        };
+        let slots = group_slots(&group, settings, global);
         let used = self
             .running
             .values()
@@ -418,7 +419,7 @@ impl UploadQueue {
         if free {
             return (slots as u32, 0, true);
         }
-        let by_file = &*group == "privileged" || fifo(settings);
+        let by_file = fifo(&group, settings);
         let position: usize = self
             .waiting
             .iter()

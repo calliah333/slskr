@@ -373,10 +373,7 @@ impl TransferService {
         let service = self.clone();
         tokio::spawn(async move {
             let _stopped = service.0.stopped.clone().drop_guard();
-            let initialized = store::initialize(service.database()).await;
-            service.wrote(TransferDirection::Download);
-            service.wrote(TransferDirection::Upload);
-            match initialized {
+            match store::initialize(service.database()).await {
                 Ok(recovered) => {
                     // Before the queue starts: held users and files stay held.
                     match store::load_backoff(service.database()).await {
@@ -650,7 +647,7 @@ impl TransferService {
                                 continue;
                             }
                         };
-                        let context = Arc::new(DownloadContext::new(app, batch).await);
+                        let context = Arc::new(DownloadContext::new(app, batch));
                         contexts.insert(id.clone(), context.clone());
                         context
                     }
@@ -880,15 +877,15 @@ impl TransferService {
             }
             delay
         };
-        crate::profiling::UPLOADS_HELD.add(1);
-        crate::profiling::UPLOADS_HOLDING.add(1);
+        crate::profiling::UPLOADS_HELD.fetch_add(1, Ordering::Relaxed);
+        crate::profiling::UPLOADS_HOLDING.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(username = %t.username, filename = %t.filename, delay_s = delay.as_secs(),
             "holding an upload that keeps failing");
         tokio::select! {
             _ = cancel.cancelled() => {}
             _ = tokio::time::sleep(delay) => {}
         }
-        crate::profiling::UPLOADS_HOLDING.add(-1);
+        crate::profiling::UPLOADS_HOLDING.fetch_sub(1, Ordering::Relaxed);
         let mut runtime = self.runtime();
         runtime.uploads.file_hold(t, false);
         let user_hold = runtime.backoff.user_held_until(&t.username);
@@ -1063,21 +1060,18 @@ impl TransferService {
                 }
                 Err(error) => Err(error),
             };
-            if cancel.is_cancelled() || self.0.core.shutdown.is_cancelled() {
-                self.finish(&t.id, result).await;
-                return;
-            }
-            match result {
-                Err(error) if retryable(&error) => {
-                    next = self.schedule_retry(&t.id, retry, &error);
-                    if next.is_some() {
-                        self.flush().await;
-                        continue;
-                    }
-                    self.finish(&t.id, Err(error)).await;
+            if !cancel.is_cancelled()
+                && !self.0.core.shutdown.is_cancelled()
+                && let Err(error) = &result
+                && retryable(error)
+            {
+                next = self.schedule_retry(&t.id, retry, error);
+                if next.is_some() {
+                    self.flush().await;
+                    continue;
                 }
-                result => self.finish(&t.id, result).await,
             }
+            self.finish(&t.id, result).await;
             return;
         }
     }
@@ -1420,36 +1414,28 @@ impl TransferService {
     }
 
     fn raise_completed(&self, transfer: Transfer, local: PathBuf, last: bool) {
-        let local_filename = local.to_string_lossy().into_owned();
-        let complete = |transfer: Transfer| FileComplete {
-            local_filename,
+        let directory = last.then(|| DirectoryComplete {
+            local_directory: local
+                .parent()
+                .unwrap_or(&local)
+                .to_string_lossy()
+                .into_owned(),
+            remote_directory: destination::remote_directory(&transfer.filename).into(),
+            username: transfer.username.clone(),
+        });
+        let file = FileComplete {
+            local_filename: local.to_string_lossy().into_owned(),
             remote_filename: transfer.filename.clone(),
             transfer,
         };
-        match transfer.direction {
-            TransferDirection::Upload => self
-                .0
+        self.0.events.raise(match file.transfer.direction {
+            TransferDirection::Upload => EventData::UploadFileComplete(file),
+            TransferDirection::Download => EventData::DownloadFileComplete(file),
+        });
+        if let Some(directory) = directory {
+            self.0
                 .events
-                .raise(EventData::UploadFileComplete(complete(transfer))),
-            TransferDirection::Download => {
-                let directory = last.then(|| DirectoryComplete {
-                    local_directory: local
-                        .parent()
-                        .unwrap_or(&local)
-                        .to_string_lossy()
-                        .into_owned(),
-                    remote_directory: destination::remote_directory(&transfer.filename).into(),
-                    username: transfer.username.clone(),
-                });
-                self.0
-                    .events
-                    .raise(EventData::DownloadFileComplete(complete(transfer)));
-                if let Some(directory) = directory {
-                    self.0
-                        .events
-                        .raise(EventData::DownloadDirectoryComplete(directory));
-                }
-            }
+                .raise(EventData::DownloadDirectoryComplete(directory));
         }
     }
 
@@ -1742,19 +1728,11 @@ impl TransferService {
 }
 
 impl DownloadContext {
-    async fn new(app: &AppState, batch: Option<Batch>) -> Self {
-        let mut search_text = None;
-        if let Some(id) = batch.as_ref().and_then(|b| b.search_id.as_deref()) {
-            search_text = app
-                .services
-                .search
-                .search_text(id)
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, %id, "could not look up transfer batch search text");
-                    None
-                });
-        }
+    fn new(app: &AppState, batch: Option<Batch>) -> Self {
+        let search_text = batch
+            .as_ref()
+            .and_then(|b| b.search_id.as_deref())
+            .and_then(|id| app.services.search.search_text(id));
         Self { batch, search_text }
     }
 }

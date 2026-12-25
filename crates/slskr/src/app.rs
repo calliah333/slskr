@@ -19,7 +19,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use slskr_types::{
-    application::{ConnectionWatchdogState, DistributedNetworkState, UserStatisticsState},
+    application::{ConnectionWatchdogState, DistributedNetworkState},
     config::Config,
     events::{EventData, ServerDisconnected},
     realtime::{Event as LiveEvent, Topic},
@@ -31,9 +31,18 @@ use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    auth::Auth, config::ConfigStore, events::EventService, logging::LogBuffer,
-    messaging::MessagingService, realtime::EventBus, search::SearchService, shares::ShareService,
-    state::StateStore, telemetry::TelemetryService, transfers::TransferService, users::UserService,
+    auth::Auth,
+    config::ConfigStore,
+    events::EventService,
+    logging::LogBuffer,
+    messaging::{conversations::ConversationService, rooms::RoomService},
+    realtime::EventBus,
+    search::SearchService,
+    shares::ShareService,
+    state::StateStore,
+    telemetry::TelemetryService,
+    transfers::TransferService,
+    users::UserService,
 };
 
 /// Filesystem locations resolved at startup.
@@ -85,7 +94,8 @@ pub struct Services {
     pub telemetry: TelemetryService,
     pub transfers: TransferService,
     pub search: SearchService,
-    pub messaging: MessagingService,
+    pub conversations: ConversationService,
+    pub rooms: RoomService,
 }
 
 pub struct AppInner {
@@ -230,7 +240,8 @@ impl AppState {
         self.services.transfers.start(self.clone());
         self.services.telemetry.start(&self.core);
         self.services.search.start(self.clone());
-        self.services.messaging.start(self.clone());
+        self.services.conversations.start(self.clone());
+        self.services.rooms.start(self.clone());
 
         let events = self.client.subscribe();
         let watchdog_events = self.client.subscribe();
@@ -485,12 +496,7 @@ impl AppState {
     }
 
     fn update_statistics(&self, statistics: soulseek::UserStatistics) {
-        let stats = UserStatisticsState {
-            average_speed: statistics.average_speed,
-            directory_count: statistics.directory_count,
-            file_count: statistics.file_count,
-            upload_count: statistics.upload_count,
-        };
+        let stats = crate::users::convert_statistics(&statistics);
         self.upload_speed
             .store(statistics.average_speed, Ordering::Relaxed);
         self.state.update(|state| state.user.statistics = stats);
@@ -625,12 +631,11 @@ impl crate::realtime::Snapshots for AppState {
                     (seq, LiveEvent::TransferList(transfers))
                 }
                 Topic::Conversations => {
-                    let (seq, conversations) =
-                        self.services.messaging.conversations.snapshot().await;
+                    let (seq, conversations) = self.services.conversations.snapshot().await;
                     (seq, LiveEvent::ConversationList(conversations))
                 }
                 Topic::Rooms => {
-                    let (seq, rooms) = self.services.messaging.rooms.snapshot();
+                    let (seq, rooms) = self.services.rooms.snapshot();
                     (seq, LiveEvent::RoomList(rooms))
                 }
             }

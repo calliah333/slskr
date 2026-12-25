@@ -21,6 +21,7 @@ use crate::{
     auth::{self, Authenticated, LoginError, RequireAdminSession, RequireReadWrite},
     config::{self, SettingsError},
     http::{ApiError, ApiResult, Json, Path, Routes, optional_json},
+    setup::Caller,
 };
 
 pub fn routes() -> Routes {
@@ -76,25 +77,19 @@ async fn check_session(caller: Authenticated) -> Json<Session> {
 
 /// Signs in and sets the session cookie (201). With authentication disabled there is
 /// nothing to sign in to and the passthrough principal is returned (200).
-async fn login(
-    State(app): State<AppState>,
-    auth::RemoteAddr(remote): auth::RemoteAddr,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> ApiResult<Response> {
+async fn login(State(app): State<AppState>, caller: Caller, body: Bytes) -> ApiResult<Response> {
     // Refuse sign-in forced by another site (login CSRF).
-    if !auth::same_origin(&headers, &uri) {
-        return Err(LoginError::CrossSite.into());
+    if caller.cross_site() {
+        return Err(ApiError::forbidden("Cross-site request refused"));
     }
     if !app.auth.enabled() {
         return Ok(Json(auth::Principal::passthrough().session()).into_response());
     }
-    let request = optional_json::<LoginRequest>(&headers, &body)?
+    let request = optional_json::<LoginRequest>(&caller.headers, &body)?
         .ok_or_else(|| ApiError::bad_request("No credentials provided"))?;
     let (token, principal) = match app
         .auth
-        .login(&request.username, &request.password, remote.ip())
+        .login(&request.username, &request.password, caller.remote.ip())
         .await
     {
         Ok(signed_in) => signed_in,
@@ -109,7 +104,7 @@ async fn login(
     };
     let cookie = app
         .auth
-        .session_cookie(&token, auth::forwarded_https(&headers));
+        .session_cookie(&token, auth::forwarded_https(&caller.headers));
     Ok((
         StatusCode::CREATED,
         [(header::SET_COOKIE, cookie)],
@@ -119,16 +114,14 @@ async fn login(
 }
 
 /// Signs out: deletes the session and clears the cookie.
-async fn logout(
-    State(app): State<AppState>,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-) -> ApiResult<Response> {
-    if !auth::same_origin(&headers, &uri) {
-        return Err(LoginError::CrossSite.into());
+async fn logout(State(app): State<AppState>, caller: Caller) -> ApiResult<Response> {
+    if caller.cross_site() {
+        return Err(ApiError::forbidden("Cross-site request refused"));
     }
-    app.auth.logout(&headers).await?;
-    let cookie = app.auth.clear_cookie(auth::forwarded_https(&headers));
+    app.auth.logout(&caller.headers).await?;
+    let cookie = app
+        .auth
+        .clear_cookie(auth::forwarded_https(&caller.headers));
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
 
@@ -148,7 +141,6 @@ async fn connect(_: RequireReadWrite, State(app): State<AppState>) -> ApiResult<
 
 #[derive(Deserialize)]
 struct DisconnectRequest {
-    #[serde(default)]
     message: Option<String>,
 }
 
@@ -227,9 +219,7 @@ async fn delete_api_key(
 
 pub(crate) fn settings_error(error: SettingsError) -> ApiError {
     match error {
-        SettingsError::Pinned(message) | SettingsError::Conflict(message) => {
-            ApiError::Conflict(message)
-        }
+        SettingsError::Conflict(message) => ApiError::Conflict(message),
         SettingsError::Invalid(message) => ApiError::BadRequest(message),
         SettingsError::NotFound(message) => ApiError::NotFound(message),
         SettingsError::Internal(error) => ApiError::Internal(error),

@@ -155,13 +155,7 @@ fn render_metrics(current: &CurrentMetrics) -> String {
             let name = format!("slskr_transfers_{direction}_{suffix}");
             let help = help.replace("{}", direction);
             let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} {kind}");
-            let value = value(metrics);
-            if value.is_infinite() {
-                let sign = if value.is_sign_negative() { '-' } else { '+' };
-                let _ = writeln!(text, "{name} {sign}Inf");
-            } else {
-                let _ = writeln!(text, "{name} {value}");
-            }
+            let _ = writeln!(text, "{name} {}", value(metrics));
         }
     }
     text
