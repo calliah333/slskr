@@ -202,10 +202,9 @@ impl SoulseekClient {
         )
         .await
     }
-    /// Sets our ticker in a room.
+    /// Sets our ticker in a room; an empty `message` clears it.
     pub async fn set_room_ticker(&self, room: &str, message: &str) -> Result<()> {
         require_non_blank(room, "room name")?;
-        require_message(message)?;
         self.inner.ensure_logged_in("set a chat room ticker")?;
         send(
             self,

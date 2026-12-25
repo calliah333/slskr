@@ -1,6 +1,8 @@
 //! Search model types: query, scope, state flags and search snapshot.
 
-use std::{collections::HashSet, fmt};
+use std::{borrow::Cow, collections::HashSet, fmt};
+
+use icu_normalizer::ComposingNormalizerBorrowed;
 
 /// A search query: space-separated terms plus `-`-prefixed exclusions.
 ///
@@ -185,8 +187,9 @@ fn build_search_text(terms: &[String], exclusions: &[String]) -> String {
 }
 
 /// Splits text into the words search matching compares: lowercase,
-/// diacritic-folded runs of alphanumeric characters (equivalent to SQLite
-/// FTS5's default `unicode61` tokenizer used by slskd).
+/// diacritic-folded runs of alphanumeric characters (close to SQLite FTS5's
+/// default `unicode61` tokenizer used by slskd). Text is composed (NFC) first:
+/// macOS stores an accent as its own character, which would end the word.
 ///
 /// Keeps its word buffers, so tokenizing many strings does not reallocate.
 #[derive(Debug, Default)]
@@ -210,6 +213,11 @@ fn tokenize(s: &str) -> Vec<String> {
 
 fn tokenize_into<'a>(s: &str, words: &'a mut Vec<String>) -> &'a [String] {
     let mut count = 0;
+    let s = if s.is_ascii() {
+        Cow::Borrowed(s)
+    } else {
+        ComposingNormalizerBorrowed::new_nfc().normalize(s)
+    };
     for token in s
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -229,6 +237,8 @@ fn tokenize_into<'a>(s: &str, words: &'a mut Vec<String>) -> &'a [String] {
             token
                 .chars()
                 .flat_map(char::to_lowercase)
+                // `İ` lowercases to `i` and a combining dot.
+                .filter(|c| c.is_alphanumeric())
                 .map(fold_diacritic),
         );
     }
@@ -403,6 +413,21 @@ mod tests {
         assert_eq!(q.exclusions, strings(&["baz", "qux"]));
         assert_eq!(q.query(), "foo bar");
         assert_eq!(q.search_text, "foo bar -baz -qux");
+    }
+
+    #[test]
+    fn accents_match_however_they_are_stored() {
+        // Decomposed, as macOS names files; also for scripts whose accents are not folded.
+        for (query, file) in [
+            ("björk", "Bjo\u{308}rk - Joga.mp3"),
+            ("bjork", "Bjo\u{308}rk - Joga.mp3"),
+            ("bjo\u{308}rk", "Björk - Joga.mp3"),
+            ("ガラス", "カ\u{3099}ラス.flac"),
+            ("мой", "Мои\u{306} дом.mp3"),
+            ("istanbul", "İstanbul.mp3"),
+        ] {
+            assert!(SearchQuery::parse(query).matches(file), "{query} {file}");
+        }
     }
 
     #[test]

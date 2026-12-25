@@ -19,6 +19,7 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 tokio-util = "0.7"
 md-5 = "0.10"
 getrandom = "0.4"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }

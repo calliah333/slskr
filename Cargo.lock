@@ -2475,6 +2475,7 @@ dependencies = [
  "flate2",
  "futures",
  "getrandom 0.4.3",
+ "icu_normalizer",
  "md-5",
  "tempfile",
  "thiserror 2.0.21",

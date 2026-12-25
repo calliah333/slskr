@@ -480,8 +480,15 @@ impl SoulseekClient {
     ) -> Result<()> {
         let old_endpoint = listen_endpoint(old);
         let new_endpoint = listen_endpoint(options);
+        // Try a new endpoint before giving up the old one, unless they share the port: then
+        // the addresses may overlap, and the old listener must go first.
+        let shares_port = active
+            .as_ref()
+            .is_some_and(|active| active.listener.is_some())
+            && old_endpoint.map(|old| old.port()) == new_endpoint.map(|new| new.port());
         let mut probed_socket = if let Some(endpoint) = new_endpoint
             && old_endpoint != new_endpoint
+            && !shares_port
         {
             Some(Listener::bind(endpoint)?)
         } else {
@@ -711,6 +718,7 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::net::{IpAddr, Ipv4Addr};
 
     use bytes::Buf;
     use tokio_util::sync::CancellationToken;
@@ -721,6 +729,40 @@ mod tests {
     use crate::protocol::codec::MessageBuilder;
     use crate::protocol::codes::ServerCode;
     use crate::resolvers::DefaultResolvers;
+
+    #[tokio::test]
+    async fn the_listener_moves_to_another_address_on_the_same_port() {
+        let server = FakeServer::bind().await;
+        let free = FakeServer::bind().await;
+        let listen_port = free.addr().port();
+        drop(free);
+        let client = SoulseekClient::new(
+            ClientOptions {
+                enable_distributed_network: false,
+                listen_ip_address: Ipv4Addr::UNSPECIFIED.into(),
+                listen_port: Some(listen_port),
+                ..ClientOptions::default()
+            },
+            Arc::new(DefaultResolvers),
+        );
+        let port = server.addr().port();
+        let (_stream, connected) = tokio::join!(
+            server.accept_login(true),
+            client.connect("127.0.0.1", port, "user", "password")
+        );
+        connected.unwrap();
+        for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            let patch = ClientOptionsPatch {
+                listen_ip_address: Some(address.into()),
+                ..ClientOptionsPatch::default()
+            };
+            client.reconfigure(patch).await.unwrap();
+            assert_eq!(client.options().listen_ip_address, IpAddr::from(address));
+            tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, listen_port))
+                .await
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn login_batch_and_remote_disconnect() {
