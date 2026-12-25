@@ -2147,7 +2147,11 @@ mod tests {
                 let connected = client.connect("127.0.0.1", port, "me", "password");
                 connected.await.unwrap();
             };
-            tokio::join!(accept_login(&server), connect).0
+            let login = async { tokio::join!(accept_login(&server), connect).0 };
+            // A login that never completes must fail the test, not hang it.
+            tokio::time::timeout(Duration::from_secs(5), login)
+                .await
+                .unwrap()
         };
         let uploads = ["sending", "waiting"].map(upload);
         for t in &uploads {
