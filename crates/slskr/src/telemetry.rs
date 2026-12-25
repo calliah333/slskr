@@ -2,12 +2,18 @@
 
 pub mod reports;
 
-use std::{fmt::Write as _, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use crate::{
     app::{AppState, Core},
     auth::{Authenticated, constant_time_eq},
     http::{Json, Routes},
+    sync::Locked,
     transfers::TransferService,
 };
 use axum::{
@@ -18,10 +24,11 @@ use axum::{
     routing::get,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use jiff::Timestamp;
 use slskr_types::{
     config::MetricsConfig,
     realtime::{Event, Topic},
-    telemetry::{CurrentMetrics, DirectionMetrics},
+    telemetry::{CurrentMetrics, DirectionMetrics, SPEED_WINDOW, SpeedHistory, SpeedSample},
 };
 
 #[derive(Clone)]
@@ -30,6 +37,7 @@ pub struct TelemetryService {
     transfers: TransferService,
     bus: crate::realtime::EventBus,
     scrape_token: Option<String>,
+    speeds: Arc<Mutex<VecDeque<SpeedSample>>>,
 }
 
 impl TelemetryService {
@@ -44,6 +52,7 @@ impl TelemetryService {
             } else {
                 None
             },
+            speeds: Arc::default(),
         })
     }
 
@@ -52,12 +61,20 @@ impl TelemetryService {
         self.transfers.metrics()
     }
 
-    /// Publishes the current metrics every second while the `metrics` topic has subscribers
+    fn speed_history(&self) -> SpeedHistory {
+        SpeedHistory {
+            now: Timestamp::now(),
+            samples: self.speeds.locked().iter().copied().collect(),
+        }
+    }
+
+    /// Records the speeds every second, and publishes the current metrics while the `metrics` topic has subscribers
     /// (a new subscriber gets them at once as its snapshot).
     pub fn start(&self, core: &Core) {
         let transfers = self.transfers.clone();
         let bus = self.bus.clone();
         let shutdown = core.shutdown.clone();
+        let speeds = self.speeds.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -65,12 +82,22 @@ impl TelemetryService {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = ticker.tick() => {
+                        let [download, upload] = transfers.speeds();
+                        let at = Timestamp::now();
+                        record(&mut speeds.locked(), SpeedSample { at, download, upload });
                         bus.publish_with(Topic::Metrics, || Event::Metrics(transfers.metrics()));
                     }
                 }
             }
         });
     }
+}
+
+/// Adds a sample and drops those older than [`SPEED_WINDOW`].
+fn record(speeds: &mut VecDeque<SpeedSample>, sample: SpeedSample) {
+    // A clock set back leaves samples from the future: they are out of order now.
+    speeds.retain(|old| old.at < sample.at && sample.at - old.at <= SPEED_WINDOW);
+    speeds.push_back(sample);
 }
 
 /// A transfer metric family: kind, name after the direction, help (`{}` is the direction)
@@ -165,6 +192,10 @@ async fn current_metrics(_: Authenticated, State(state): State<AppState>) -> Jso
     Json(state.services.telemetry.metrics())
 }
 
+async fn speed_history(_: Authenticated, State(state): State<AppState>) -> Json<SpeedHistory> {
+    Json(state.services.telemetry.speed_history())
+}
+
 /// Basic credentials, or `None` (no authentication) when neither is configured.
 fn configured_token(config: &MetricsConfig) -> Option<String> {
     (!config.username.is_empty() || !config.password.is_empty())
@@ -215,7 +246,9 @@ pub fn prometheus_routes(path: &str) -> Router<AppState> {
 }
 
 pub fn routes() -> Routes {
-    reports::routes().get("/api/metrics", current_metrics)
+    reports::routes()
+        .get("/api/metrics", current_metrics)
+        .get("/api/metrics/speeds", speed_history)
 }
 
 #[cfg(test)]
@@ -232,6 +265,25 @@ mod tests {
         let succeeded = "slskr_transfers_uploads_completed_succeeded";
         assert!(text.contains(&format!("# TYPE {speed} gauge\n{speed} 2048.5\n")));
         assert!(text.contains(&format!("# TYPE {succeeded} counter\n{succeeded} 7\n")));
+    }
+
+    #[test]
+    fn speeds_keep_the_window_in_order() {
+        let sample = |second| SpeedSample {
+            at: Timestamp::from_second(second).unwrap(),
+            download: 1.0,
+            upload: 2.0,
+        };
+        let mut speeds = VecDeque::new();
+        for second in 0..1000 {
+            record(&mut speeds, sample(second));
+        }
+        assert_eq!(speeds.len(), 301);
+        assert_eq!(speeds.front(), Some(&sample(699)));
+        // The clock was set back.
+        record(&mut speeds, sample(900));
+        assert_eq!(speeds.back(), Some(&sample(900)));
+        assert!(speeds.iter().is_sorted_by_key(|sample| sample.at));
     }
 
     #[test]

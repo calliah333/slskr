@@ -405,6 +405,8 @@ async fn daemon_http_smoke() {
     assert_eq!(changed["values"]["uploads"]["slots"], 3);
     let metrics = client.get(format!("{api}/metrics")).ok_json().await;
     assert_eq!(metrics["upload_slots"], json!({"used": 0, "limit": 3}));
+    let speeds = client.get(format!("{api}/metrics/speeds")).ok_json().await;
+    assert_eq!(speeds["samples"][0]["download"], 0.0);
     assert_eq!(changed["pending_restart"], true);
     let store: Value = serde_json::from_str(
         &std::fs::read_to_string(data_dir.path().join("settings.json")).unwrap(),

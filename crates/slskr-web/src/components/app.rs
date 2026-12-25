@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use leptos_router::{
     NavigateOptions,
@@ -9,7 +9,9 @@ use leptos_router::{
     path,
 };
 use slskr_types::{
-    application::State, server::ConnectionState, telemetry::CurrentMetrics,
+    application::State,
+    server::ConnectionState,
+    telemetry::{CurrentMetrics, SPEED_WINDOW, SpeedHistory, SpeedSample},
     transfers::TransferDirection,
 };
 
@@ -35,25 +37,40 @@ use crate::{
     ui::{Alert, Brand, Icon, Loading, Modal, ModalAction, StatusDot, ThemeToggle, theme},
 };
 
-/// The transfer speeds at one time, in bytes per second.
-#[derive(Clone, Copy)]
-pub struct SpeedSample {
-    pub at: Timestamp,
-    pub download: f64,
-    pub upload: f64,
-}
-
-/// How long [`AppContext::speeds`] keeps samples (one per metrics push, about 1 s).
-pub const SPEED_WINDOW: SignedDuration = SignedDuration::from_mins(5);
-
 #[derive(Clone, Copy)]
 pub struct AppContext {
     pub state: RwSignal<State>,
     /// Live transfer metrics (speeds, active and queued counts).
     pub metrics: RwSignal<CurrentMetrics>,
     /// The speeds of the last [`SPEED_WINDOW`], oldest first. Kept here so that they are
-    /// recorded on every page.
+    /// recorded on every page; the daemon's own record fills in what this tab missed.
     pub speeds: RwSignal<VecDeque<SpeedSample>>,
+}
+
+/// Puts the daemon's record in place of the live samples of the same time. `now` is this
+/// browser's time when the record arrived.
+fn backfill(speeds: &mut VecDeque<SpeedSample>, history: SpeedHistory, now: Timestamp) {
+    let skew = now - history.now;
+    let mut samples = history.samples;
+    for sample in &mut samples {
+        sample.at += skew;
+    }
+    let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+        return;
+    };
+    let (first, last) = (first.at, last.at);
+    let after = speeds.partition_point(|sample| sample.at <= last);
+    let newer = speeds.split_off(after);
+    // A restarted daemon knows less than this tab.
+    speeds.truncate(speeds.partition_point(|sample| sample.at < first));
+    speeds.extend(samples);
+    speeds.extend(newer);
+    while speeds
+        .front()
+        .is_some_and(|first| now - first.at > SPEED_WINDOW)
+    {
+        speeds.pop_front();
+    }
 }
 
 pub fn use_connected() -> Signal<bool> {
@@ -294,6 +311,19 @@ fn AuthenticatedApp(
     Effect::new(move |_| {
         if status.get() == Status::Unauthorized {
             retry.run(());
+        }
+    });
+    // On load, and again after a lost connection.
+    Effect::new(move |_| {
+        if status.get() == Status::Open {
+            spawn_local_scoped_with_cancellation(async move {
+                match api::get::<SpeedHistory>("/metrics/speeds").await {
+                    Ok(history) => {
+                        speeds.try_update(|speeds| backfill(speeds, history, Timestamp::now()));
+                    }
+                    Err(error) => leptos::logging::warn!("Could not load past speeds: {error}"),
+                }
+            });
         }
     });
     let location = use_location();
@@ -639,5 +669,29 @@ pub fn App() -> impl IntoView {
         <Router base=base>
             <SessionView/>
         </Router>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backfill_keeps_what_the_daemon_does_not_know() {
+        let sample = |second, download| SpeedSample {
+            at: Timestamp::from_second(second).unwrap(),
+            download,
+            upload: 0.0,
+        };
+        let live = [(100, 1.0), (500, 1.0), (590, 1.0), (601, 1.0)];
+        let mut speeds: VecDeque<_> = live.map(|(at, speed)| sample(at, speed)).into();
+        // The daemon's clock is an hour ahead.
+        let history = SpeedHistory {
+            now: Timestamp::from_second(4200).unwrap(),
+            samples: vec![sample(4180, 2.0), sample(4190, 2.0), sample(4200, 2.0)],
+        };
+        backfill(&mut speeds, history, Timestamp::from_second(600).unwrap());
+        let expected = [(500, 1.0), (580, 2.0), (590, 2.0), (600, 2.0), (601, 1.0)];
+        assert_eq!(speeds, expected.map(|(at, speed)| sample(at, speed)));
     }
 }

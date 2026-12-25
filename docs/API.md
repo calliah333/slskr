@@ -139,6 +139,7 @@ purpose, so keep administrator access to trusted people.
 | GET | `/api/logs/files` | admin | | `[LogFile]` |
 | GET | `/api/logs/files/{name}` | admin | | the log file, `text/plain` |
 | GET | `/api/metrics` | readonly | | `CurrentMetrics` |
+| GET | `/api/metrics/speeds` | readonly | | `SpeedHistory` `{now, samples: [{at, download, upload}]}`: total bytes per second, one sample a second for the last 5 minutes, oldest first, empty after a restart; `now` is the daemon's time |
 | GET | `/api/reports/transfers/summary` | readonly | `?start&end&direction&username` | `TransferSummaryReport` |
 | GET | `/api/reports/transfers/chart` | readonly | `?start&end&buckets=100` | `TransferHistogram` with bytes and counts only, with hour-aligned buckets |
 | GET | `/api/reports/transfers/leaderboard` | readonly | `?direction&start&end&sort_by&sort_order&limit&offset` | `[TransferSummary]` |

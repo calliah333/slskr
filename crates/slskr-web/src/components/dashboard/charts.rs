@@ -5,15 +5,11 @@
 use jiff::{SignedDuration, Timestamp};
 use leptos::prelude::*;
 use slskr_types::{
-    telemetry::{TransferHistogram, TransferSummaryReport},
+    telemetry::{SPEED_WINDOW, SpeedSample, TransferHistogram, TransferSummaryReport},
     transfers::{TransferDirection, TransferState},
 };
 
-use crate::{
-    components::app::{AppContext, SPEED_WINDOW, SpeedSample},
-    services::util,
-    ui::EmptyState,
-};
+use crate::{components::app::AppContext, services::util, ui::EmptyState};
 
 #[derive(Clone, Copy)]
 struct Series {

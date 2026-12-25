@@ -617,10 +617,7 @@ impl TransferService {
                 queued[index].insert(t.username.as_str());
                 direction.queued.files += 1;
                 direction.queued.bytes += t.size;
-            } else if matches!(
-                t.state,
-                TransferState::Initializing | TransferState::InProgress
-            ) {
+            } else if is_running(t.state) {
                 in_progress[index].insert(t.username.as_str());
                 direction.in_progress.files += 1;
                 direction.in_progress.total_speed += t.average_speed;
@@ -636,6 +633,18 @@ impl TransferService {
             direction.completed = runtime.completed[index].clone();
         }
         metrics
+    }
+
+    /// The total download and upload speeds, as in [`Self::metrics`].
+    pub fn speeds(&self) -> [f64; 2] {
+        let mut speeds = [0.0; 2];
+        for entry in self.runtime().active.values() {
+            let t = &entry.transfer;
+            if is_running(t.state) {
+                speeds[usize::from(t.direction == TransferDirection::Upload)] += t.average_speed;
+            }
+        }
+        speeds
     }
 
     async fn recover(&self, app: &AppState, recovered: store::Recovered) {
@@ -1797,6 +1806,13 @@ fn direction_index(direction: TransferDirection) -> usize {
 
 fn is_queued(state: TransferState) -> bool {
     state == TransferState::Requested || state.is_queued()
+}
+
+fn is_running(state: TransferState) -> bool {
+    matches!(
+        state,
+        TransferState::Initializing | TransferState::InProgress
+    )
 }
 
 fn task_error(error: tokio::task::JoinError) -> Error {

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::transfers::{TransferDirection, TransferState};
@@ -15,6 +15,26 @@ pub struct CurrentMetrics {
     pub downloads: DirectionMetrics,
     pub uploads: DirectionMetrics,
     pub upload_slots: UploadSlots,
+}
+
+/// How far back [`SpeedHistory`] reaches.
+pub const SPEED_WINDOW: SignedDuration = SignedDuration::from_mins(5);
+
+/// The transfer speeds of the last [`SPEED_WINDOW`] (`GET /api/metrics/speeds`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedHistory {
+    /// The daemon's time, for clients whose clock differs.
+    pub now: Timestamp,
+    /// One a second, oldest first. Empty after a restart.
+    pub samples: Vec<SpeedSample>,
+}
+
+/// The total transfer speeds at one time, in bytes per second.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpeedSample {
+    pub at: Timestamp,
+    pub download: f64,
+    pub upload: f64,
 }
 
 /// Current daemon-wide upload capacity, independent of list filters.
