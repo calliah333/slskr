@@ -1,3 +1,6 @@
+use std::collections::VecDeque;
+
+use jiff::{SignedDuration, Timestamp};
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use leptos_router::{
     NavigateOptions,
@@ -32,11 +35,25 @@ use crate::{
     ui::{Alert, Brand, Icon, Loading, Modal, ModalAction, StatusDot, ThemeToggle, theme},
 };
 
+/// The transfer speeds at one time, in bytes per second.
+#[derive(Clone, Copy)]
+pub struct SpeedSample {
+    pub at: Timestamp,
+    pub download: f64,
+    pub upload: f64,
+}
+
+/// How long [`AppContext::speeds`] keeps samples (one per metrics push, about 1 s).
+pub const SPEED_WINDOW: SignedDuration = SignedDuration::from_mins(5);
+
 #[derive(Clone, Copy)]
 pub struct AppContext {
     pub state: RwSignal<State>,
     /// Live transfer metrics (speeds, active and queued counts).
     pub metrics: RwSignal<CurrentMetrics>,
+    /// The speeds of the last [`SPEED_WINDOW`], oldest first. Kept here so that they are
+    /// recorded on every page.
+    pub speeds: RwSignal<VecDeque<SpeedSample>>,
 }
 
 pub fn use_connected() -> Signal<bool> {
@@ -226,7 +243,12 @@ fn AuthenticatedApp(
 ) -> impl IntoView {
     let state = RwSignal::new(State::default());
     let metrics = RwSignal::new(CurrentMetrics::default());
-    provide_context(AppContext { state, metrics });
+    let speeds = RwSignal::new(VecDeque::new());
+    provide_context(AppContext {
+        state,
+        metrics,
+        speeds,
+    });
     provide_context(super::dashboard::ReportCache::new());
 
     let events = Events::start();
@@ -250,6 +272,20 @@ fn AuthenticatedApp(
     events.on(Topic::Metrics, move |event| {
         if let Event::Metrics(update) = event {
             metrics.try_set(update.clone());
+            let at = Timestamp::now();
+            speeds.try_update(|speeds| {
+                while speeds
+                    .front()
+                    .is_some_and(|first: &SpeedSample| at - first.at > SPEED_WINDOW)
+                {
+                    speeds.pop_front();
+                }
+                speeds.push_back(SpeedSample {
+                    at,
+                    download: update.downloads.in_progress.total_speed,
+                    upload: update.uploads.in_progress.total_speed,
+                });
+            });
             metrics_loaded.try_set(true);
         }
     });

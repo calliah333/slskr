@@ -9,7 +9,11 @@ use slskr_types::{
     transfers::{TransferDirection, TransferState},
 };
 
-use crate::{services::util, ui::EmptyState};
+use crate::{
+    components::app::{AppContext, SPEED_WINDOW, SpeedSample},
+    services::util,
+    ui::EmptyState,
+};
 
 #[derive(Clone, Copy)]
 struct Series {
@@ -356,34 +360,130 @@ pub fn HistoryChart(
     .into_any()
 }
 
-/// A tiny line of recent values (live speed tiles). `values` are oldest first.
+/// Samples further apart than this are not joined: the connection was lost in between.
+const SPEED_GAP: SignedDuration = SignedDuration::from_secs(5);
+
+/// The live speed over [`SPEED_WINDOW`], newest at the right edge: a line with its area, and
+/// the sample nearest to the pointer in a tooltip.
 #[component]
-pub fn Sparkline(#[prop(into)] values: Signal<Vec<f64>>, class: &'static str) -> impl IntoView {
-    const WIDTH: f64 = 100.0;
-    const HEIGHT: f64 = 24.0;
-    let points = move || {
-        values.with(|values| {
-            let maximum = values.iter().copied().fold(0.0, f64::max);
-            let step = WIDTH / (values.len().max(2) - 1) as f64;
-            values
+pub fn SpeedChart(direction: TransferDirection) -> impl IntoView {
+    const HEIGHT: f64 = 100.0;
+    let speeds = expect_context::<AppContext>().speeds;
+    let [download, upload] = series(false);
+    let (series, line) = match direction {
+        TransferDirection::Download => (download, "series-download"),
+        TransferDirection::Upload => (upload, "series-upload"),
+    };
+    let label = match direction {
+        TransferDirection::Download => "Download speed",
+        TransferDirection::Upload => "Upload speed",
+    };
+    let value = move |sample: &SpeedSample| match direction {
+        TransferDirection::Download => sample.download,
+        TransferDirection::Upload => sample.upload,
+    };
+    let peak =
+        Memo::new(move |_| speeds.with(|speeds| speeds.iter().map(value).fold(0.0, f64::max)));
+    // Percent of the width and of the height, from the top left.
+    let place = move |sample: &SpeedSample, newest: Timestamp| {
+        let age = (newest - sample.at).as_secs_f64();
+        let share = value(sample) / peak.get().max(1.0);
+        (
+            100.0 - age / SPEED_WINDOW.as_secs_f64() * 100.0,
+            // Room for the line's own width at both ends.
+            HEIGHT - 3.0 - share * (HEIGHT - 6.0),
+        )
+    };
+    let paths = Memo::new(move |_| {
+        speeds.with(|speeds| {
+            let (mut line, mut area) = (String::new(), String::new());
+            let Some(newest) = speeds.back().map(|sample| sample.at) else {
+                return (line, area);
+            };
+            let mut previous = None::<(Timestamp, f64)>;
+            for sample in speeds {
+                let (x, y) = place(sample, newest);
+                match previous {
+                    Some((at, _)) if sample.at - at <= SPEED_GAP => {
+                        line.push_str(&format!("L{x:.2} {y:.1}"));
+                        area.push_str(&format!("L{x:.2} {y:.1}"));
+                    }
+                    _ => {
+                        if let Some((_, end)) = previous {
+                            area.push_str(&format!("L{end:.2} {HEIGHT}Z"));
+                        }
+                        line.push_str(&format!("M{x:.2} {y:.1}"));
+                        area.push_str(&format!("M{x:.2} {HEIGHT}L{x:.2} {y:.1}"));
+                    }
+                }
+                previous = Some((sample.at, x));
+            }
+            if let Some((_, end)) = previous {
+                area.push_str(&format!("L{end:.2} {HEIGHT}Z"));
+            }
+            (line, area)
+        })
+    });
+    // Where the pointer is, as a share of the width: the chart moves on below it.
+    let pointer = RwSignal::new(None::<f64>);
+    let track = move |event: leptos::ev::PointerEvent| {
+        let Some(element) = util::current_element(&event) else {
+            return;
+        };
+        let bounds = element.get_bounding_client_rect();
+        if bounds.width() > 0.0 {
+            let x = (f64::from(event.client_x()) - bounds.left()) / bounds.width();
+            pointer.set(Some(x.clamp(0.0, 1.0)));
+        }
+    };
+    let nearest = move || {
+        let age = (1.0 - pointer.get()?) * SPEED_WINDOW.as_secs_f64();
+        speeds.with(|speeds| {
+            let newest = speeds.back()?.at;
+            let distance = |sample: &SpeedSample| ((newest - sample.at).as_secs_f64() - age).abs();
+            speeds
                 .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    let y = if maximum > 0.0 {
-                        HEIGHT - 1.0 - value / maximum * (HEIGHT - 2.0)
-                    } else {
-                        HEIGHT - 1.0
-                    };
-                    format!("{:.1},{:.1}", index as f64 * step, y)
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                .map(|sample| (*sample, newest))
         })
     };
     view! {
-        <svg class=format!("sparkline {class}") viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true">
-            <polyline points=points fill="none" stroke="currentColor" stroke-width="1.5"
-                vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>
-        </svg>
+        <div class=format!("speed-chart {line}") role="img"
+            aria-label=move || format!("{label} over the last 5 minutes, peak {}", util::format_speed(peak.get()))
+            on:pointermove=track on:pointerdown=track
+            on:pointerleave=move |_| pointer.set(None) on:pointercancel=move |_| pointer.set(None)>
+            <svg class="speed-chart__plot" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                <path class="speed-chart__area" d=move || paths.with(|(_, area)| area.clone())/>
+                <path d=move || paths.with(|(line, _)| line.clone()) fill="none" stroke="currentColor" stroke-width="1.5"
+                    vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>
+            </svg>
+            {move || nearest().map(|(sample, newest)| {
+                let (x, y) = place(&sample, newest);
+                let (side, offset) = if x > 50.0 { ("right", 100.0 - x) } else { ("left", x) };
+                let time = util::local(sample.at).strftime("%H:%M:%S").to_string();
+                let when = match (newest - sample.at).as_secs() {
+                    0 => format!("{time} · now"),
+                    age @ 1..60 => format!("{time} · {age}s ago"),
+                    age => format!("{time} · {}m {}s ago", age / 60, age % 60),
+                };
+                view! {
+                    <span class="speed-chart__line" style:left=format!("{x}%")></span>
+                    <span class="speed-chart__dot" style:left=format!("{x}%") style:top=format!("{y}%")></span>
+                    <div class="chart__tooltip" style=format!("{side}: {offset}%") role="presentation">
+                        <div class="chart__tooltip-title tabular">{when}</div>
+                        <div class="chart__tooltip-row">
+                            <span class=format!("chart__swatch {}", series.class) aria-hidden="true"></span>
+                            <span class="grow">{label}</span>
+                            <span class="font-medium tabular">{util::format_speed(value(&sample))}</span>
+                        </div>
+                    </div>
+                }
+            })}
+        </div>
+        <div class="speed-chart__scale" aria-hidden="true">
+            <span>"5 min ago"</span>
+            <span class="tabular">{move || format!("Peak {}", util::format_speed(peak.get()))}</span>
+            <span>"Now"</span>
+        </div>
     }
 }

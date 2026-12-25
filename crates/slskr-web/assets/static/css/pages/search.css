@@ -13,17 +13,53 @@
 .series-download { color: hsl(var(--chart-download)); }
 .series-upload { color: hsl(var(--chart-upload)); }
 
-/* Live tiles: four across on wide screens, two per row on phones. */
-.dashboard .live-stats { grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); }
-@media (min-width: 1024px) { .dashboard .live-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-@media (max-width: 639px) { .dashboard .live-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* Live tiles: each direction's speed chart takes the width its narrow queue tile leaves; one
+ * direction per row until both fit. Phones: the charts over both queue tiles. */
+.dashboard .live-stats { grid-template-columns: minmax(0, 1fr) 9rem; }
+@media (min-width: 1024px) { .dashboard .live-stats { grid-template-columns: repeat(2, minmax(0, 1fr) 9rem); } }
+@media (max-width: 639px) {
+  .dashboard .live-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .live-stat:nth-child(odd) { grid-column: 1 / -1; }
+  .live-stat:nth-child(even) { order: 1; }
+}
+.live-stat:nth-child(even) { padding-inline: var(--space-3); }
 .live-stat .stat__value { margin-top: var(--space-1); }
-.sparkline {
-  display: block;
-  width: 100%;
-  height: 1.25rem;
+.speed-chart {
+  position: relative;
+  height: 3rem;
   margin-top: var(--space-2);
-  overflow: visible;
+  border-bottom: 1px solid hsl(var(--border));
+  cursor: crosshair;
+  touch-action: pan-y;
+}
+.speed-chart__plot { display: block; width: 100%; height: 100%; }
+.speed-chart__area { fill: currentColor; opacity: 0.12; }
+.speed-chart__line {
+  position: absolute;
+  inset-block: 0;
+  border-left: 1px solid hsl(var(--muted-foreground) / 0.6);
+  pointer-events: none;
+}
+.speed-chart__dot {
+  position: absolute;
+  width: 0.5rem;
+  height: 0.5rem;
+  border: 2px solid hsl(var(--card));
+  border-radius: var(--radius-full);
+  background: currentColor;
+  box-sizing: content-box;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+/* Above the chart, which it would cover. */
+.speed-chart > .chart__tooltip { top: auto; bottom: calc(100% + var(--space-1)); white-space: nowrap; }
+.speed-chart__scale {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+  font-size: 0.6875rem;
+  color: hsl(var(--muted-foreground));
 }
 
 

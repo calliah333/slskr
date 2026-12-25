@@ -2,7 +2,7 @@ mod charts;
 mod reports;
 pub(crate) use reports::ReportCache;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use jiff::{SignedDuration, Timestamp};
 use leptos::prelude::*;
@@ -22,7 +22,7 @@ use crate::{
     services::util,
     ui::{Alert, Badge, Card, PageHeader, TabItem, Tabs},
 };
-use charts::{ChartLegend, HistoryChart, Sparkline};
+use charts::{ChartLegend, HistoryChart, SpeedChart};
 
 /// The history ranges: label, days back (`None`: everything) and chart buckets.
 const PERIODS: [(&str, Option<i64>, usize); 7] = [
@@ -350,39 +350,11 @@ fn SummaryStats(summary: Slot<TransferSummaryReport>) -> impl IntoView {
     }
 }
 
-/// Samples of the live speed kept for the sparklines (one per metrics push, about 1s).
-const SPARK_SAMPLES: usize = 60;
-
-/// Live transfer tiles: speed with active files, and queued files, per direction, from the live
+/// Live transfer tiles: speed over the last minutes with active files, and queued files, per direction, from the live
 /// metrics the daemon pushes over the events socket.
 #[component]
 fn LiveStats() -> impl IntoView {
     let metrics = expect_context::<AppContext>().metrics;
-    let history = RwSignal::new(VecDeque::<(f64, f64)>::with_capacity(SPARK_SAMPLES));
-    Effect::new(move |_| {
-        let sample = metrics.with(|m| {
-            (
-                m.downloads.in_progress.total_speed,
-                m.uploads.in_progress.total_speed,
-            )
-        });
-        history.update(|history| {
-            if history.len() == SPARK_SAMPLES {
-                history.pop_front();
-            }
-            history.push_back(sample);
-        });
-    });
-    let spark = move |upload: bool| {
-        Signal::derive(move || {
-            history.with(|history| {
-                history
-                    .iter()
-                    .map(|(down, up)| if upload { *up } else { *down })
-                    .collect::<Vec<_>>()
-            })
-        })
-    };
     let tile = move |label: &'static str, value: fn(&CurrentMetrics) -> String, extra: AnyView| {
         view! {
             <div class="stat live-stat">
@@ -400,14 +372,14 @@ fn LiveStats() -> impl IntoView {
             {tile("Downloading", |m| util::format_speed(m.downloads.in_progress.total_speed),
                 view! {
                     {hint(|m| active(m.downloads.in_progress.files, m.downloads.in_progress.users))}
-                    <Sparkline values=spark(false) class="series-download"/>
+                    <SpeedChart direction=TransferDirection::Download/>
                 }.into_any())}
             {tile("Queued downloads", |m| util::group_digits(m.downloads.queued.files),
                 hint(|m| format!("{} · {}", pretty_bytes(m.downloads.queued.bytes), util::plural(m.downloads.queued.users, "user", "users"))))}
             {tile("Uploading", |m| util::format_speed(m.uploads.in_progress.total_speed),
                 view! {
                     {hint(|m| active(m.uploads.in_progress.files, m.uploads.in_progress.users))}
-                    <Sparkline values=spark(true) class="series-upload"/>
+                    <SpeedChart direction=TransferDirection::Upload/>
                 }.into_any())}
             {tile("Queued uploads", |m| util::group_digits(m.uploads.queued.files),
                 hint(|m| format!("{} · {}", pretty_bytes(m.uploads.queued.bytes), util::plural(m.uploads.queued.users, "user", "users"))))}
