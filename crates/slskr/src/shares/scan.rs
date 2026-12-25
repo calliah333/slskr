@@ -1,9 +1,8 @@
-//! Parse share specifications and build an index without following symlinks.
+//! Parse share specifications and build an index without following symlinks inside a share.
 
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
-    fs,
     path::{Component, Path, PathBuf},
     sync::{
         Mutex,
@@ -130,17 +129,21 @@ pub(super) fn scan_roots(
             };
             excludes.push(local);
         } else {
-            let metadata = fs::symlink_metadata(spec.local)
-                .with_context(|| format!("opening share root {}", spec.local.display()))?;
-            ensure!(
-                metadata.is_dir(),
-                "share root is not a real directory: {}",
-                spec.local.display()
-            );
+            // The configured folder may be a symlink; only links inside it are skipped.
             let root = spec
                 .local
                 .canonicalize()
                 .with_context(|| format!("resolving share root {}", spec.local.display()))?;
+            ensure!(
+                root.is_dir(),
+                "share root is not a directory: {}",
+                spec.local.display()
+            );
+            ensure!(
+                root.parent().is_some(),
+                "cannot share a filesystem root: {}",
+                spec.local.display()
+            );
             ensure!(
                 roots.insert(root.clone()),
                 "duplicate share directory: {}",
@@ -476,6 +479,8 @@ fn is_filtered(path: &Path, root: &Path, configured_root: &Path, filters: &Regex
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::shares::{Attribute, NamedAttribute};
 

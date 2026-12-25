@@ -648,5 +648,20 @@ async fn repeated_failed_logins_lock_out_the_address() {
         Err(LoginError::Limited(wait)) if wait <= LOGIN_FAILURE_WINDOW
     );
     // Other addresses are unaffected, and a success clears the count.
-    assert!(auth.login("admin", "hunter2", local()).await.is_ok());
+    for _ in 0..=LOGIN_MAX_FAILURES {
+        assert!(auth.login("admin", "hunter2", local()).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn sign_ins_sent_at_once_share_the_limit() {
+    let auth = auth();
+    let attacker: IpAddr = "192.0.2.9".parse().unwrap();
+    let guesses = (0..50).map(|_| auth.login("admin", "guess", attacker));
+    let checked = futures::future::join_all(guesses)
+        .await
+        .into_iter()
+        .filter(|result| matches!(result, Err(LoginError::Unauthorized)))
+        .count();
+    assert_eq!(checked, LOGIN_MAX_FAILURES as usize);
 }

@@ -729,6 +729,12 @@ impl Auth {
             return Err(LoginError::Misconfigured);
         }
 
+        // Counted before the check and forgotten after a success, so that attempts sent at
+        // once cannot all pass the limit.
+        self.inner
+            .login_failures
+            .fail(remote, Instant::now())
+            .map_err(LoginError::Limited)?;
         let (generation, matches) = {
             let _permit = self
                 .inner
@@ -746,9 +752,6 @@ impl Auth {
             .map_err(|e| anyhow::anyhow!("checking credentials: {e}"))?
         };
         if !matches {
-            if let Err(wait) = self.inner.login_failures.fail(remote, Instant::now()) {
-                return Err(LoginError::Limited(wait));
-            }
             warn!(%remote, "failed web sign-in");
             tokio::time::sleep(LOGIN_FAILURE_DELAY).await;
             return Err(LoginError::Unauthorized);

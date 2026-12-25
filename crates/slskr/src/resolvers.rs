@@ -211,6 +211,7 @@ impl Resolvers for AppResolvers {
             if blocked(&app, &username, endpoint) {
                 return Err(Error::DownloadEnqueue("File not shared.".into()));
             }
+            app.services.users.learn_group(&username).await;
             let transfers = app.services.transfers.clone();
             tokio::task::spawn_blocking(move || {
                 transfers.enqueue_upload(&username, endpoint, &filename)

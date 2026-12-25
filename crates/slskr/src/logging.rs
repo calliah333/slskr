@@ -174,11 +174,15 @@ fn utc_today() -> Date {
     Offset::UTC.to_datetime(Timestamp::now()).date()
 }
 
+fn day_file(day: Date) -> String {
+    format!("slskr-{}.log", day.strftime("%Y%m%d"))
+}
+
 fn open_day(dir: &std::path::Path, day: Date) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join(format!("slskr-{}.log", day.strftime("%Y%m%d"))))
+        .open(dir.join(day_file(day)))
 }
 
 impl<'a> MakeWriter<'a> for FileWriter {
@@ -254,10 +258,12 @@ fn prune_files(dir: &std::path::Path, max_age: std::time::Duration) {
         return;
     };
     let now = std::time::SystemTime::now();
+    let today = day_file(utc_today());
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !(name.starts_with("slskr-") && name.ends_with(".log")) {
+        // Today's file is still open: later lines would go to a deleted file.
+        if !(name.starts_with("slskr-") && name.ends_with(".log")) || name == today {
             continue;
         }
         let expired = entry.metadata().is_ok_and(|metadata| {
@@ -393,10 +399,25 @@ mod tests {
         let yesterday = utc_today().yesterday().unwrap();
         writer.current.locked().day = yesterday;
         writer.make_writer().write_all(b"today\n").unwrap();
-        let today = dir
-            .path()
-            .join(format!("slskr-{}.log", utc_today().strftime("%Y%m%d")));
+        let today = dir.path().join(day_file(utc_today()));
         assert_eq!(std::fs::read_to_string(today).unwrap(), "today\n");
         assert_eq!(writer.current.locked().day, utc_today());
+    }
+
+    #[test]
+    fn retention_keeps_the_file_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = std::time::Duration::from_hours(1);
+        let day = utc_today();
+        for day in [day, day.yesterday().unwrap()] {
+            open_day(dir.path(), day)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - 2 * hour)
+                .unwrap();
+        }
+        prune_files(dir.path(), hour);
+        let left = std::fs::read_dir(dir.path()).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(left, [day_file(day).as_str()]);
     }
 }

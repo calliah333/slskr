@@ -18,7 +18,10 @@ use slskr_types::config::Config;
 use slskr_types::users::{
     BrowseResponse, BrowseStatus, Directory, Endpoint, Info, Statistics, Status, UserPresence,
 };
-use tokio::{sync::broadcast, time::Instant};
+use tokio::{
+    sync::{OnceCell, broadcast},
+    time::Instant,
+};
 
 use crate::{
     app::{AppState, Core},
@@ -32,12 +35,16 @@ static LEECHERS_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| "leechers".into());
 static BLACKLISTED_GROUP: LazyLock<Arc<str>> = LazyLock::new(|| "blacklisted".into());
 const BROWSE_RETENTION: Duration = Duration::from_secs(5);
 const INFO_RETENTION: Duration = Duration::from_secs(60);
+/// How long a peer's first queue request waits for the server to say what they share.
+const STATISTICS_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Cache {
     session: u64,
     next_browse: u64,
     statistics: HashMap<String, Statistics>,
+    /// Uploading users whose statistics were asked for in this session.
+    asked: HashMap<String, Arc<OnceCell<()>>>,
     status: HashMap<String, Status>,
     privileged: HashSet<String>,
     info: HashMap<String, (Instant, Arc<Info>)>,
@@ -48,6 +55,7 @@ impl Cache {
     fn reset_session(&mut self) {
         self.session = self.session.wrapping_add(1);
         self.statistics.clear();
+        self.asked.clear();
         self.status.clear();
         self.privileged.clear();
         self.info.clear();
@@ -269,6 +277,30 @@ impl UserService {
         } else {
             DEFAULT_GROUP.clone()
         }
+    }
+
+    /// Learns what `username` shares, which decides between the default and the leechers
+    /// group. Asks the server once per user and session; without an answer they stay in
+    /// the default group.
+    pub async fn learn_group(&self, username: &str) {
+        if !Arc::ptr_eq(&self.group(username), &DEFAULT_GROUP) {
+            return;
+        }
+        let asked = {
+            let mut cache = self.cache.writing();
+            if cache.statistics.contains_key(username) {
+                return;
+            }
+            cache.asked.entry(username.into()).or_default().clone()
+        };
+        asked
+            .get_or_init(|| async {
+                let answer = tokio::time::timeout(STATISTICS_WAIT, self.statistics(username));
+                if !matches!(answer.await, Ok(Ok(_))) {
+                    tracing::debug!(username, "no statistics for an uploading user");
+                }
+            })
+            .await;
     }
 
     pub fn is_blacklisted(&self, username: &str, ip: Option<IpAddr>) -> bool {
@@ -651,6 +683,68 @@ mod tests {
         assert!(policy.is_blacklisted("someone", Some("10.1.2.3".parse().unwrap())));
         assert!(!policy.is_blacklisted("someone", Some("11.1.2.3".parse().unwrap())));
         assert_eq!(policy.members.get("pal").map(|g| &**g), Some("a_friends"));
+    }
+
+    #[tokio::test]
+    async fn an_uploading_user_who_shares_nothing_is_a_leecher() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn read(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+            let mut body = vec![0; stream.read_u32_le().await.unwrap() as usize];
+            stream.read_exact(&mut body).await.unwrap();
+            body
+        }
+        async fn write(stream: &mut tokio::net::TcpStream, body: &[u8]) {
+            stream.write_u32_le(body.len() as u32).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        }
+        const LOGIN: u32 = 1;
+        const USER_STATISTICS: u32 = 36;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = format!(
+            "[soulseek]\nconnect = false\nlisten_address = \"127.0.0.1\"\nlisten_port = {}",
+            free.local_addr().unwrap().port()
+        );
+        drop(free);
+        let app = crate::bootstrap::test_app(dir.path(), &config, &[])
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap().0;
+            loop {
+                let body = read(&mut stream).await;
+                let code = u32::from_le_bytes(body[..4].try_into().unwrap());
+                let mut reply = code.to_le_bytes().to_vec();
+                match code {
+                    // Success, an empty greeting, address and hash, no supporter.
+                    LOGIN => reply.extend([1, 0, 0, 0, 0, 1, 0, 0, 127, 0, 0, 0, 0, 0]),
+                    USER_STATISTICS => {
+                        asked.send(()).unwrap();
+                        reply.extend(&body[4..]);
+                        // Speed, uploads, files and directories.
+                        reply.extend([0; 20]);
+                    }
+                    _ => continue,
+                }
+                write(&mut stream, &reply).await;
+            }
+        });
+        let client = &app.core.client;
+        client
+            .connect("127.0.0.1", port, "user", "password")
+            .await
+            .unwrap();
+        let users = &app.services.users;
+        assert_eq!(&*users.group("peer"), "default");
+        tokio::join!(users.learn_group("peer"), users.learn_group("peer"));
+        users.learn_group("peer").await;
+        assert_eq!(&*users.group("peer"), "leechers");
+        asks.recv().await.unwrap();
+        assert!(asks.try_recv().is_err(), "asked once");
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::db::Database;
 /// in the report rollups.
 pub(super) const PURGE_AFTER: Duration = Duration::from_hours(30 * 24);
 /// Most rows one [`purge`] deletes (about 40 ms warm on the live database).
-const PURGE_BATCH: i64 = 2000;
+const PURGE_BATCH: i64 = if cfg!(test) { 3 } else { 2000 };
 
 pub(crate) const MIGRATIONS: &[&str] = &[
     r#"
@@ -230,10 +230,13 @@ macro_rules! select {
 }
 
 /// The text filter tested on one row of `transfer_details`, as the filter is defined.
-macro_rules! text_test {
-    () => {
+/// SQLite's own functions are faster, but ignore case in ASCII only.
+fn text_test(query: &str) -> &'static str {
+    if query.is_ascii() {
         "(instr(lower(username), :query) > 0 OR instr(lower(filename), :query) > 0)"
-    };
+    } else {
+        "(contains_ignoring_case(username, :query) OR contains_ignoring_case(filename, :query))"
+    }
 }
 
 /// Which transfers a list returns: every active one, and the completed ones `completed`
@@ -254,7 +257,7 @@ pub(crate) struct ListFilter {
 }
 
 /// The rows the text filter matches: those of the files whose path, or of the users whose
-/// name, contains the text (`instr(lower(..))`, as the filter always matched). Found
+/// name, contains the text (see [`text_test`]). Found
 /// through the interned paths and the per-user counts, not by testing every listed row
 /// (`migrations/list_matches.sql`).
 struct Matches {
@@ -288,23 +291,37 @@ impl Matches {
     ) -> rusqlite::Result<Self> {
         // `LIKE` ignores ASCII case, as `lower` does, so it matches the lower-case text
         // like `instr(lower(..))` once its wildcards are escaped, and twice as fast.
-        let pattern = format!(
-            "%{}%",
-            query
+        let (pattern, test): (_, fn(&str) -> String) = if query.is_ascii() {
+            let escaped = query
                 .replace('!', "!!")
                 .replace('%', "!%")
-                .replace('_', "!_")
-        );
+                .replace('_', "!_");
+            (format!("%{escaped}%"), |text| {
+                format!("{text} LIKE ?3 ESCAPE '!'")
+            })
+        } else {
+            (query.to_owned(), |text| {
+                format!("contains_ignoring_case({text}, ?3)")
+            })
+        };
         let params = params![direction_name(direction), include_removed, pattern];
         // A folder path ends with its separator, so text without one matches a path when
         // it matches the folder or the file name: no need to join each path together.
         let matched_files = if query.contains(['/', '\\']) {
-            "SELECT f.file_id FROM transfer_files f JOIN transfer_directories d USING (directory_id)
-             WHERE d.path || f.name LIKE ?3 ESCAPE '!'"
+            format!(
+                "SELECT f.file_id FROM transfer_files f
+                 JOIN transfer_directories d USING (directory_id)
+                 WHERE {}",
+                test("(d.path || f.name)")
+            )
         } else {
-            "SELECT file_id FROM transfer_files WHERE name LIKE ?3 ESCAPE '!'
-             UNION ALL SELECT file_id FROM transfer_files WHERE directory_id IN (
-                 SELECT directory_id FROM transfer_directories WHERE path LIKE ?3 ESCAPE '!')"
+            format!(
+                "SELECT file_id FROM transfer_files WHERE {}
+                 UNION ALL SELECT file_id FROM transfer_files WHERE directory_id IN (
+                     SELECT directory_id FROM transfer_directories WHERE {})",
+                test("name"),
+                test("path")
+            )
         };
         let (mut files, mut file_rows) = (Vec::new(), 0);
         let mut found = db.prepare_cached(&format!(
@@ -318,11 +335,12 @@ impl Matches {
             file_rows += row.get::<_, u64>(1)?;
         }
         let (mut users, mut user_rows) = (Vec::new(), 0);
-        let mut found = db.prepare_cached(
+        let mut found = db.prepare_cached(&format!(
             "SELECT username, SUM(files) FROM transfer_user_counts
-             WHERE direction = ?1 AND (?2 OR removed = 0) AND username LIKE ?3 ESCAPE '!'
+             WHERE direction = ?1 AND (?2 OR removed = 0) AND {}
              GROUP BY username",
-        )?;
+            test("username")
+        ))?;
         let mut rows = found.query(params)?;
         while let Some(row) = rows.next()? {
             users.push(Value::Text(row.get(0)?));
@@ -403,10 +421,11 @@ impl ListFilter {
             params.push((":after", Value::Integer(after)));
         }
         if let Some(query) = &self.query {
-            sql.push_str(match plan {
+            let test = match plan {
                 Plan::Test { .. } => {
                     params.push((":query", Value::Text(query.clone())));
-                    concat!(" AND ", text_test!())
+                    sql.push_str(" AND ");
+                    text_test(query)
                 }
                 Plan::Lookup => {
                     " AND seq IN (SELECT rowid FROM transfers WHERE file_id IN rarray(:files)
@@ -415,7 +434,8 @@ impl ListFilter {
                 // `+` keeps SQLite from looking up every match by index: here there are
                 // too many, and the list's own order finds a page sooner.
                 Plan::Scan => " AND (+file_id IN rarray(:files) OR +username IN rarray(:users))",
-            });
+            };
+            sql.push_str(test);
         }
         (sql, params)
     }
@@ -460,7 +480,7 @@ impl ListFilter {
                              (SELECT * FROM ({columns}{plain} AND {completed} \
                              ORDER BY ended_at DESC, seq DESC LIMIT :window) \
                              WHERE {} LIMIT :limit OFFSET :offset)",
-                            text_test!()
+                            text_test(self.query.as_deref().unwrap_or_default())
                         )
                     }
                     _ => format!(
@@ -1128,19 +1148,21 @@ pub(super) async fn purge(db: &Database) -> anyhow::Result<usize> {
     let cutoff = Timestamp::now() - PURGE_AFTER;
     db.call(move |db| {
         let tx = db.transaction()?;
-        tx.prepare_cached("UPDATE transfers SET removed = 2 WHERE removed AND ended_at < ?1")?
-            .execute([timestamp(cutoff)])?;
-        // `removed AND ended_at < ?1` keeps both statements to a range of
-        // `ix_transfers_removed` (the planner does not infer `removed` from `removed = 2`);
-        // without the bound, every minute reads every removed row. At most
-        // `PURGE_BATCH` rows go per call, so a large clear-out ages out over a few
-        // minutes instead of holding the writer for seconds; the rest stay marked.
+        // Both statements take the same rows, the oldest in `ix_transfers_removed`. At
+        // most `PURGE_BATCH` go per call, so a large clear-out ages out over a few minutes
+        // instead of holding the writer for seconds.
+        macro_rules! batch {
+            () => {
+                "WHERE rowid IN (SELECT rowid FROM transfers
+                 WHERE removed AND ended_at < ?1 ORDER BY ended_at, rowid LIMIT ?2)"
+            };
+        }
+        let batch = params![timestamp(cutoff), PURGE_BATCH];
+        tx.prepare_cached(concat!("UPDATE transfers SET removed = 2 ", batch!()))?
+            .execute(batch)?;
         let deleted = tx
-            .prepare_cached(
-                "DELETE FROM transfers WHERE rowid IN (SELECT rowid FROM transfers
-                WHERE removed AND ended_at < ?1 AND removed = 2 LIMIT ?2)",
-            )?
-            .execute(params![timestamp(cutoff), PURGE_BATCH])?;
+            .prepare_cached(concat!("DELETE FROM transfers ", batch!()))?
+            .execute(batch)?;
         tx.commit()?;
         Ok(deleted)
     })
@@ -1174,7 +1196,7 @@ mod tests {
             ..filter.clone()
         };
         let (base, mut params) = unfiltered.base(direction, Plan::Scan);
-        let base = format!("{base} AND {}", text_test!());
+        let base = format!("{base} AND {}", text_test(&query));
         params.push((":query", Value::Text(query)));
         let ListFilter {
             recent_completed: limit,
@@ -1217,7 +1239,7 @@ mod tests {
         for i in 0..400_u64 {
             let user = format!(
                 "{}user{}",
-                ["Ann", "bob", "Cé_", "dan%"][i as usize % 4],
+                ["Ann", "bob", "CÉ_", "dan%"][i as usize % 4],
                 i % 37
             );
             // Some outside `music`, and some artists in `Band` folders: queries that
@@ -1225,7 +1247,11 @@ mod tests {
             let file = format!(
                 "{}\\{} {}\\Album_{}\\{:02} Track.flac",
                 if i % 10 == 0 { "other" } else { "music" },
-                if i % 7 < 3 { "Band" } else { "Artist" },
+                match i % 7 {
+                    0..3 => "Band",
+                    3 => "Кино",
+                    _ => "Artist",
+                },
                 i % 7,
                 i % 13,
                 i % 41
@@ -1257,6 +1283,8 @@ mod tests {
             "_",
             "%",
             "é",
+            "кино",
+            "кино 3\\album",
             "flac",
             "!",
         ];
@@ -2001,6 +2029,34 @@ mod tests {
         assert_eq!(kept.filename, "music\\old-listed");
         assert_eq!(kept.error.as_deref(), Some("refused by <address>"));
         assert_eq!(purge(&db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn purge_marks_only_the_rows_it_deletes() {
+        let db = Database::open(Path::new(":memory:"), MIGRATIONS).unwrap();
+        let mut rows: Vec<_> = (0..5)
+            .map(|i| upload("peer", &format!("music\\{i}"), 10))
+            .collect();
+        insert(&db, rows.clone()).await.unwrap();
+        for row in &mut rows {
+            row.state = TransferState::Succeeded;
+            row.ended_at = Some(Timestamp::now() - jiff::SignedDuration::from_hours(24 * 40));
+            row.removed = true;
+        }
+        save(&db, rows).await.unwrap();
+        assert_eq!(purge(&db).await.unwrap(), 3);
+        let marked: i64 = db
+            .call(|db| {
+                db.query_row(
+                    "SELECT COUNT(*) FROM transfers WHERE removed = 2",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(marked, 0);
+        assert_eq!(purge(&db).await.unwrap(), 2);
     }
 
     /// The index in [`MIGRATIONS`] of a migration.

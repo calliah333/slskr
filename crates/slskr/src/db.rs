@@ -132,6 +132,7 @@ impl Database {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         tune(&connection, READER_CACHE_KIB)?;
+        functions(&connection)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 connection: Arc::new(Mutex::new(Slot {
@@ -220,8 +221,9 @@ fn tune(connection: &Connection, cache_kib: i64) -> rusqlite::Result<()> {
     connection.pragma_update(None, "analysis_limit", ANALYSIS_LIMIT)
 }
 
-/// SQL functions that migrations use: `mask_addresses(text)` (see
-/// [`crate::transfers::mask_addresses`]).
+/// SQL functions of the migrations and queries: `mask_addresses(text)` (see
+/// [`crate::transfers::mask_addresses`]) and `contains_ignoring_case(text, lowered)`, for
+/// text outside ASCII, whose case SQLite does not know.
 fn functions(connection: &Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
     connection.create_scalar_function(
@@ -232,6 +234,17 @@ fn functions(connection: &Connection) -> rusqlite::Result<()> {
             Ok(context
                 .get::<Option<String>>(0)?
                 .map(|text| crate::transfers::mask_addresses(&text).into_owned()))
+        },
+    )?;
+    connection.create_scalar_function(
+        "contains_ignoring_case",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let (text, lowered) = (context.get_raw(0).as_str()?, context.get_raw(1).as_str()?);
+            // Most names are ASCII, and cannot contain what is not.
+            let possible = lowered.is_ascii() || !text.is_ascii();
+            Ok(possible && text.to_lowercase().contains(lowered))
         },
     )
 }

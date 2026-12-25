@@ -77,6 +77,28 @@ fn folder_layout(root: &str, filename: &str) -> PathBuf {
     path
 }
 
+/// Bytes in a file name on Linux; other systems count fewer units for the same name.
+const NAME_MAX: usize = 255;
+/// Longer than this, what follows the last dot is not worth keeping as an extension.
+const EXTENSION_MAX: usize = 32;
+
+/// `name` with `suffix` before its extension, the rest cut so that it all fits [`NAME_MAX`].
+fn fit(name: &str, suffix: &str) -> String {
+    let path = Path::new(name);
+    let extension = path.extension().and_then(|s| s.to_str());
+    let split = extension.map_or(name.len(), |extension| name.len() - extension.len() - 1);
+    let fits = name.len() + suffix.len() <= NAME_MAX;
+    let split = if fits || name.len() - split <= EXTENSION_MAX {
+        split
+    } else {
+        name.len()
+    };
+    let (stem, extension) = name.split_at(split);
+    let room = NAME_MAX - suffix.len() - extension.len();
+    let stem = &stem[..stem.floor_char_boundary(room)];
+    format!("{stem}{suffix}{extension}")
+}
+
 fn sanitize(value: &str) -> String {
     let mut result: String = value
         .chars()
@@ -88,6 +110,7 @@ fn sanitize(value: &str) -> String {
             }
         })
         .collect();
+    result = fit(&result, "");
     #[cfg(windows)]
     {
         result.truncate(result.trim_end_matches(['.', ' ']).len());
@@ -364,21 +387,11 @@ impl Partial {
                     staged = Some(Staged::copy(&mut file, &destination, mode)?);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !overwrite => {
-                    let name = Path::new(&self.filename);
-                    let stem = name
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&self.filename);
                     last_tick = (last_tick + 1).max(
                         i128::from(Timestamp::now().as_microsecond()) * 10
                             + 621_355_968_000_000_000,
                     );
-                    let mut renamed = format!("{stem}_{last_tick}");
-                    if let Some(extension) = name.extension().and_then(|s| s.to_str()) {
-                        renamed.push('.');
-                        renamed.push_str(extension);
-                    }
-                    candidate.set_file_name(renamed);
+                    candidate.set_file_name(fit(&self.filename, &format!("_{last_tick}")));
                 }
                 Err(error) => return Err(error),
             }
@@ -661,6 +674,31 @@ mod tests {
         );
         t.root = Some(root.into());
         t
+    }
+
+    #[test]
+    fn long_names_are_cut_to_what_a_file_system_takes() {
+        assert_eq!(fit("a.b.flac", "_1"), "a.b_1.flac");
+        assert_eq!(fit(".hidden", "_1"), ".hidden_1");
+        assert_eq!(fit(&format!("a.{}", "x".repeat(300)), "").len(), 255);
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = "漢".repeat(100);
+        let remote = format!("{folder}\\{}.flac", "漢".repeat(90));
+        let save = || {
+            let partial = Partial::new(temp.path().join("partial"), "peer", &remote, 3);
+            partial.open(0).unwrap().write_all(b"abc").unwrap();
+            let folder = sanitized_path(&folder);
+            partial
+                .finish(&temp.path().join("done"), &folder, 3, false, None)
+                .unwrap()
+        };
+        let (first, second) = (save(), save());
+        assert_ne!(first, second);
+        for path in [first, second] {
+            assert_eq!(path.extension().unwrap(), "flac");
+            assert_eq!(fs::read(path).unwrap(), b"abc");
+        }
     }
 
     #[test]

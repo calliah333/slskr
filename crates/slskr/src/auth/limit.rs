@@ -33,26 +33,16 @@ impl FailureLimiter {
 
     /// How long `ip` must wait before trying again, or `None` when it may try now.
     pub fn limited(&self, ip: IpAddr, now: Instant) -> Option<Duration> {
-        let key = bucket(ip);
-        let mut failures = self.failures.locked();
-        let elapsed = now.saturating_duration_since(failures.get(&key)?.since);
-        if elapsed >= self.window {
-            failures.remove(&key);
-            return None;
-        }
-        (failures[&key].count >= self.max).then(|| self.window - elapsed)
+        self.wait(&mut self.failures.locked(), bucket(ip), now)
     }
 
-    /// Counts a failure against `ip`. Refuses (with the wait) a new address while the table
-    /// is full of recent failures, so spraying addresses cannot evict an attacker's count.
+    /// Counts a failure against `ip`, or refuses (with the wait) an address that is
+    /// [limited](Self::limited).
     pub fn fail(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
         let key = bucket(ip);
         let mut failures = self.failures.locked();
-        if !failures.contains_key(&key) && failures.len() >= self.tracked {
-            failures.retain(|_, f| now.saturating_duration_since(f.since) < self.window);
-            if failures.len() >= self.tracked {
-                return Err(self.window);
-            }
+        if let Some(wait) = self.wait(&mut failures, key, now) {
+            return Err(wait);
         }
         failures
             .entry(key)
@@ -62,6 +52,27 @@ impl FailureLimiter {
             })
             .count += 1;
         Ok(())
+    }
+
+    /// Besides addresses at `max`, a new address waits while the table is full of recent
+    /// failures, so spraying addresses can neither evict a count nor guess for free.
+    fn wait(
+        &self,
+        failures: &mut HashMap<IpAddr, Failures>,
+        key: IpAddr,
+        now: Instant,
+    ) -> Option<Duration> {
+        let elapsed = |f: &Failures| now.saturating_duration_since(f.since);
+        if let Some(entry) = failures.get(&key) {
+            if elapsed(entry) < self.window {
+                return (entry.count >= self.max).then(|| self.window - elapsed(entry));
+            }
+            failures.remove(&key);
+        }
+        if failures.len() >= self.tracked {
+            failures.retain(|_, f| elapsed(f) < self.window);
+        }
+        (failures.len() >= self.tracked).then_some(self.window)
     }
 
     /// Forgets the failures of `ip` (after a success).
@@ -129,6 +140,8 @@ mod tests {
         let now = Instant::now();
         limiter.fail("192.0.2.1".parse().unwrap(), now).unwrap();
         let other = "192.0.2.2".parse().unwrap();
+        // Refused before a guess is checked, not only once it failed.
+        assert_eq!(limiter.limited(other, now), Some(Duration::from_secs(60)));
         assert_eq!(limiter.fail(other, now), Err(Duration::from_secs(60)));
         assert!(limiter.fail(other, now + Duration::from_secs(60)).is_ok());
     }

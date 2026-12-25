@@ -145,7 +145,7 @@ only after the file leaves the queue. One megabyte is 1,000,000 bytes.
 
 | Key | Default | Environment | Restart | Description |
 | --- | --- | --- | --- | --- |
-| `shares.directories` | `[]` | `SLSKR_SHARES_DIRECTORIES` | | Shared directories. `[Alias]/path` sets the name peers see (default: the last path component); `!/path` excludes a subtree of another share. |
+| `shares.directories` | `[]` | `SLSKR_SHARES_DIRECTORIES` | | Shared directories. `[Alias]/path` sets the name peers see (default: the last path component); `!/path` excludes a subtree of another share. The directory may be a symlink; symlinks inside it are skipped. |
 | `shares.exclude` | `[]` | `SLSKR_SHARES_EXCLUDE` | | Case-insensitive regexes on full local paths; matches are skipped. |
 | `shares.rescan_interval` | `""` | `SLSKR_SHARES_RESCAN_INTERVAL` | | Rescan when the last scan is older than this, and a few seconds after shared files change; `""` scans only on startup (when no cached scan matches) or on request. |
 
@@ -165,7 +165,9 @@ reported in search results and user information. A paused file keeps its
 estimated place in the full queue. A user paused after repeated failures sees no
 free slot until the pause ends. Group speed limits apply across the group's uploads
 and take effect on running transfers when changed.
-Users in no group are in `default`; users sharing too little are in `leechers`. Any other
+Users in no group are in `default`; users sharing too little are in `leechers`. The server
+is asked what a user shares when they first queue a file; without an answer they stay in
+`default`. Any other
 `[groups.<name>]` is user-defined. `groups.default.*` and `groups.leechers.*` can be set
 from the environment (`SLSKR_GROUPS_DEFAULT_PRIORITY`, `SLSKR_GROUPS_LEECHERS_SLOTS`);
 user-defined groups only in the UI or the file.

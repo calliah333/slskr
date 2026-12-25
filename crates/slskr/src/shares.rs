@@ -99,11 +99,10 @@ impl ShareContents {
             "file is not shared"
         );
 
-        // The recorded root is canonical. Reject a replaced root or a symlink
-        // introduced after the scan, even if it happens to target another share.
+        // The recorded root is canonical. Reject a replaced root or a symlink introduced or
+        // retargeted after the scan, even if it happens to target another share.
         ensure!(
-            fs::symlink_metadata(&self.configured_root)?.is_dir()
-                && self.configured_root.canonicalize()? == self.root,
+            self.configured_root.canonicalize()? == self.root,
             "share root has changed"
         );
         let mut candidate = self.root.clone();
@@ -1273,6 +1272,39 @@ mod tests {
                 times[0].as_secs_f64() / times[1].as_secs_f64()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_share_can_be_a_symlink_until_it_points_elsewhere() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let (real, other) = (temp.path().join("real"), temp.path().join("other"));
+        for dir in [&real, &other] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("track.flac"), b"shared").unwrap();
+        }
+        let link = temp.path().join("link");
+        let scan = || {
+            scan::scan_roots(
+                ScanOptions::shared(vec![format!("[music]{}", link.display())]),
+                None,
+                &CancellationToken::new(),
+                |_| {},
+            )
+        };
+        symlink(&real, &link).unwrap();
+        let snapshot = scan().unwrap();
+        let resolve =
+            || snapshot.shares["music"].resolve("music\\track.flac", "music", "track.flac");
+        let (path, _) = resolve().unwrap();
+        assert_eq!(path, real.canonicalize().unwrap().join("track.flac"));
+        fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        assert!(resolve().is_err());
+        fs::remove_file(&link).unwrap();
+        symlink("/", &link).unwrap();
+        assert!(scan().is_err());
     }
 
     #[cfg(unix)]
