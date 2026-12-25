@@ -21,11 +21,27 @@ done
 step() { printf '\n== %s\n' "$*"; "$@"; }
 
 step cargo fmt --all --check
-step cargo clippy --locked --all-targets -- -D warnings
-step cargo clippy --locked -p slskr-web --target wasm32-unknown-unknown -- -D warnings
+
+# The wasm check shares nothing with the native build, so it runs beside it, in its own
+# target directory because cargo locks one per build. Its output follows the tests.
+wasm_log=$(mktemp)
+CARGO_TARGET_DIR=target/wasm-check cargo clippy --locked -p slskr-web \
+  --target wasm32-unknown-unknown -- -D warnings >"$wasm_log" 2>&1 &
+wasm=$!
+trap 'kill "$wasm" 2>/dev/null || true; rm -f "$wasm_log"' EXIT
+
+# clippy-driver is rustc plus the lints, so the test build is also the clippy run; a
+# separate `cargo clippy` would compile every dependency a second time.
 # soulseek (incl. the two-peer interop suite), slskr (http_smoke, web, documented routes),
 # slskr-types (API.md tables) and repo-checks (UI, boundaries, docs, tracked files).
+export RUSTC_WORKSPACE_WRAPPER=clippy-driver CARGO_BUILD_WARNINGS=deny
 step cargo test --locked
+unset RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_WARNINGS
+
+printf '\n== cargo clippy -p slskr-web (wasm32)\n'
+wait "$wasm" || { cat "$wasm_log"; exit 1; }
+tail -n 1 "$wasm_log"
+
 $ui && (cd crates/slskr-web && NO_COLOR=true step trunk build --frozen)
 $nix && step nix build .#slskr
 echo ok

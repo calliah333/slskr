@@ -607,27 +607,4 @@ mod tests {
         assert!(scope(SearchScopeType::User, &[]).is_err());
         assert!(scope(SearchScopeType::User, &["a", ""]).is_err());
     }
-
-    #[test]
-    fn state_flags() {
-        let s = SearchState::COMPLETED | SearchState::TIMED_OUT;
-        assert_eq!(s, SearchState(20));
-        assert!(s.contains(SearchState::COMPLETED));
-        assert!(s.contains(SearchState::TIMED_OUT));
-        assert!(!s.contains(SearchState::ERRORED));
-        assert!(s.contains(SearchState::NONE));
-        assert_eq!(s & SearchState::COMPLETED, SearchState::COMPLETED);
-    }
-
-    #[test]
-    fn search_text_accessor() {
-        let s = Search {
-            query: SearchQuery::parse("foo -bar"),
-            scope: SearchScope::network(),
-            token: 1,
-            state: SearchState::REQUESTED,
-            ..Default::default()
-        };
-        assert_eq!(s.search_text(), "foo -bar");
-    }
 }

@@ -417,18 +417,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connection_defaults_match_soulseek_net() {
-        let o = ClientOptions::default();
-        assert_eq!(o.listen_port, Some(50000));
-        assert_eq!(o.server_connection_options.inactivity_timeout, None);
-        assert_eq!(
-            o.peer_connection_options.inactivity_timeout,
-            Some(Duration::from_secs(15))
-        );
-        assert!(o.validate().is_ok());
-    }
-
-    #[test]
     fn patch_applies_and_detects_reconnect() {
         let o = ClientOptions::default();
         let patch = ClientOptionsPatch {

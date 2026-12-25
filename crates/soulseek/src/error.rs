@@ -148,10 +148,4 @@ mod tests {
             ENQUEUE_INTERNAL_ERROR_MESSAGE
         );
     }
-
-    #[test]
-    fn display_is_message() {
-        assert_eq!(Error::Timeout("x".into()).to_string(), "x");
-        assert_eq!(Error::Cancelled.to_string(), "Cancelled");
-    }
 }

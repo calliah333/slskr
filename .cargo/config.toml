@@ -1,0 +1,4 @@
+# Leptos type-erases every component's view. Without it each page is one deeply nested
+# generic type: the release UI takes about five times as long to compile and is larger.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "erase_components"]

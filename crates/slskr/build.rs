@@ -11,6 +11,7 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
+    thread,
 };
 
 #[allow(dead_code)]
@@ -60,18 +61,25 @@ fn main() {
     fs::create_dir_all(&variants).expect("create variants directory");
     let mut code =
         format!("pub const BUILT: bool = {built};\npub static FILES: &[Embedded] = &[\n");
-    for (index, (path, source)) in files.iter().enumerate() {
-        let bytes = fs::read(source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+    // Compression dominates, and one file (the WebAssembly) dominates that.
+    let embedded: Vec<_> = thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(index, (path, source))| {
+                let variants = &variants;
+                scope.spawn(move || embed(variants, index, path, source, built))
+            })
+            .collect();
+        let join = |worker: thread::ScopedJoinHandle<_>| worker.join().expect("embed a file");
+        workers.into_iter().map(join).collect()
+    });
+    for ((path, source), (etag, br, gzip)) in files.iter().zip(embedded) {
         let content_type = meta::content_type(path);
-        // index.html is rewritten for `web.url_base` at startup, so precompressing it is
-        // pointless; it is small anyway.
-        let compress = built && path != "index.html" && meta::is_compressible(content_type);
-        let (br, gzip) = compressed_variants(&variants, index, &bytes, compress);
         writeln!(
             code,
             "    Embedded {{ path: {path:?}, content_type: {content_type:?}, etag: {etag:?}, \
              immutable: {immutable}, raw: include_bytes!({raw:?}), br: {br}, gzip: {gzip} }},",
-            etag = meta::etag(&bytes),
             immutable = meta::is_hashed(path),
             raw = path_str(source),
             br = include(br.as_deref()),
@@ -81,6 +89,22 @@ fn main() {
     }
     code.push_str("];\n");
     fs::write(out_dir.join("web_ui.rs"), code).expect("write web_ui.rs");
+}
+
+/// The ETag of a file and its compressed variants.
+fn embed(
+    variants: &Path,
+    index: usize,
+    path: &str,
+    source: &Path,
+    built: bool,
+) -> (String, Option<PathBuf>, Option<PathBuf>) {
+    let bytes = fs::read(source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+    // index.html is rewritten for `web.url_base` at startup, so precompressing it is
+    // pointless; it is small anyway.
+    let compress = built && path != "index.html" && meta::is_compressible(meta::content_type(path));
+    let (br, gzip) = compressed_variants(variants, index, &bytes, compress);
+    (meta::etag(&bytes), br, gzip)
 }
 
 /// Collects `(relative path with '/', absolute path)` for every file under `dir`,

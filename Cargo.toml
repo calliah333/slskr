@@ -29,13 +29,23 @@ debug = "line-tables-only"
 debug = false
 
 [profile.release]
-lto = "thin"
 strip = "debuginfo"
+# Thin LTO gains about 5% search speed and costs 10 s on top of a 47 s build.
+lto = "off"
 
-# Smaller WASM: size-optimized and in one codegen unit so wasm-opt has less to undo.
+# The same level as the profile, but naming the package also applies it to build.rs, whose
+# brotli pass over the embedded UI is several times slower unoptimized.
+[profile.release.package.slskr]
+opt-level = 3
+
+# Matching searches against shares is its hot loop. Without LTO, splitting it into codegen
+# units slows that by 15%; as one it compiles beside other crates, so this costs nothing.
+[profile.release.package.soulseek]
+codegen-units = 1
+
+# Smaller WASM. One codegen unit would save ~10% more and take three times as long.
 [profile.release.package.slskr-web]
 opt-level = "z"
-codegen-units = 1
 
 # Password hashing is deliberately expensive; unoptimized it makes sign-in and tests slow.
 [profile.dev.package.argon2]

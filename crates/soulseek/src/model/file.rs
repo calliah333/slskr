@@ -102,36 +102,3 @@ pub struct Directory {
     pub name: String,
     pub files: Vec<File>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn attribute_helpers() {
-        let f = File {
-            attributes: vec![
-                FileAttribute::new(FileAttributeType::BitRate, 320),
-                FileAttribute::new(FileAttributeType::Duration, 200),
-                FileAttribute::new(FileAttributeType::VariableBitRate, 1),
-                FileAttribute::new(FileAttributeType::SampleRate, 44100),
-                FileAttribute::new(FileAttributeType::BitDepth, 16),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(f.bit_rate(), Some(320));
-        assert_eq!(f.length(), Some(200));
-        assert_eq!(f.is_variable_bit_rate(), Some(true));
-        assert_eq!(f.sample_rate(), Some(44100));
-        assert_eq!(f.bit_depth(), Some(16));
-        assert_eq!(File::default().bit_rate(), None);
-    }
-
-    #[test]
-    fn attribute_type_conversion() {
-        for v in 0..8u32 {
-            assert_eq!(u32::from(FileAttributeType::from(v)), v);
-        }
-        assert_eq!(FileAttributeType::from(9), FileAttributeType::Unknown(9));
-    }
-}

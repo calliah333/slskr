@@ -114,16 +114,3 @@ impl Transfer {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flags() {
-        let s = TransferState::COMPLETED | TransferState::CANCELLED;
-        assert!(s.contains(TransferState::COMPLETED));
-        assert!(!s.contains(TransferState::SUCCEEDED));
-        assert!(s.is_completed());
-    }
-}

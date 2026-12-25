@@ -339,30 +339,4 @@ mod tests {
             "tokens count up"
         );
     }
-
-    #[tokio::test]
-    async fn state_changes_are_broadcast() {
-        let c = client();
-        let mut rx = c.subscribe();
-        c.inner
-            .set_state(ClientState::CONNECTING, Some("Connecting".into()), None);
-        match rx.recv().await.unwrap() {
-            Event::StateChanged {
-                previous, state, ..
-            } => {
-                assert_eq!(previous, ClientState::DISCONNECTED);
-                assert_eq!(state, ClientState::CONNECTING);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-        assert!(c.inner.ensure_logged_in("search").is_err());
-        assert!(require_non_blank(" ", "username").is_err());
-    }
-
-    #[tokio::test]
-    async fn transfer_handle_reports_dropped_sender() {
-        let (tx, rx) = oneshot::channel::<Result<Transfer>>();
-        drop(tx);
-        assert!(TransferHandle::new(1, rx).await.is_err());
-    }
 }

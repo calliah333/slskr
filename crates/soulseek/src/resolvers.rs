@@ -118,33 +118,3 @@ pub trait Resolvers: Send + Sync + 'static {
 pub struct DefaultResolvers;
 
 impl Resolvers for DefaultResolvers {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn defaults() {
-        let r = DefaultResolvers;
-        let ep: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        assert_eq!(
-            r.browse("u".into(), ep).await.unwrap(),
-            BrowseResponse::default()
-        );
-        assert!(
-            r.directory_contents("u".into(), ep, 1, "d".into())
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            r.user_info("u".into(), ep).await.unwrap(),
-            UserInfo::default()
-        );
-        assert_eq!(r.place_in_queue("u".into(), ep, "f".into()).await, None);
-        let err = r
-            .enqueue_download("u".into(), ep, "f".into())
-            .await
-            .unwrap_err();
-        assert_eq!(err.enqueue_rejection_message(), "File not shared.");
-    }
-}

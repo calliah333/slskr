@@ -1128,8 +1128,10 @@ mod tests {
                 ruled_out += 1;
                 assert_eq!(run_search(&snapshot, &query, 1, true), [""; 0], "{text:?}");
             }
+            // The unoptimized scan is slow, so it runs once: a limit keeps the first matches.
+            let all = run_search(&snapshot, &query, usize::MAX, true);
             for limit in [0, 1, 3, 50, usize::MAX] {
-                let expected = run_search(&snapshot, &query, limit, true);
+                let expected = &all[..limit.min(all.len())];
                 assert_eq!(
                     run_search(&snapshot, &query, limit, false),
                     expected,
