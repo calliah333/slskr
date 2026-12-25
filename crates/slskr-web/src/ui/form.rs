@@ -125,9 +125,6 @@ pub fn Section(
     /// Buttons (or a status badge) at the right of the header.
     #[prop(optional)]
     actions: Option<ViewFn>,
-    /// A `card__footer` below the rows.
-    #[prop(optional)]
-    footer: Option<ViewFn>,
     children: Children,
 ) -> impl IntoView {
     let title_id = format!("{id}-title");
@@ -141,7 +138,6 @@ pub fn Section(
                 {actions.map(|actions| view! { <div class="card__actions">{actions.run()}</div> })}
             </div>
             <div class="card__content form-rows">{children()}</div>
-            {footer.map(|footer| view! { <div class="card__footer form-section-footer">{footer.run()}</div> })}
         </section>
     }
 }

@@ -150,10 +150,6 @@ fn ConnectionError(message: String, retry: Callback<()>) -> impl IntoView {
     }
 }
 
-fn session_storage() -> Option<web_sys::Storage> {
-    window().session_storage().ok().flatten()
-}
-
 /// First-run setup: shows the wizard at `/setup`, remembering the page that was opened so
 /// it opens once setup is complete.
 #[component]
@@ -168,16 +164,14 @@ fn SetupGate(on_done: Callback<()>) -> impl IntoView {
         .trim_end_matches('/')
         .to_owned();
     if relative != "/setup" {
-        if !relative.is_empty()
-            && let Some(storage) = session_storage()
-        {
+        if !relative.is_empty() {
             let target = format!("{relative}{}", location.search.get_untracked());
-            let _ = storage.set_item(SETUP_RETURN_KEY, &target);
+            util::set_session_item(SETUP_RETURN_KEY, &target);
         }
         navigate("/setup", replace());
     }
     let done = Callback::new(move |()| {
-        let target = session_storage()
+        let target = util::session_storage()
             .and_then(|storage| {
                 let target = storage.get_item(SETUP_RETURN_KEY).ok().flatten();
                 let _ = storage.remove_item(SETUP_RETURN_KEY);
@@ -206,29 +200,25 @@ fn SessionView() -> impl IntoView {
             });
         }
     });
-    let logout = Callback::new(move |()| {
-        // Unscoped: the signed-in views are disposed once the session is cleared.
-        leptos::task::spawn_local(async move {
-            if let Err(error) = api::delete::<()>("/session").await {
-                leptos::logging::warn!("Could not sign out: {error}");
-            }
-            session.set(Session::Login);
-        });
-    });
+    let signed_out = Callback::new(move |()| session.set(Session::Login));
     move || match session.get() {
         Session::Checking => loading().into_any(),
         Session::Login => view! { <LoginForm on_login=retry/> }.into_any(),
         Session::SetupRequired => view! { <SetupGate on_done=retry/> }.into_any(),
         Session::Error(message) => view! { <ConnectionError message retry/> }.into_any(),
         Session::Authenticated { passthrough } => view! {
-            <AuthenticatedApp passthrough=passthrough logout=logout retry=retry/>
+            <AuthenticatedApp passthrough=passthrough signed_out=signed_out retry=retry/>
         }
         .into_any(),
     }
 }
 
 #[component]
-fn AuthenticatedApp(passthrough: bool, logout: Callback<()>, retry: Callback<()>) -> impl IntoView {
+fn AuthenticatedApp(
+    passthrough: bool,
+    signed_out: Callback<()>,
+    retry: Callback<()>,
+) -> impl IntoView {
     let state = RwSignal::new(State::default());
     let metrics = RwSignal::new(CurrentMetrics::default());
     provide_context(AppContext { state, metrics });
@@ -273,12 +263,25 @@ fn AuthenticatedApp(passthrough: bool, logout: Callback<()>, retry: Callback<()>
         if !passthrough && connected {
             spawn_local_scoped_with_cancellation(async move {
                 match session_info().await {
-                    Ok(None) => logout.run(()),
+                    Ok(None) => signed_out.run(()),
                     Ok(Some(_)) => {}
                     Err(error) => leptos::logging::warn!("Could not check session: {error}"),
                 }
             });
         }
+    });
+    let logout_error = RwSignal::new(None::<String>);
+    let owner = StoredValue::new(Owner::current().expect("the app has an owner").downgrade());
+    let logout = Callback::new(move |()| {
+        util::spawn_in(owner, async move {
+            match api::delete::<()>("/session").await {
+                Ok(()) => signed_out.run(()),
+                Err(error) if error.status == 401 => signed_out.run(()),
+                Err(error) => logout_error.set(Some(format!(
+                    "Could not sign out: {error}. Try logging out again."
+                ))),
+            }
+        });
     });
     let ready = Memo::new(move |_| loaded.iter().all(|loaded| loaded.get()));
 
@@ -295,6 +298,9 @@ fn AuthenticatedApp(passthrough: bool, logout: Callback<()>, retry: Callback<()>
         } else {
             ().into_any()
         }}
+        {move || logout_error.get().map(|message| view! {
+            <div class="container reconnect-banner"><Alert variant="danger">{message}</Alert></div>
+        })}
         <Show when=move || ready.get()>
             <AppShell passthrough=passthrough logout=logout/>
         </Show>

@@ -434,7 +434,7 @@ pub(crate) fn InputLine(
     input_id: String,
 ) -> impl IntoView {
     let textarea = NodeRef::<html::Textarea>::new();
-    let history = StoredValue::new(Vec::<String>::new());
+    let last_sent = StoredValue::new(None::<String>);
     let can_send = move || draft.with(|d| !d.trim().is_empty());
     let resize = move || {
         if let Some(el) = textarea.get_untracked() {
@@ -453,12 +453,7 @@ pub(crate) fn InputLine(
             return;
         }
         let text = draft.get_untracked();
-        history.update_value(|h| {
-            h.push(text.clone());
-            if h.len() > 50 {
-                h.remove(0);
-            }
-        });
+        last_sent.set_value(Some(text.clone()));
         draft.set(String::new());
         on_submit.run(text);
     };
@@ -468,7 +463,7 @@ pub(crate) fn InputLine(
             send();
         } else if ev.key() == "ArrowUp"
             && draft.with_untracked(String::is_empty)
-            && let Some(last) = history.with_value(|h| h.last().cloned())
+            && let Some(last) = last_sent.get_value()
         {
             ev.prevent_default();
             draft.set(last);
@@ -624,12 +619,9 @@ pub(crate) fn show_help(events: Events, buffer: &str) {
 
 /// Adds "Connected"/"Disconnected" lines to every buffer when the server session changes.
 pub(crate) fn announce_connection(events: Events, logged_in: Signal<bool>) {
-    let previous = StoredValue::new(None::<bool>);
-    Effect::new(move |_| {
+    Effect::new(move |previous: Option<bool>| {
         let now = logged_in.get();
-        if let Some(before) = previous.get_value()
-            && before != now
-        {
+        if previous.is_some_and(|before| before != now) {
             let text = if now {
                 "Connected to the Soulseek server"
             } else {
@@ -637,7 +629,7 @@ pub(crate) fn announce_connection(events: Events, logged_in: Signal<bool>) {
             };
             push_event(events, None, Tone::Status, false, text);
         }
-        previous.set_value(Some(now));
+        now
     });
 }
 

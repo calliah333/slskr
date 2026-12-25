@@ -118,11 +118,8 @@ pub fn FolderList(
         if let Some(entry) = next.get_mut(index) {
             let mut parsed = ShareEntry::parse(entry);
             let alias = draft.get_untracked().trim().to_owned();
-            let default = ShareEntry {
-                alias: None,
-                ..parsed.clone()
-            }
-            .name();
+            parsed.alias = None;
+            let default = parsed.name();
             parsed.alias = Some(alias).filter(|a| !a.is_empty() && *a != default);
             let formatted = parsed.format();
             if formatted != *entry {

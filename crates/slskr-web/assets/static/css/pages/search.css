@@ -174,9 +174,6 @@
   .search-box__actions > .btn--primary { flex: 1 1 auto; }
 }
 
-/* Contain the absolutely positioned sr-only header text; otherwise it sits at its static
- * position past the scrolled-off column and widens the page on phones. */
-.searches .table-wrap { position: relative; }
 .search-history__skeleton { height: 1.25rem; width: 100%; }
 .search-row__query { min-width: 10rem; max-width: 28rem; overflow-wrap: anywhere; }
 .search-row__link { color: hsl(var(--foreground)); font-weight: 500; }
@@ -262,7 +259,6 @@
   .folder-card__header { flex-wrap: wrap; }
   .folder-card__title { flex-basis: calc(100% - 3rem); }
   .folder-card__actions { width: 100%; padding-left: var(--space-8); }
-  .folder-card__bar { padding-inline: var(--space-3); }
   .folder-card__bar > .btn { flex: 1 1 auto; }
 }
 
@@ -344,7 +340,6 @@
   border-radius: 0 0 var(--radius) var(--radius);
   background: hsl(var(--card));
 }
-.folder-card__bar[hidden] { display: none; }
 .folder-card__selection { margin-right: auto; font-size: 0.8125rem; }
 .folder-card__message { flex: 1 1 100%; }
 .results-more { display: flex; flex-direction: column; gap: var(--space-2); }

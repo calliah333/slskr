@@ -121,7 +121,7 @@ fn move_tab_focus(ev: &KeyboardEvent) {
 /// do Escape and clicks outside.
 ///
 /// `icon` without `text` makes an icon-only trigger (e.g. `"ellipsis"` for row actions);
-/// `label` is then its accessible name. `align`: `"start"` (default) or `"end"`.
+/// `label` is then its accessible name.
 #[component]
 pub fn DropdownMenu(
     #[prop(into)] label: String,
@@ -131,7 +131,6 @@ pub fn DropdownMenu(
     #[prop(optional)]
     variant: Option<&'static str>,
     #[prop(optional)] size: Option<&'static str>,
-    #[prop(optional)] align: Option<&'static str>,
     children: ChildrenFn,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
@@ -143,11 +142,6 @@ pub fn DropdownMenu(
         &size.map_or_default(|s| format!("btn--{s}")),
         if icon_only { "btn--icon" } else { "" },
     ]);
-    let menu_class = if align == Some("end") {
-        "menu menu--end"
-    } else {
-        "menu"
-    };
     let outside = window_event_listener(leptos::ev::mousedown, move |ev: MouseEvent| {
         if !open.get_untracked() {
             return;
@@ -180,7 +174,7 @@ pub fn DropdownMenu(
                 {(!icon_only).then(|| view! { <Icon name="chevron-down" size="sm" class="muted"/> })}
             </button>
             <Show when=move || open.get()>
-                <div class=menu_class role="menu" on:click=move |_| open.set(false)>
+                <div class="menu menu--end" role="menu" on:click=move |_| open.set(false)>
                     {children()}
                 </div>
             </Show>

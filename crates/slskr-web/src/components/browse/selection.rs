@@ -87,13 +87,7 @@ pub fn Selection(
             .disabled(locked),
             MenuEntry::Separator,
         ];
-        entries.extend(actions.folder_entries(index).into_iter().filter(|entry| {
-            // The folder entries end with their own "Copy path"; use the file's instead.
-            !matches!(entry, MenuEntry::Item { label, .. } if label == "Copy path")
-        }));
-        entries.push(MenuEntry::item("Copy path", "copy", move || {
-            crate::services::clipboard::copy_and_forget(&path)
-        }));
+        entries.extend(actions.folder_entries(index, Some(path)));
         let label = shares.with_value(|shares| {
             util::get_file_name(&shares.files[index][file].filename).to_owned()
         });

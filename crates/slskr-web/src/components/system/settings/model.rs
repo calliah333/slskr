@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use serde_json::{Map, Value};
 use slskr_types::{
     config::{Config, GroupConfig, duration},
-    settings::Settings,
+    settings::{Settings, insert, related},
 };
 
 use crate::services::{api, forms};
@@ -109,32 +109,6 @@ fn default_value(key: &str) -> Option<Value> {
             .pointer(&pointer(key))
             .cloned(),
     }
-}
-
-/// Inserts `value` at the dotted `key` of a JSON object tree.
-fn insert(tree: &mut Map<String, Value>, key: &str, value: Value) {
-    let mut parts = key.split('.').peekable();
-    let mut node = tree;
-    while let Some(part) = parts.next() {
-        if parts.peek().is_none() {
-            node.insert(part.to_owned(), value);
-            return;
-        }
-        let child = node
-            .entry(part.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !child.is_object() {
-            *child = Value::Object(Map::new());
-        }
-        node = child.as_object_mut().expect("object");
-    }
-}
-
-/// True when `a` is `b` or a key above or below it.
-fn related(a: &str, b: &str) -> bool {
-    a == b
-        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
-        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
 }
 
 /// The settings form.
@@ -279,15 +253,11 @@ impl Form {
         });
         match parsed {
             Ok(value) => {
-                self.client_errors.update(|errors| {
-                    errors.remove(key);
-                });
+                self.set_client_error(key, None);
                 self.set(key, value);
             }
             Err(message) => {
-                self.client_errors.update(|errors| {
-                    errors.insert(key.to_owned(), message);
-                });
+                self.set_client_error(key, Some(message));
                 // Still a change: Save stays visible and is refused until it is fixed.
                 self.draft.update(|draft| {
                     draft.entry(key.to_owned()).or_insert(Value::Null);
@@ -394,11 +364,8 @@ impl Form {
         });
         self.draft.with(|draft| {
             let removed = |name: &str| draft.get(&format!("groups.{name}")) == Some(&Value::Null);
-            let mut names: Vec<String> = saved
-                .iter()
-                .filter(|name| !removed(name))
-                .cloned()
-                .collect();
+            let mut names = saved;
+            names.retain(|name| !removed(name));
             for key in draft.keys() {
                 let mut parts = key.splitn(3, '.');
                 if let (Some("groups"), Some(name), Some(_)) =
@@ -437,7 +404,7 @@ impl Form {
         let mut tree = Map::new();
         self.draft.with(|draft| {
             for (key, value) in draft {
-                insert(&mut tree, key, value.clone());
+                insert(&mut tree, key.split('.'), value.clone());
             }
         });
         Value::Object(tree)
@@ -528,15 +495,5 @@ mod tests {
             field_id("groups.my friends.slots"),
             "setting-groups-my-friends-slots"
         );
-        let mut tree = Map::new();
-        insert(&mut tree, "uploads.limits.daily_files", Value::from(1));
-        insert(&mut tree, "uploads.slots", Value::from(2));
-        assert_eq!(
-            Value::Object(tree),
-            serde_json::json!({"uploads": {"slots": 2, "limits": {"daily_files": 1}}})
-        );
-        assert!(related("web.listen", "web.listen"));
-        assert!(related("groups.friends.members", "groups.friends"));
-        assert!(!related("web.listen", "web.listener"));
     }
 }

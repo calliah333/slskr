@@ -146,11 +146,10 @@ pub fn Browse() -> impl IntoView {
                         .collect();
                     let shares = Shares::new(all);
                     let _ = info.try_set(summary);
-                    let _ = browsed.try_set(name.clone());
+                    let _ = browsed.try_set(name);
                     let _ = results.try_set(Some(Arc::new(shares)));
                 }
                 Err(problem) => {
-                    let _ = results.try_set(None);
                     let _ = error.try_set(Some((name, problem.to_string())));
                 }
             }

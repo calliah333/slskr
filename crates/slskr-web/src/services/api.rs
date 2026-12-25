@@ -3,7 +3,7 @@
 //! Paths are relative to [`api_base_url`], e.g. `api::get::<State>("/application")`.
 //! Requests with a body carry `Content-Type: application/json`. Same-origin requests carry
 //! the `HttpOnly` session cookie; the UI never sees the token. A 401 from any route other than
-//! `/session`, `/server` and `/application` reloads the page, which shows the sign-in form;
+//! `/session` reloads the page, which shows the sign-in form;
 //! so does a `503 {"error": "setup required"}`, which then shows the setup wizard. While
 //! the wizard holds a setup code ([`set_setup_code`]), every request carries it in the
 //! `X-Setup-Code` header.
@@ -15,9 +15,6 @@ use serde::{Serialize, de::DeserializeOwned};
 use web_sys::RequestCredentials;
 
 use crate::config::api_base_url;
-
-/// Routes whose 401 responses do not trigger a logout.
-const UNAUTHORIZED_EXEMPT: [&str; 3] = ["/session", "/server", "/application"];
 
 thread_local! {
     static SETUP_CODE: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -60,7 +57,7 @@ fn to_body<B: Serialize + ?Sized>(body: &B) -> Result<String, ApiError> {
     serde_json::to_string(body).map_err(ApiError::local)
 }
 
-fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
+pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
     // Empty bodies (204 etc.) deserialize like JSON `null`, so `()` and `Option<_>` work.
     let text = if text.trim().is_empty() { "null" } else { text };
     serde_json::from_str(text)
@@ -160,7 +157,7 @@ async fn response_text(response: Response, path: &str) -> Result<String, ApiErro
         return Ok(text);
     }
 
-    if status == 401 && !UNAUTHORIZED_EXEMPT.contains(&path) {
+    if status == 401 && path != "/session" {
         reload();
     }
 

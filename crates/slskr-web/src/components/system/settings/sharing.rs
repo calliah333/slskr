@@ -143,8 +143,7 @@ pub fn SharedFolders() -> impl IntoView {
     }
 }
 
-/// The eight per-user limits below `prefix` (`uploads.limits`, `groups.<name>.limits`):
-/// queued files and size first, the rest in a disclosure when `split`.
+/// The eight per-user limits below `prefix` (`uploads.limits`, `groups.<name>.limits`).
 #[component]
 fn Limits(prefix: String, zero: &'static str) -> impl IntoView {
     let row = |prefix: &str, key: &str, label: &'static str, unit: &'static str, fallback: u64| {

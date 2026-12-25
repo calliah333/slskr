@@ -34,21 +34,11 @@ impl MenuEntry {
     }
 
     /// Greys the item out when `disabled`.
-    pub fn disabled(self, disabled: bool) -> Self {
-        match self {
-            Self::Item {
-                label,
-                icon,
-                on_select,
-                ..
-            } => Self::Item {
-                label,
-                icon,
-                disabled,
-                on_select,
-            },
-            separator => separator,
+    pub fn disabled(mut self, value: bool) -> Self {
+        if let Self::Item { disabled, .. } = &mut self {
+            *disabled = value;
         }
+        self
     }
 }
 
@@ -93,7 +83,6 @@ impl ContextMenuState {
 }
 
 fn menu_items(menu: &web_sys::Element) -> Vec<web_sys::HtmlElement> {
-    // Walk the children (the `NodeList` web-sys feature is not enabled).
     std::iter::successors(menu.first_element_child(), |element| {
         element.next_element_sibling()
     })

@@ -233,10 +233,7 @@ fn folders(response: &SearchResponse, filter: &Filter, hide_locked: bool) -> Vec
             if !filter.matches(file) {
                 continue;
             }
-            let directory = file
-                .filename
-                .rsplit_once(['\\', '/'])
-                .map_or("", |(path, _)| path);
+            let directory = util::directory_of(&file.filename);
             dirs.entry(directory)
                 .or_default()
                 .push(File::new(file, file.filename.clone(), locked));
@@ -597,7 +594,6 @@ fn describe(result: Result<EnqueuedDownloads, api::ApiError>, what: &str) -> (bo
             let detail = response
                 .failed
                 .iter()
-                .filter(|failure| !failure.error.is_empty())
                 .map(|failure| failure.error.as_str())
                 .collect::<Vec<_>>()
                 .join("; ");
@@ -929,7 +925,7 @@ fn FolderCard(
                     <div class="split-button">
                         <Button variant="primary" size="sm" icon="download" text="Download folder" loading=pending disabled=blocked
                             class="split-button__main" on_click=Callback::new(move |_| download_folder(false))/>
-                        <DropdownMenu label="More download options" icon="chevron-down" variant="primary" size="sm" align="end">
+                        <DropdownMenu label="More download options" icon="chevron-down" variant="primary" size="sm">
                             <button type="button" class="menu__item" role="menuitem" disabled=move || blocked.get()
                                 on:click=move |_| download_folder(true)>
                                 <Icon name="folder-open"/>"Download folder + subfolders"

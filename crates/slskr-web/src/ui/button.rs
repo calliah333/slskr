@@ -12,7 +12,7 @@ use super::join_classes;
 ///   Logout), `"primary"` (solid blue), `"ghost"`, `"destructive"` (solid red),
 ///   `"danger-outline"` (red text) or `"action"` (quiet icon button for table rows).
 /// - `size`: `"xs"`, `"sm"`, `"lg"`.
-/// - `icon`: a leading [`Icon`] name. Without children (and `text`) the button is a
+/// - `icon`: a leading [`Icon`] name. Without `text` the button is a
 ///   square icon button, and `label` is required: it becomes `aria-label` and `title`.
 /// - `loading`: shows a spinner and disables the button.
 /// - `pressed`: renders `aria-pressed` (toggle buttons).
@@ -22,9 +22,7 @@ pub fn Button(
     #[prop(optional)] variant: Option<&'static str>,
     #[prop(optional)] size: Option<&'static str>,
     #[prop(into, optional)] icon: Option<Signal<String>>,
-    /// Text content when there are no children.
-    #[prop(into, optional)]
-    text: Option<Signal<String>>,
+    #[prop(into, optional)] text: Option<Signal<String>>,
     /// Accessible name and tooltip (required for icon-only buttons).
     #[prop(into, optional)]
     label: Option<Signal<String>>,
@@ -40,9 +38,8 @@ pub fn Button(
     #[prop(into, optional)] href: Option<String>,
     #[prop(into, optional)] class: Signal<String>,
     #[prop(into, optional)] on_click: Option<Callback<MouseEvent>>,
-    #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
-    let icon_only = children.is_none() && text.is_none();
+    let icon_only = text.is_none();
     let classes = move || {
         let variant_class = variant.map(|v| format!("btn--{v}"));
         let size_class = size.map(|s| format!("btn--{s}"));
@@ -72,10 +69,7 @@ pub fn Button(
             icon.map(|name| view! { <Icon name=name/> }).into_any()
         }
     };
-    let inner = match children {
-        Some(children) => children(),
-        None => (move || text.map(|t| view! { <span>{t.get()}</span> })).into_any(),
-    };
+    let inner = move || text.map(|t| view! { <span>{t.get()}</span> });
     let aria_label = move || label.map(|l| l.get());
     let aria_pressed = move || pressed.map(|p| p.get().to_string());
     let busy = move || loading.get().then_some("true");

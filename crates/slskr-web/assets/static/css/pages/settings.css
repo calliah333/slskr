@@ -8,7 +8,6 @@
 .form-section { scroll-margin-top: var(--space-4); }
 .form-section-head { min-width: 0; }
 .form-section > .card__header .card__title { font-size: 1rem; }
-.form-section-footer { gap: var(--space-3); font-size: 0.8125rem; }
 
 /* A stack of rows separated by hairlines. */
 .form-rows { display: flex; flex-direction: column; min-width: 0; }
@@ -27,7 +26,6 @@
 .form-rows > p:first-child { margin-top: 0; }
 .form-rows-heading { padding-bottom: 0 !important; }
 .form-rows-heading > h3 { font-size: 0.875rem; font-weight: 600; }
-.form-rows-heading > .help { margin-top: 2px; }
 
 /* Label and help on the left, a right-sized control on the right. */
 .form-row {
@@ -67,7 +65,6 @@
 .form-row .form-row__control > .form-error > .icon { margin: 0 var(--space-1) 0 0; vertical-align: -0.125em; }
 .field--locked :is(.input, .textarea, .select) { opacity: 0.7; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: var(--space-5) var(--space-4); }
-.form-message p { margin: 0; }
 
 /* Number with a unit and an optional "Unlimited" checkbox. */
 .form-number-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
@@ -236,7 +233,6 @@
 .settings-nav__item:hover { background: hsl(var(--accent)); color: hsl(var(--foreground)); text-decoration: none; }
 .settings-nav__item.is-active { background: hsl(var(--secondary)); color: hsl(var(--foreground)); }
 .settings-nav__cards { margin: 0.25rem 0 0.5rem 1.25rem; padding: 0; list-style: none; }
-.settings-nav__cards[hidden] { display: none; }
 .settings-nav__card {
   display: block;
   padding: 0.25rem 0.75rem;
@@ -248,7 +244,6 @@
 .settings-nav__card:hover { border-left-color: hsl(var(--foreground)); color: hsl(var(--foreground)); text-decoration: none; }
 .settings-panels { min-width: 0; }
 .settings-panel { display: flex; flex-direction: column; gap: var(--space-6); }
-.settings-panel[hidden] { display: none; }
 .settings :is(.input, .select, .textarea, .chip-input__input) { scroll-margin: 6rem 0 9rem; }
 @media (max-width: 767px) {
   .settings-layout { grid-template-columns: minmax(0, 1fr); gap: var(--space-4); margin-top: 0; }
@@ -389,7 +384,6 @@
 
 /* ---------- page: setup ---------- */
 .setup-intro { text-align: center; }
-.setup-title { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.025em; }
 .stepper { display: flex; margin: 0; padding: 0; list-style: none; }
 .stepper__step {
   position: relative;
@@ -445,7 +439,6 @@
   }
 }
 .setup-step-body { display: flex; flex-direction: column; gap: var(--space-5); }
-.setup-actions { display: flex; align-items: center; gap: var(--space-2); }
 .setup-overview { display: flex; flex-direction: column; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
 .setup-overview > li { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3); border: 1px solid hsl(var(--border)); border-radius: var(--radius-md); }
 .setup-test { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }

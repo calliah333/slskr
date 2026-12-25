@@ -141,6 +141,22 @@ pub fn Rooms() -> impl IntoView {
     let in_flight = RwSignal::new(false);
     announce_connection(events, logged_in);
 
+    let set_room = move |name: String| {
+        if active.get_untracked() != name {
+            messages.set(Vec::new());
+            users.set(Vec::new());
+            users_room.set(None);
+            ticker.set(String::new());
+            ticker_room.set(None);
+            ticker_draft.set(String::new());
+            draft.set(String::new());
+            editing_ticker.set(false);
+            member_filter.set(String::new());
+            room_loaded.set(false);
+            active.set(name);
+        }
+    };
+
     // `background` also recounts the other rooms' unread messages and reloads the
     // conversation list.
     let refresh_with = move |background: bool| {
@@ -172,9 +188,7 @@ pub fn Rooms() -> impl IntoView {
                 active_name
             } else {
                 let first = rooms.first().cloned().unwrap_or_default();
-                if first != active_name {
-                    let _ = active.try_set(first.clone());
-                }
+                set_room(first.clone());
                 first
             };
             set_if_changed(joined, rooms.clone());
@@ -396,18 +410,8 @@ pub fn Rooms() -> impl IntoView {
         navigate.with_value(|navigate| navigate(&path, NavigateOptions::default()));
     };
     let select_room = Callback::new(move |name: String| {
-        if active.get_untracked() != name {
-            messages.set(Vec::new());
-            users.set(Vec::new());
-            users_room.set(None);
-            ticker.set(String::new());
-            draft.set(String::new());
-            editing_ticker.set(false);
-            member_filter.set(String::new());
-            room_loaded.set(false);
-        }
         show_buffer.set(true);
-        active.set(name.clone());
+        set_room(name.clone());
         util::set_session_item(ACTIVE_ROOM_KEY, &name);
         navigate.with_value(|navigate| replace_url(navigate, &room_path(&name)));
         refresh();
@@ -484,7 +488,7 @@ pub fn Rooms() -> impl IntoView {
                     unread.try_update(|u| u.remove(&name));
                     if active.try_get_untracked().as_deref() == Some(&name) {
                         let _ = show_buffer.try_set(false);
-                        let _ = active.try_set(String::new());
+                        set_room(String::new());
                     }
                     if generation.try_get_untracked().is_some() {
                         refresh();

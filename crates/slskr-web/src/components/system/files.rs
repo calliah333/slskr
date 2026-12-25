@@ -76,7 +76,6 @@ pub fn Files() -> impl IntoView {
 struct Entry {
     name: String,
     path: String,
-    is_dir: bool,
     size: Option<u64>,
     modified: Timestamp,
 }
@@ -114,7 +113,6 @@ fn Directory(root: &'static str) -> impl IntoView {
                     let entry = |name: String, size: Option<u64>, modified| Entry {
                         path: child_path(&request_path, &name),
                         name,
-                        is_dir: size.is_none(),
                         size,
                         modified,
                     };
@@ -129,7 +127,7 @@ fn Directory(root: &'static str) -> impl IntoView {
                                 .map(|f| entry(f.name, Some(f.size), f.modified_at)),
                         )
                         .collect();
-                    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+                    entries.sort_by_cached_key(|e| (e.size.is_some(), e.name.to_lowercase()));
                     // Drop selections that no longer exist.
                     if !selected.with_untracked(BTreeSet::is_empty) {
                         let paths: BTreeSet<_> =
@@ -178,14 +176,13 @@ fn Directory(root: &'static str) -> impl IntoView {
         })
     });
     let toggle_all = move |_| {
-        let paths: Vec<String> = entries.with(|e| {
-            e.as_ref()
-                .map_or_default(|e| e.iter().map(|x| x.path.clone()).collect())
-        });
         if all_selected.get_untracked() {
             selected.set(BTreeSet::new());
         } else {
-            selected.set(paths.into_iter().collect());
+            selected.set(entries.with_untracked(|e| {
+                e.as_ref()
+                    .map_or_default(|e| e.iter().map(|x| x.path.clone()).collect())
+            }));
         }
     };
 
@@ -274,7 +271,8 @@ fn Directory(root: &'static str) -> impl IntoView {
                             </thead>
                             <tbody>
                                 {list.into_iter().map(|entry| {
-                                    let Entry { name, path: entry_path, is_dir, size, modified } = entry;
+                                    let Entry { name, path: entry_path, size, modified } = entry;
+                                    let is_dir = size.is_none();
                                     let is_selected = {
                                         let p = entry_path.clone();
                                         Memo::new(move |_| selected.with(|s| s.contains(&p)))

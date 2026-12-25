@@ -123,7 +123,6 @@
 .messenger__main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .messenger__body { position: relative; flex: 1 1 0; min-height: 0; display: flex; }
 .messenger__column { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.messenger__main > .buffer-wrap { flex: 1 1 0; }
 .topic > .messenger__back { display: none; }
 .messenger__alerts { padding: var(--space-2) var(--space-3) 0; }
 .messenger__alerts .alert p { margin: 0; overflow-wrap: anywhere; }
@@ -167,7 +166,6 @@
 .room-ticker > .truncate { flex: 0 1 auto; }
 .room-ticker__edit { width: 1.5rem; height: 1.5rem; min-height: 0; flex-shrink: 0; }
 .room-ticker__form > .input { height: 1.75rem; flex: 1 1 auto; min-width: 0; max-width: 28rem; }
-.room-members-toggle[aria-pressed="true"] { background: hsl(var(--accent)); }
 
 /* ---------- line log ---------- */
 .buffer-wrap { position: relative; flex: 1 1 0; min-height: 0; display: flex; container-type: inline-size; }

@@ -117,11 +117,7 @@ impl<T: DeserializeOwned> ReportRequest<T> {
 
     pub async fn fetch(self, cache: ReportCache, period: usize) -> Result<T, api::ApiError> {
         let body = api::get_text(&self.path).await?;
-        let result = serde_json::from_str(&body).map_err(|error| api::ApiError {
-            status: 0,
-            message: format!("Invalid response: {error}"),
-            retry_after: None,
-        })?;
+        let result = api::parse(&body)?;
         cache.0.try_update_value(|cache| {
             let entry = cache.entry((period, self.kind));
             // A slow request for an older window must not replace a newer snapshot.

@@ -149,7 +149,7 @@ impl BrowseActions {
     }
 
     /// The folder entries of a menu: download folder, folder + subfolders, copy path.
-    pub fn folder_entries(self, index: usize) -> Vec<MenuEntry> {
+    pub fn folder_entries(self, index: usize, copy_path: Option<String>) -> Vec<MenuEntry> {
         let Some(shares) = self.shares() else {
             return Vec::new();
         };
@@ -157,7 +157,7 @@ impl BrowseActions {
         let (count, size) = shares.folder_totals(index, false);
         let (all, all_size) = shares.folder_totals(index, true);
         let has_children = shares.has_children(index);
-        let path = node.path.clone();
+        let path = copy_path.unwrap_or_else(|| node.path.clone());
         let mut entries = vec![
             MenuEntry::item(
                 format!(
@@ -196,7 +196,7 @@ impl BrowseActions {
         let label = self
             .shares()
             .map_or_default(|shares| format!("Folder {}", shares.nodes[index].label));
-        let entries = self.folder_entries(index);
+        let entries = self.folder_entries(index, None);
         self.menu.set(Some(anchor.place(label, entries)));
     }
 }

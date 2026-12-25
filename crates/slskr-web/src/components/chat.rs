@@ -84,13 +84,27 @@ pub fn Chat() -> impl IntoView {
     let own_nick = use_own_nick();
     announce_connection(events, logged_in);
 
+    let set_active = move |username: String| {
+        if active.get_untracked() != username {
+            if compose_to.with_untracked(Option::is_none) {
+                draft.set(String::new());
+            }
+            active.set(username);
+        }
+    };
     let refresh = move || {
         let selected = active.get_untracked();
         let ticket = generation.get_untracked().wrapping_add(1);
         generation.set(ticket);
         in_flight.set(true);
         let current = move || generation.try_get_untracked() == Some(ticket);
-        let acknowledge = logged_in.get_untracked();
+        // Check after fetching the list. A new conversation can hide the fallback selection.
+        let acknowledge = move |name: &str| {
+            current()
+                && logged_in.get_untracked()
+                && compose_to.with_untracked(Option::is_none)
+                && pending_link.with_value(|link| link.as_deref().is_none_or(|nick| nick == name))
+        };
         spawn_local(async move {
             let result = load_conversations(selected, acknowledge).await;
             if !current() {
@@ -105,9 +119,7 @@ pub fn Chat() -> impl IntoView {
                     {
                         let _ = compose_to.try_set(Some(link));
                     }
-                    if active.try_get_untracked().is_some_and(|a| a != selected) {
-                        let _ = active.try_set(selected);
-                    }
+                    set_active(selected);
                     // Unchanged polls must not notify, or the open conversation re-renders.
                     set_if_changed(conversations, list);
                     set_if_changed(loaded, true);
@@ -194,31 +206,29 @@ pub fn Chat() -> impl IntoView {
     let go = move |path: String| {
         navigate.with_value(|navigate| navigate(&path, NavigateOptions::default()));
     };
-    let remember = move |username: &str| {
-        util::set_session_item(ACTIVE_CHAT_KEY, username);
-        navigate.with_value(|navigate| replace_url(navigate, &chat_path(username)));
-    };
-    let select = move |username: String| {
-        compose_to.set(None);
-        show_buffer.set(true);
-        if active.get_untracked() != username {
+    let open = move |username: &str| {
+        pending_link.set_value(None);
+        if target.get_untracked() != username {
             draft.set(String::new());
         }
-        active.set(username.clone());
-        remember(&username);
-        refresh();
+        show_buffer.set(true);
+        util::set_session_item(ACTIVE_CHAT_KEY, username);
+        navigate.with_value(|navigate| replace_url(navigate, &chat_path(username)));
         focus_soon("#chat-message-input");
+    };
+    let select = move |username: String| {
+        open(&username);
+        compose_to.set(None);
+        active.set(username);
+        refresh();
     };
     let start = Callback::new(move |username: String| {
         let exists = conversations.with_untracked(|c| c.iter().any(|c| c.username == username));
         if exists {
             select(username);
         } else {
-            compose_to.set(Some(username.clone()));
-            draft.set(String::new());
-            show_buffer.set(true);
-            remember(&username);
-            focus_soon("#chat-message-input");
+            open(&username);
+            compose_to.set(Some(username));
         }
     });
     let error_line = move |buffer: String, text: String| {
@@ -233,8 +243,10 @@ pub fn Chat() -> impl IntoView {
                         return;
                     };
                     if current == username {
-                        let _ = active.try_set(String::new());
-                        let _ = show_buffer.try_set(false);
+                        set_active(String::new());
+                        if compose_to.with_untracked(Option::is_none) {
+                            show_buffer.set(false);
+                        }
                     }
                     refresh();
                 }
@@ -275,6 +287,10 @@ pub fn Chat() -> impl IntoView {
             }
         });
     };
+    let discard = move || {
+        draft.set(String::new());
+        select(active.get_untracked());
+    };
     let submit = Callback::new(move |text: String| {
         let here = target.get_untracked();
         match parse_command(&text) {
@@ -290,7 +306,7 @@ pub fn Chat() -> impl IntoView {
             }),
             Command::Part => {
                 if compose_to.get_untracked().is_some() {
-                    compose_to.set(None);
+                    discard();
                 } else if !here.is_empty() {
                     remove(here);
                 }
@@ -398,7 +414,7 @@ pub fn Chat() -> impl IntoView {
                 active_query=Signal::derive(move || Some(target.get()).filter(|t| !t.is_empty()))
                 rooms_loaded=Signal::derive(|| true) queries_loaded=loaded
                 on_room=Callback::new(move |room: String| go(room_path(&room)))
-                on_query=Callback::new(move |nick: String| select(nick))
+                on_query=start
                 on_join=Callback::new(move |()| join_open.set(true))
                 on_new=Callback::new(move |()| new_open.set(true))/>
 
@@ -432,7 +448,7 @@ pub fn Chat() -> impl IntoView {
                                 aria-label="User info" title="User info"><Icon name="user"/></a>
                             <Show when=move || compose_to.with(Option::is_none) fallback=move || view! {
                                 <Button variant="ghost" size="sm" icon="x" label="Discard new conversation"
-                                    on_click=Callback::new(move |_| compose_to.set(None))/>
+                                    on_click=Callback::new(move |_| discard())/>
                             }>
                                 <Button variant="ghost" size="sm" icon="x" label="Close conversation"
                                     class="chat-close-button"
@@ -478,7 +494,7 @@ pub fn Chat() -> impl IntoView {
 /// Returns the effective selection, the list, and a non-fatal error.
 async fn load_conversations(
     selected: String,
-    acknowledge: bool,
+    acknowledge: impl FnOnce(&str) -> bool,
 ) -> Result<(String, Vec<Conversation>, Option<String>), String> {
     let mut list = fetch_conversations().await.map_err(|e| e.to_string())?;
     let selected = if list.iter().any(|c| c.username == selected) {
@@ -493,7 +509,7 @@ async fn load_conversations(
             .iter()
             .any(|c| c.username == selected && c.unacknowledged_count > 0);
         if unread
-            && acknowledge
+            && acknowledge(&selected)
             && let Err(e) = api::post_empty::<()>(&format!("{path}/ack")).await
         {
             problem = Some(e.to_string());

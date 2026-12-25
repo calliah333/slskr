@@ -12,6 +12,7 @@ use leptos::prelude::*;
 use slskr_types::transfers::{QueuePosition, Transfer, TransferDirection, TransferState as State};
 
 use crate::{
+    config,
     services::{
         api,
         util::{self, spawn_in},
@@ -19,9 +20,7 @@ use crate::{
     ui::{Badge, Button, DropdownMenu, Icon, Modal},
 };
 
-use super::{
-    Category, Counts, Entry, FileRef, Operation, Page, UserLayout, directory_of, transfer_url,
-};
+use super::{Category, Counts, Entry, Operation, Page, UserLayout, transfer_url};
 
 static NEXT_GROUP: AtomicUsize = AtomicUsize::new(0);
 
@@ -36,7 +35,7 @@ fn touched_folders<'a>(
     for directory in directories {
         let mut child = directory;
         touched.insert(child);
-        let mut parent = directory_of(child);
+        let mut parent = util::directory_of(child);
         while !parent.is_empty() {
             if let Some(previous) = first_child.insert(parent, child) {
                 if previous != child && Some(parent) != root {
@@ -46,7 +45,7 @@ fn touched_folders<'a>(
                 break;
             }
             child = parent;
-            parent = directory_of(child);
+            parent = util::directory_of(child);
         }
     }
     touched
@@ -54,9 +53,11 @@ fn touched_folders<'a>(
 
 /// The nearest ancestor of `path` that has a row.
 fn touched_parent<'a>(path: &'a str, touched: &HashSet<&str>) -> Option<&'a str> {
-    std::iter::successors(Some(directory_of(path)), |path| Some(directory_of(path)))
-        .take_while(|path| !path.is_empty())
-        .find(|path| touched.contains(path))
+    std::iter::successors(Some(util::directory_of(path)), |path| {
+        Some(util::directory_of(path))
+    })
+    .take_while(|path| !path.is_empty())
+    .find(|path| touched.contains(path))
 }
 
 /// Each row's child rows (`""` holds the top level), alphabetically. Folders
@@ -90,11 +91,9 @@ fn folder_tree<'a>(
 #[derive(Default, PartialEq)]
 struct FolderFiles {
     /// Files directly in the folder.
-    direct: Vec<FileRef>,
+    direct: Vec<String>,
     /// Selectable files in the folder and the rows below it.
     selectable: Vec<String>,
-    /// All files in the folder and the rows below it.
-    count: usize,
     /// States of the listed files in the folder and the rows below it.
     counts: Counts,
 }
@@ -110,12 +109,10 @@ fn folder_files(user: &UserLayout, root: Option<&str>) -> HashMap<String, Folder
             .or_default()
             .direct
             .clone_from(&directory.files);
-        let selectable = selectable(&directory.files);
         for path in std::iter::successors(Some(path), |path| touched_parent(path, &touched)) {
             let folder = folders.entry(path.to_owned()).or_default();
-            folder.count += directory.files.len();
             folder.counts.merge(&directory.counts);
-            folder.selectable.extend(selectable.iter().cloned());
+            folder.selectable.extend(directory.files.iter().cloned());
         }
     }
     folders
@@ -139,15 +136,6 @@ fn folder_label(parent: &str, path: &str, root: Option<&str>) -> String {
 
 fn indent(depth: usize) -> String {
     format!("--transfer-indent: {}ch", depth.min(8) * 2)
-}
-
-/// Selectable (not removed) ids of a set of files.
-fn selectable<'a>(files: impl IntoIterator<Item = &'a FileRef>) -> Vec<String> {
-    files
-        .into_iter()
-        .filter(|file| !file.removed)
-        .map(|file| file.id.clone())
-        .collect()
 }
 
 /// A header checkbox that selects or clears `ids`: checked when all are selected,
@@ -188,7 +176,7 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
         direction,
         layout,
         selected,
-        working,
+        busy,
         connected,
         change,
         ..
@@ -201,11 +189,11 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
     });
     let ids = Memo::new(move |_| {
         user.with(|user| {
-            selectable(
-                user.iter()
-                    .flat_map(|user| &user.directories)
-                    .flat_map(|directory| &directory.files),
-            )
+            user.iter()
+                .flat_map(|user| &user.directories)
+                .flat_map(|directory| &directory.files)
+                .cloned()
+                .collect::<Vec<_>>()
         })
     });
     let folded = RwSignal::new(false);
@@ -269,16 +257,17 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
         "transfer-group-{}",
         NEXT_GROUP.fetch_add(1, Ordering::Relaxed)
     );
-    let base = page.base();
+    let base = config::url_base();
     let encoded = util::encode_uri_component(&username);
     let user_href = format!("{base}/users?username={encoded}");
     let browse_href = format!("{base}/browse?username={encoded}");
-    let busy = move || working.with(Option::is_some);
     let has = move |operation: Operation, keep: fn(&Entry) -> bool| {
         name.with_value(|name| {
             page.index.with(|index| {
                 index.iter().any(|entry| {
-                    &entry.username == name && operation.allows(direction, entry) && keep(entry)
+                    &entry.username == name
+                        && operation.allows(direction, entry.state)
+                        && keep(entry)
                 })
             })
         })
@@ -329,21 +318,21 @@ pub(super) fn TransferGroup(username: String, page: Page) -> impl IntoView {
                     {move || user.with(|user| user.as_ref().map(|u| group_badges(u, is_download)))}
                 </div>
                 <div class="transfer-group__menu">
-                    <DropdownMenu label=format!("Actions for {username}") icon="ellipsis" variant="ghost" size="sm" align="end">
+                    <DropdownMenu label=format!("Actions for {username}") icon="ellipsis" variant="ghost" size="sm">
                         {is_download.then(|| view! {
                             <button type="button" class="menu__item" role="menuitem"
-                                disabled=move || busy() || !connected.get() || !has(Operation::Retry, |entry| entry.category() == Category::Failed)
+                                disabled=move || busy.get() || !connected.get() || !has(Operation::Retry, |entry| entry.category() == Category::Failed)
                                 on:click=move |_| run(Operation::Retry, |entry| entry.category() == Category::Failed)>
                                 <Icon name="rotate-cw"/>"Retry failed"
                             </button>
                         })}
                         <button type="button" class="menu__item menu__item--danger" role="menuitem"
-                            disabled=move || busy() || !has(Operation::Cancel, |_| true)
+                            disabled=move || busy.get() || !has(Operation::Cancel, |_| true)
                             on:click=move |_| run(Operation::Cancel, |_| true)>
                             <Icon name="circle-x"/>"Cancel all"
                         </button>
                         <button type="button" class="menu__item" role="menuitem"
-                            disabled=move || busy() || !user.with(|u| u.as_ref().is_some_and(|u| u.counts.succeeded + u.counts.failed + u.counts.cancelled > 0))
+                            disabled=move || busy.get() || !user.with(|u| u.as_ref().is_some_and(|u| u.counts.succeeded + u.counts.failed + u.counts.cancelled > 0))
                             on:click=move |_| run(Operation::Remove, |_| true)>
                             <Icon name="trash-2"/>"Clear completed"
                         </button>
@@ -526,7 +515,7 @@ fn TransferDirectory(
         }
     });
     view! {
-        <tbody class="transfer-dir" class:is-folded=folded style=indent(depth) node_ref=body>
+        <tbody class="transfer-dir" style=indent(depth) node_ref=body>
             <tr class="transfer-dir__row">
                 <td class="check-col">
                     <SelectAll ids selected=page.selected label=format!("Select all transfers in {short}")/>
@@ -554,7 +543,7 @@ fn TransferDirectory(
                 </td>
                 <td class="transfer-table__progress transfer-dir__count muted">
                     {move || dir.with_value(|dir| folders.with(|folders| {
-                        let n = folders.get(dir).map_or(0, |folder| folder.count);
+                        let n = folders.get(dir).map_or(0, |folder| folder.counts.files);
                         format!("{n} {}", if n == 1 { "file" } else { "files" })
                     }))}
                 </td>
@@ -572,7 +561,7 @@ fn TransferDirectory(
                 </tr>
             </Show>
             <Show when=move || !folded.get() && near.get()>
-                <For each=move || dir.with_value(|dir| folders.with(|folders| folders.get(dir).into_iter().flat_map(|folder| &folder.direct).map(|file| file.id.clone()).collect::<Vec<_>>()))
+                <For each=move || dir.with_value(|dir| folders.with(|folders| folders.get(dir).into_iter().flat_map(|folder| &folder.direct).cloned().collect::<Vec<_>>()))
                     key=String::clone children=move |id: String| view! { <TransferRow id page/> }/>
             </Show>
         </tbody>
@@ -598,12 +587,11 @@ fn phase(state: State) -> Phase {
 }
 
 /// `(variant, icon)` of a state badge.
-pub(super) fn state_badge(state: State) -> (&'static str, &'static str) {
+fn state_badge(state: State) -> (&'static str, &'static str) {
     match Category::of(state) {
         Category::Active if state == State::Requested => ("neutral", "clock"),
         Category::Active => ("primary", "activity"),
-        Category::Queued => ("warning", "clock"),
-        Category::Retrying => ("purple", "rotate-cw"),
+        Category::Queued | Category::Retrying => ("warning", "clock"),
         Category::Succeeded => ("success", "circle-check"),
         Category::Cancelled => ("outline", "ban"),
         Category::Failed => ("danger", "circle-alert"),
@@ -630,7 +618,7 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     let Page {
         direction,
         selected,
-        working,
+        busy,
         connected,
         change,
         details,
@@ -648,7 +636,6 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     });
     let icon = file_icon(&name);
     let state = Memo::new(move |_| file.with(|file| file.state));
-    let removed = Memo::new(move |_| file.with(|file| file.removed));
     let stage = Memo::new(move |_| phase(state.get()));
     let is_selected =
         Memo::new(move |_| id.with_value(|id| selected.with(|selected| selected.contains(id))));
@@ -657,16 +644,15 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let is_download = direction == TransferDirection::Download;
     let actions = Memo::new(move |_| {
-        let (state, removed) = (state.get(), removed.get());
+        let state = state.get();
         (
-            Operation::Retry.permits(direction, state, removed),
-            Operation::Cancel.permits(direction, state, removed),
-            Operation::Remove.permits(direction, state, removed),
-            is_download && !removed && state.is_queued(),
-            is_download && !removed && state == State::Succeeded,
+            Operation::Retry.allows(direction, state),
+            Operation::Cancel.allows(direction, state),
+            Operation::Remove.allows(direction, state),
+            is_download && state.is_queued(),
+            is_download && state == State::Succeeded,
         )
     });
-    let busy = Signal::derive(move || working.with(Option::is_some));
     let act = move |operation: Operation| {
         let entry = file.with_untracked(Entry::new);
         change.run((operation, vec![entry]));
@@ -691,7 +677,7 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
             refreshing.set(false);
         });
     };
-    let base = page.base();
+    let base = config::url_base();
     let reveal_href = format!("{base}/system/files/downloads");
 
     let size = move || {
@@ -752,11 +738,11 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
     };
 
     view! {
-        <tr class="transfer-row" class:is-selected=is_selected class:is-removed=removed
+        <tr class="transfer-row" class:is-selected=is_selected
             data-state=move || state.get().as_str()>
             <td class="check-col">
                 <input type="checkbox" class="checkbox" aria-label=format!("Select {name}")
-                    disabled=removed prop:checked=move || is_selected.get() && !removed.get()
+                    prop:checked=is_selected
                     on:change=move |event| {
                         let checked = event_target_checked(&event);
                         selected.update(|selected| {
@@ -769,13 +755,12 @@ fn TransferRow(id: String, page: Page) -> impl IntoView {
                 <div class="transfer-name">
                     <Icon name=icon class="transfer-name__icon"/>
                     <span class="truncate" title=path>{name.clone()}</span>
-                    {move || removed.get().then(|| view! { <Badge variant="outline" text="Removed"/> })}
                 </div>
                 {move || error.get().map(|error| view! { <div class="text-xs text-danger" role="alert">{error}</div> })}
             </td>
             <td class="num transfer-table__size">{size}</td>
             <td class="transfer-table__progress">{progress}
-                <Show when=move || is_download && Category::of(state.get()) == Category::Failed && !removed.get()>
+                <Show when=move || is_download && Category::of(state.get()) == Category::Failed>
                     <span class="text-xs muted">"No automatic retry"</span>
                 </Show>
             </td>
@@ -909,11 +894,6 @@ fn bytes_transferred(file: &Transfer) -> String {
     let total = util::format_bytes_with(file.size as f64, 1);
     let (size, unit) = total.split_once(' ').unwrap_or((&total, "B"));
     let transferred = util::format_bytes_as_unit(file.bytes_transferred as f64, unit, 1);
-    let transferred = if unit == "B" {
-        transferred.strip_suffix(" B").unwrap_or(&transferred)
-    } else {
-        &transferred
-    };
     format!("{transferred} / {size} {unit}")
 }
 
@@ -989,7 +969,6 @@ fn transfer_details(file: &Transfer) -> impl IntoView + use<> {
         <div class="stack stack--sm transfer-details">
             <div class="cluster">
                 <Badge variant=variant icon=icon text=file.state.label()/>
-                {file.removed.then(|| view! { <Badge variant="outline" text="Removed"/> })}
             </div>
             {(file.direction == TransferDirection::Upload && file.next_attempt_at.is_some()).then(|| view! {
                 <p class="text-sm muted">"Repeated failures paused uploads to this user or requests for this file. After the hold ends, the file waits for an available slot."</p>

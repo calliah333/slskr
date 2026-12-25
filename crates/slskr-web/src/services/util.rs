@@ -6,6 +6,12 @@ use jiff::{
 };
 use wasm_bindgen::{JsCast, JsValue};
 
+pub fn directory_of(filename: &str) -> &str {
+    filename
+        .rsplit_once(['\\', '/'])
+        .map_or("", |(directory, _)| directory)
+}
+
 const SIZES: [&str; 9] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
 
 /// `value` rounded to `decimals`, ties away from zero (like JavaScript's `toFixed`).
@@ -16,9 +22,6 @@ fn round_fixed(value: f64, decimals: usize) -> f64 {
 
 /// Formats a duration in seconds as `MM:SS`, or `HH:MM:SS` from one hour (hours wrap at 24).
 pub fn format_seconds(seconds: f64) -> String {
-    if !seconds.is_finite() {
-        return "Invalid Date".to_string();
-    }
     let total = (seconds.trunc() as i64).rem_euclid(86_400);
     let (hours, minutes, secs) = (total / 3_600, (total % 3_600) / 60, total % 60);
     if seconds >= 3_600.0 {
@@ -28,11 +31,9 @@ pub fn format_seconds(seconds: f64) -> String {
     }
 }
 
-/// Converts `bytes` to `unit` (`"KB"`, ... `"YB"`) rounded to `decimals`; `"{bytes} B"`
-/// for `"B"`.
+/// The number of units in `bytes`, rounded to `decimals`.
 pub fn format_bytes_as_unit(bytes: f64, unit: &str, decimals: usize) -> String {
     match SIZES.iter().position(|size| *size == unit) {
-        Some(0) => format!("{bytes} B"),
         Some(power) => round_fixed(bytes / 1_024f64.powi(power as i32), decimals).to_string(),
         None => "NaN".to_string(),
     }
@@ -300,7 +301,7 @@ pub fn spawn_in(
     });
 }
 
-fn session_storage() -> Option<web_sys::Storage> {
+pub(crate) fn session_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.session_storage().ok().flatten()
 }
 
@@ -472,7 +473,7 @@ mod tests {
     #[test]
     fn formats_bytes() {
         assert_eq!(format_bytes_as_unit(1_234_567.0, "MB", 2), "1.18");
-        assert_eq!(format_bytes_as_unit(512.0, "B", 2), "512 B");
+        assert_eq!(format_bytes_as_unit(512.0, "B", 2), "512");
         assert_eq!(format_bytes_as_unit(1_536.0, "KB", 1), "1.5");
         for (bytes, text) in [
             (0.0, "0 B"),

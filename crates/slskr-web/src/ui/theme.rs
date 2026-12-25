@@ -75,7 +75,7 @@ fn system_query() -> Option<web_sys::MediaQueryList> {
 }
 
 /// Reads the stored choice, keeps `<html class="dark">` in step and provides [`Theme`].
-pub fn install() -> Theme {
+pub fn install() {
     let stored = storage().and_then(|s| s.get_item(THEME_KEY).ok().flatten());
     let choice = RwSignal::new(ThemeChoice::parse(stored.as_deref()));
     let system = system_query();
@@ -114,9 +114,7 @@ pub fn install() -> Theme {
             let _ = root.class_list().toggle_with_force("dark", is_dark);
         }
     });
-    let theme = Theme { choice };
-    provide_context(theme);
-    theme
+    provide_context(Theme { choice });
 }
 
 /// Square icon button cycling light -> dark -> system (sun, moon, monitor icons).

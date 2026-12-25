@@ -83,12 +83,7 @@ impl LiveList {
     pub(super) fn remove(&mut self, ids: &[String]) {
         for id in ids {
             if let Some(changes) = &mut self.since_fetch {
-                match changes.get_mut(id) {
-                    Some(Some(file)) => file.removed = true,
-                    _ => {
-                        changes.insert(id.clone(), None);
-                    }
-                }
+                changes.insert(id.clone(), None);
             }
             self.remove_one(id);
         }

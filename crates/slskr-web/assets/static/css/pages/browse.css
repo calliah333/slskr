@@ -14,7 +14,6 @@
   .browse-layout { grid-template-columns: minmax(16rem, 22rem) minmax(0, 1fr); }
   .browse-tree-card { position: sticky; top: var(--space-4); }
   .browse-tree-card__toggle { display: none !important; }
-  .browse-tree-card__scroll { max-height: calc(100vh - 9rem); }
 }
 .browse-files-pane { min-width: 0; }
 
@@ -202,8 +201,6 @@
 .users-description { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .users-picture { margin: 0; flex: 0 1 16rem; max-width: 100%; }
 .users-picture > img {
-  display: block;
-  max-width: 100%;
   max-height: 20rem;
   border: 1px solid hsl(var(--border));
   border-radius: var(--radius);

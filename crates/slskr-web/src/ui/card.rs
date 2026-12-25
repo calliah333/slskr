@@ -87,21 +87,18 @@ pub fn EmptyState(
     }
 }
 
-/// A stat tile: small muted label above a bold value, optional hint below. Children (e.g.
-/// a `Progress`) go after the value. Put several in `<div class="stats">`.
+/// A stat tile with a label, a value and an optional hint.
 #[component]
 pub fn Stat(
     #[prop(into)] label: String,
     #[prop(into)] value: Signal<String>,
     #[prop(into, optional)] hint: Option<Signal<String>>,
-    #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
     view! {
         <div class="stat">
             <div class="stat__label">{label}</div>
             <div class="stat__value">{move || value.get()}</div>
             {hint.map(|h| view! { <div class="stat__hint">{move || h.get()}</div> })}
-            {children.map(|c| c())}
         </div>
     }
 }

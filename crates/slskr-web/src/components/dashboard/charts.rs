@@ -195,7 +195,7 @@ pub fn HistoryChart(
     } else {
         "Transfer volume over time"
     };
-    if stamps.is_empty() || empty {
+    if empty {
         let message = if errors {
             "No failed transfers in this period"
         } else {
@@ -249,28 +249,20 @@ pub fn HistoryChart(
     );
     let percent = move |amount: f64| {
         let top = scale.with(|(top, _)| *top);
-        if top > 0.0 {
-            (amount / top * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        }
+        (amount / top * 100.0).clamp(0.0, 100.0)
     };
     // About five date labels; the 2nd and 4th are hidden on phones.
     let labels = {
         let wanted = count.clamp(1, 5);
-        let mut indices = (0..wanted)
+        let last = wanted - 1;
+        (0..wanted)
             .map(|k| {
                 if wanted == 1 {
                     0
                 } else {
-                    (k * (count - 1) + (wanted - 1) / 2) / (wanted - 1)
+                    (k * (count - 1) + last / 2) / last
                 }
             })
-            .collect::<Vec<_>>();
-        indices.dedup();
-        let last = indices.len().saturating_sub(1);
-        indices
-            .into_iter()
             .enumerate()
             .map(|(position, index)| {
                 let text = stamps.with_value(|stamps| {
@@ -300,7 +292,7 @@ pub fn HistoryChart(
                     {move || scale.with(|(top, ticks)| {
                         let top = *top;
                         ticks.iter().map(|(tick, label)| {
-                            let bottom = if top > 0.0 { tick / top * 100.0 } else { 0.0 };
+                            let bottom = tick / top * 100.0;
                             view! { <span class="chart__y-label tabular" style:bottom=format!("{bottom}%")>{label.clone()}</span> }
                         }).collect_view()
                     })}
@@ -309,7 +301,7 @@ pub fn HistoryChart(
                     {move || scale.with(|(top, ticks)| {
                         let top = *top;
                         ticks.iter().map(|(tick, _)| {
-                            let bottom = if top > 0.0 { tick / top * 100.0 } else { 0.0 };
+                            let bottom = tick / top * 100.0;
                             view! { <span class="chart__grid" class:chart__grid--base=*tick == 0.0 style:bottom=format!("{bottom}%")></span> }
                         }).collect_view()
                     })}

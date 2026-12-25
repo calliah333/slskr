@@ -169,7 +169,6 @@ pub(crate) struct Entry {
     root: Option<String>,
     size: u64,
     state: State,
-    removed: bool,
     /// When a queued transfer is next tried, if it waits for a set time.
     retry_at: Option<Timestamp>,
     requested_at: Timestamp,
@@ -188,7 +187,6 @@ impl Entry {
             root: file.root.clone(),
             size: file.size,
             state: file.state,
-            removed: file.removed,
             retry_at: file.next_attempt_at,
             requested_at: file.requested_at,
             ended_at: file.ended_at,
@@ -211,7 +209,6 @@ impl Entry {
             && self.root == file.root
             && self.size == file.size
             && self.state == file.state
-            && self.removed == file.removed
             && self.requested_at == file.requested_at
             && self.retry_at == file.next_attempt_at
             && self.ended_at == file.ended_at
@@ -246,7 +243,7 @@ fn count(index: &[Entry], summary: Option<&TransferListSummary>) -> Counts {
     counts
 }
 
-/// Transfer counts by category (removed transfers excluded).
+/// Transfer counts by category.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     files: usize,
@@ -272,9 +269,6 @@ impl Counts {
     }
 
     fn add(&mut self, entry: &Entry) {
-        if entry.removed {
-            return;
-        }
         self.files += 1;
         self.bytes = self.bytes.saturating_add(entry.size);
         match entry.category() {
@@ -288,17 +282,10 @@ impl Counts {
     }
 }
 
-/// One visible file of a directory group.
-#[derive(Clone, Debug, PartialEq)]
-struct FileRef {
-    id: String,
-    removed: bool,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct DirLayout {
     directory: String,
-    files: Vec<FileRef>,
+    files: Vec<String>,
     counts: Counts,
 }
 
@@ -317,12 +304,6 @@ struct UserLayout {
     last_error: Option<(Timestamp, String)>,
 }
 
-fn directory_of(filename: &str) -> &str {
-    filename
-        .rsplit_once(['\\', '/'])
-        .map_or("", |(directory, _)| directory)
-}
-
 /// Groups the matching entries by user, then by remote directory, in first-seen order;
 /// files are sorted by name within a directory.
 fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout> {
@@ -334,7 +315,7 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
     let picked = filter.by_user().then(|| {
         index
             .iter()
-            .filter(|entry| !entry.removed && filter.matches(entry.category()))
+            .filter(|entry| filter.matches(entry.category()))
             .map(|entry| entry.username.as_str())
             .collect::<HashSet<_>>()
     });
@@ -360,32 +341,30 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
                 });
                 users.len() - 1
             });
-        let directory = directory_of(&entry.filename);
+        let directory = util::directory_of(&entry.filename);
         let layout = &mut users[user];
         layout.counts.add(entry);
-        if !entry.removed {
-            if entry.state == State::InProgress {
-                layout.sending = Some(entry.id.clone());
-            }
-            if entry.category() == Category::Queued {
-                layout.oldest_queued = Some(
-                    layout
-                        .oldest_queued
-                        .map_or(entry.requested_at, |at| at.min(entry.requested_at)),
-                );
-            }
-            if entry.category() == Category::Retrying {
-                layout.retry_at = layout.retry_at.min(entry.retry_at).or(entry.retry_at);
-            }
-            if let (Some(ended), Some(error)) = (entry.ended_at, &entry.error)
-                && entry.category() == Category::Failed
-                && layout
-                    .last_error
-                    .as_ref()
-                    .is_none_or(|(last, _)| *last < ended)
-            {
-                layout.last_error = Some((ended, error.clone()));
-            }
+        if entry.state == State::InProgress {
+            layout.sending = Some(entry.id.clone());
+        }
+        if entry.category() == Category::Queued {
+            layout.oldest_queued = Some(
+                layout
+                    .oldest_queued
+                    .map_or(entry.requested_at, |at| at.min(entry.requested_at)),
+            );
+        }
+        if entry.category() == Category::Retrying {
+            layout.retry_at = layout.retry_at.min(entry.retry_at).or(entry.retry_at);
+        }
+        if let (Some(ended), Some(error)) = (entry.ended_at, &entry.error)
+            && entry.category() == Category::Failed
+            && layout
+                .last_error
+                .as_ref()
+                .is_none_or(|(last, _)| *last < ended)
+        {
+            layout.last_error = Some((ended, error.clone()));
         }
         let position = *dir_positions.entry((user, directory)).or_insert_with(|| {
             layout.directories.push(DirLayout {
@@ -397,17 +376,14 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
         });
         layout.directories[position].counts.add(entry);
         names.insert(&entry.id, util::get_file_name(&entry.filename));
-        layout.directories[position].files.push(FileRef {
-            id: entry.id.clone(),
-            removed: entry.removed,
-        });
+        layout.directories[position].files.push(entry.id.clone());
     }
     for user in &mut users {
         for directory in &mut user.directories {
             directory.files.sort_unstable_by(|a, b| {
-                names[a.id.as_str()]
-                    .cmp(names[b.id.as_str()])
-                    .then_with(|| a.id.cmp(&b.id))
+                names[a.as_str()]
+                    .cmp(names[b.as_str()])
+                    .then_with(|| a.cmp(b))
             });
         }
     }
@@ -422,14 +398,7 @@ enum Operation {
 }
 
 impl Operation {
-    fn allows(self, direction: TransferDirection, entry: &Entry) -> bool {
-        self.permits(direction, entry.state, entry.removed)
-    }
-
-    fn permits(self, direction: TransferDirection, state: State, removed: bool) -> bool {
-        if removed {
-            return false;
-        }
+    fn allows(self, direction: TransferDirection, state: State) -> bool {
         match self {
             Self::Retry => direction == TransferDirection::Download && state.is_failed(),
             Self::Cancel => !state.is_complete(),
@@ -450,7 +419,7 @@ struct Page {
     index: RwSignal<Vec<Entry>>,
     layout: Memo<Vec<UserLayout>>,
     selected: RwSignal<HashSet<String>>,
-    working: RwSignal<Option<Operation>>,
+    busy: Signal<bool>,
     connected: Signal<bool>,
     change: Change,
     /// The transfer shown in the details dialog.
@@ -490,7 +459,7 @@ impl Page {
                     .iter()
                     .flat_map(|user| &user.directories)
                     .flat_map(|dir| &dir.files)
-                    .map(|file| file.id.clone())
+                    .cloned()
                     .collect::<HashSet<_>>()
             })
         });
@@ -499,14 +468,10 @@ impl Page {
                 .iter()
                 .filter(|entry| shown.as_ref().is_none_or(|ids| ids.contains(&entry.id)))
                 .filter(|entry| username.is_none_or(|name| entry.username == name))
-                .filter(|entry| operation.allows(self.direction, entry) && keep(entry))
+                .filter(|entry| operation.allows(self.direction, entry.state) && keep(entry))
                 .cloned()
                 .collect()
         })
-    }
-
-    fn base(self) -> String {
-        config::url_base()
     }
 }
 
@@ -582,8 +547,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 .iter()
                 .flat_map(|user| &user.directories)
                 .flat_map(|directory| &directory.files)
-                .filter(|file| !file.removed)
-                .map(|file| file.id.as_str())
+                .map(String::as_str)
                 .collect::<HashSet<_>>();
             if selected
                 .with_untracked(|selected| selected.iter().any(|id| !visible.contains(id.as_str())))
@@ -636,8 +600,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     // bar or a row can unmount while the requests are still running.
     let owner = StoredValue::new(Owner::current().expect("the page has an owner").downgrade());
 
-    // The list is fetched on load, on reconnect and every 30 s; the `transfers` topic
-    // keeps it current in between. A hidden page keeps the list but renders it when shown.
+    // A hidden page keeps the list but renders it when shown.
     let live = StoredValue::new(live::LiveList::new(direction));
     let stale = StoredValue::new(false);
     let render = move || {
@@ -815,7 +778,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         }
         let files = files
             .into_iter()
-            .filter(|file| operation.allows(direction, file))
+            .filter(|file| operation.allows(direction, file.state))
             .collect::<Vec<_>>();
         if files.is_empty() {
             return;
@@ -836,13 +799,14 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
         });
     });
 
+    let busy = Signal::derive(move || working.with(Option::is_some));
     let page = Page {
         direction,
         rows,
         index,
         layout,
         selected,
-        working,
+        busy,
         connected,
         change,
         details,
@@ -874,7 +838,6 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     };
 
     let compact = util::stored(COMPACT_KEY, false);
-    let busy = Signal::derive(move || working.with(Option::is_some));
     let has_failed = Signal::derive(move || counts.with(|counts| counts.failed > 0));
     let has_open = Signal::derive(move || counts.with(|c| c.active + c.queued + c.retrying > 0));
     let has_completed =
@@ -901,7 +864,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 disabled=Signal::derive(move || busy.get() || !has_open.get())
                 loading=Signal::derive(move || working.get() == Some(Operation::Cancel))
                 on_click=Callback::new(move |_| confirm_cancel.set(true))/>
-            <DropdownMenu label="Clear finished transfers" text=Signal::stored("Clear".to_owned()) icon="trash-2" align="end">
+            <DropdownMenu label="Clear finished transfers" text=Signal::stored("Clear".to_owned()) icon="trash-2">
                 <button type="button" class="menu__item" role="menuitem"
                     disabled=move || busy.get() || shown.with(|c| c.succeeded == 0)
                     on:click=move |_| change.run((Operation::Remove,
@@ -930,7 +893,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let filtering =
         Signal::derive(move || filter.get() != Filter::All || query.with(|q| !q.trim().is_empty()));
     let no_matches = Signal::derive(move || layout.with(Vec::is_empty));
-    let base = page.base();
+    let base = config::url_base();
     let (empty_title, empty_href, empty_icon, empty_action) = if is_download {
         (
             "No downloads yet",
@@ -1094,7 +1057,7 @@ fn apply_snapshot(
     });
     let total_speed = list
         .iter()
-        .filter(|file| file.state == State::InProgress && !file.removed)
+        .filter(|file| file.state == State::InProgress)
         .map(|file| file.average_speed)
         .sum::<f64>();
     rows.update_value(|map| {
@@ -1166,7 +1129,7 @@ fn SelectionBar(page: Page) -> impl IntoView {
     let Page {
         direction,
         selected,
-        working,
+        busy,
         connected,
         change,
         ..
@@ -1178,9 +1141,9 @@ fn SelectionBar(page: Page) -> impl IntoView {
                 let (mut retry, mut cancel, mut remove) = (false, false, false);
                 for entry in index.iter().filter(|entry| selected.contains(&entry.id)) {
                     count += 1;
-                    retry |= Operation::Retry.allows(direction, entry);
-                    cancel |= Operation::Cancel.allows(direction, entry);
-                    remove |= Operation::Remove.allows(direction, entry);
+                    retry |= Operation::Retry.allows(direction, entry.state);
+                    cancel |= Operation::Cancel.allows(direction, entry.state);
+                    remove |= Operation::Remove.allows(direction, entry.state);
                 }
                 (count, retry, cancel, remove)
             })
@@ -1190,7 +1153,6 @@ fn SelectionBar(page: Page) -> impl IntoView {
         let files = selected.with_untracked(|selected| page.entries(selected));
         change.run((operation, files));
     };
-    let busy = Signal::derive(move || working.with(Option::is_some));
     view! {
         <Show when=move || info.with(|(count, ..)| *count > 0)>
             <div class="transfers-selection" role="region" aria-label="Selected transfers">
@@ -1231,7 +1193,7 @@ async fn retry(files: Vec<Entry>) -> BTreeSet<String> {
     for ((username, root), files) in requests {
         let body = EnqueueDownloadsRequest {
             downloads: EnqueueDownloads {
-                username: username.clone(),
+                username,
                 files: files
                     .into_iter()
                     .map(|(filename, size)| DownloadFile { filename, size })
@@ -1240,15 +1202,7 @@ async fn retry(files: Vec<Entry>) -> BTreeSet<String> {
             root,
         };
         match api::post::<_, EnqueuedDownloads>("/transfers/downloads", &body).await {
-            Ok(response) => {
-                for failure in response.failed {
-                    errors.insert(if failure.error.is_empty() {
-                        format!("Could not requeue a download from {username}")
-                    } else {
-                        failure.error
-                    });
-                }
-            }
+            Ok(response) => errors.extend(response.failed.into_iter().map(|failure| failure.error)),
             Err(error) => {
                 errors.insert(error.to_string());
             }
@@ -1289,7 +1243,6 @@ mod tests {
             filename: filename.into(),
             size: 10,
             state,
-            removed: false,
             retry_at: None,
             requested_at: Timestamp::UNIX_EPOCH,
             ended_at: None,
@@ -1308,7 +1261,7 @@ mod tests {
                     (
                         user.username.clone(),
                         dir.directory.clone(),
-                        dir.files.iter().map(|file| file.id.clone()).collect(),
+                        dir.files.clone(),
                     )
                 })
             })
@@ -1403,10 +1356,6 @@ mod tests {
             Entry {
                 retry_at: Some(at(100)),
                 ..queued("held", 10)
-            },
-            Entry {
-                removed: true,
-                ..queued("gone", 5)
             },
         ];
         let peers = build_layout(&entries, Filter::All, "");
