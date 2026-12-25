@@ -13,6 +13,7 @@ pub mod error;
 pub mod events;
 pub mod files;
 pub mod logs;
+pub mod query;
 pub mod realtime;
 pub mod rooms;
 pub mod search;
@@ -22,6 +23,7 @@ pub mod settings;
 pub mod setup;
 pub mod shares;
 pub mod telemetry;
+pub mod transfer_query;
 pub mod transfers;
 pub mod users;
 

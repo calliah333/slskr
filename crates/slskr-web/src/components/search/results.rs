@@ -15,9 +15,10 @@ use slskr_types::{
     transfers::{DownloadFile, EnqueueDownloads, EnqueueDownloadsRequest, EnqueuedDownloads},
     users::{self, Directory},
 };
-use wasm_bindgen::JsCast;
 
+use super::filter::{FIELDS, Filter, FilterFields, flags_used};
 use crate::{
+    components::query_fields::FiltersButton,
     services::{
         api,
         util::{self, current_element, detect_separator, spawn_in},
@@ -32,6 +33,8 @@ use crate::{
 const PAGE_SIZE: usize = 10;
 /// Local storage key: whether result folders start collapsed.
 const COLLAPSED_KEY: &str = "slskr-search-folders-collapsed";
+/// Local storage key: whether the filter fields are shown.
+const FIELDS_KEY: &str = "slskr-search-fields-open";
 
 /// A result row: a file of a response, and whether it can not be downloaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,81 +62,6 @@ impl File {
             is_variable_bit_rate: file.is_variable_bit_rate,
             is_locked,
         }
-    }
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-struct Filter {
-    include: Vec<String>,
-    exclude: Vec<String>,
-    cbr: bool,
-    vbr: bool,
-    lossless: bool,
-    lossy: bool,
-    bitrate: u32,
-    depth: u32,
-    size: u64,
-    length: u32,
-    folder_files: usize,
-}
-
-impl Filter {
-    fn parse(text: &str) -> Self {
-        let mut filter = Self::default();
-        for term in text.to_lowercase().split_whitespace() {
-            if let Some((key, value)) = term.split_once(':') {
-                match key {
-                    "minbr" | "minbitrate" => filter.bitrate = value.parse().unwrap_or_default(),
-                    "minbd" | "minbitdepth" => filter.depth = value.parse().unwrap_or_default(),
-                    "minfs" | "minfilesize" => filter.size = value.parse().unwrap_or_default(),
-                    "minlen" | "minlength" => filter.length = value.parse().unwrap_or_default(),
-                    "minfif" | "minfilesinfolder" => {
-                        filter.folder_files = value.parse().unwrap_or_default()
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            match term {
-                "iscbr" => filter.cbr = true,
-                "isvbr" => filter.vbr = true,
-                "islossless" => filter.lossless = true,
-                "islossy" => filter.lossy = true,
-                "-" => {}
-                _ => {
-                    if let Some(exclude) = term.strip_prefix('-') {
-                        filter.exclude.push(exclude.into());
-                    } else {
-                        filter.include.push(term.into());
-                    }
-                }
-            }
-        }
-        filter
-    }
-
-    fn matches(&self, file: &users::File) -> bool {
-        let sample_rate = file.sample_rate.unwrap_or_default();
-        let bit_depth = file.bit_depth.unwrap_or_default();
-        if (self.cbr && file.is_variable_bit_rate != Some(false))
-            || (self.vbr && file.is_variable_bit_rate != Some(true))
-            || (self.lossless && (sample_rate == 0 || bit_depth == 0))
-            || (self.lossy && (sample_rate != 0 || bit_depth != 0))
-            || file.bit_rate.is_some_and(|rate| rate < self.bitrate)
-            || file.bit_depth.is_some_and(|depth| depth < self.depth)
-            || file
-                .duration_seconds()
-                .is_some_and(|length| length < self.length)
-            || file.size < self.size
-        {
-            return false;
-        }
-        if self.include.is_empty() && self.exclude.is_empty() {
-            return true;
-        }
-        let filename = file.filename.to_lowercase();
-        self.include.iter().all(|term| filename.contains(term))
-            && !self.exclude.iter().any(|term| filename.contains(term))
     }
 }
 
@@ -221,7 +149,7 @@ fn folders(response: &SearchResponse, filter: &Filter, hide_locked: bool) -> Vec
         } else {
             response.locked_files.len()
         };
-    if count < filter.folder_files {
+    if !filter.matches_count(count) {
         return Vec::new();
     }
     let mut dirs: BTreeMap<&str, Vec<File>> = BTreeMap::new();
@@ -230,7 +158,7 @@ fn folders(response: &SearchResponse, filter: &Filter, hide_locked: bool) -> Vec
             continue;
         }
         for file in rows {
-            if !filter.matches(file) {
+            if !filter.matches(&response.username, file) {
                 continue;
             }
             let directory = util::directory_of(&file.filename);
@@ -403,30 +331,8 @@ pub(super) fn SearchResults(
             hidden.insert(username);
         });
     });
-    let help_open = RwSignal::new(false);
-    let help_root = NodeRef::<leptos::html::Div>::new();
-    let outside = window_event_listener(leptos::ev::mousedown, move |event| {
-        if !help_open.get_untracked() {
-            return;
-        }
-        let target = event
-            .target()
-            .and_then(|target| target.dyn_into::<web_sys::Node>().ok());
-        if let (Some(root), Some(target)) = (help_root.get_untracked(), target)
-            && !root.contains(Some(&target))
-        {
-            help_open.set(false);
-        }
-    });
-    let escape = window_event_listener(leptos::ev::keydown, move |event| {
-        if event.key() == "Escape" && help_open.get_untracked() {
-            help_open.set(false);
-        }
-    });
-    on_cleanup(move || {
-        outside.remove();
-        escape.remove();
-    });
+    let fields_open = util::stored(FIELDS_KEY, false);
+    let flags = Signal::derive(move || text.with(|text| flags_used(text)));
     let clear_filters = move || {
         text.set(String::new());
         free_only.set(false);
@@ -472,29 +378,9 @@ pub(super) fn SearchResults(
                                     placeholder="Filter, e.g. flac -live minbitrate:320"
                                     prop:value=text on:input=move |event| text.set(event_target_value(&event))/>
                             </div>
-                            <Button icon="x" label="Clear filter" disabled=Signal::derive(move || text.with(String::is_empty))
+                            <Button icon="x" label="Clear filter" class="hide-sm" disabled=Signal::derive(move || text.with(String::is_empty))
                                 on_click=Callback::new(move |_| text.set(String::new()))/>
-                        </div>
-                        <div class="dropdown results-help" node_ref=help_root>
-                            <Button icon="circle-help" label="Filter syntax" pressed=Signal::derive(move || help_open.get())
-                                on_click=Callback::new(move |_| help_open.update(|open| *open = !*open))/>
-                            <Show when=move || help_open.get()>
-                                <div class="popover results-help__popover" role="dialog" aria-label="Filter syntax">
-                                    <p class="font-semibold">"Filter syntax"</p>
-                                    <p class="muted text-xs">"Separate terms with spaces; a file must match all of them."</p>
-                                    <dl class="results-help__list">
-                                        <dt><code>"word"</code></dt><dd>"File path contains word"</dd>
-                                        <dt><code>"-word"</code></dt><dd>"File path does not contain word"</dd>
-                                        <dt><code>"islossless"</code>" "<code>"islossy"</code></dt><dd>"Lossless (has bit depth and sample rate) or lossy files"</dd>
-                                        <dt><code>"iscbr"</code>" "<code>"isvbr"</code></dt><dd>"Constant or variable bit rate"</dd>
-                                        <dt><code>"minbitrate:320"</code></dt><dd>"At least this many kbps (also minbr)"</dd>
-                                        <dt><code>"minbitdepth:24"</code></dt><dd>"At least this bit depth (also minbd)"</dd>
-                                        <dt><code>"minfilesize:N"</code></dt><dd>"At least N bytes (also minfs)"</dd>
-                                        <dt><code>"minlength:N"</code></dt><dd>"At least N seconds long (also minlen)"</dd>
-                                        <dt><code>"minfilesinfolder:8"</code></dt><dd>"Users with at least this many files (also minfif)"</dd>
-                                    </dl>
-                                </div>
-                            </Show>
+                            <FiltersButton query=text fields=FIELDS open=fields_open extra=flags/>
                         </div>
                         <label class="sr-only" for="search-result-sort">"Sort results"</label>
                         <select id="search-result-sort" class="select select--auto results-sort"
@@ -503,6 +389,7 @@ pub(super) fn SearchResults(
                             <option value="queue" selected=move || sort_by_queue.get()>"Shortest queue"</option>
                         </select>
                     </div>
+                    <Show when=move || fields_open.get()><FilterFields text/></Show>
                     <div class="results-toolbar__row results-toolbar__toggles">
                         <Switch checked=hide_locked on_change=Callback::new(move |value| hide_locked.set(value)) label="Hide locked"/>
                         <Switch checked=free_only on_change=Callback::new(move |value| free_only.set(value)) label="Only free slots"/>

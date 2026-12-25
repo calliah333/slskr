@@ -11,6 +11,7 @@
 
 mod groups;
 mod live;
+mod search;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -18,12 +19,14 @@ use gloo_net::http::Method;
 use jiff::Timestamp;
 use leptos::{prelude::*, task::spawn_local_scoped_with_cancellation};
 use slskr_types::shares::Share;
+use slskr_types::transfer_query::{Searchable, TransferQuery};
 use slskr_types::transfers::{
     CompletedFilter, DownloadFile, EnqueueDownloads, EnqueueDownloadsRequest, EnqueuedDownloads,
     Transfer, TransferDirection, TransferListSummary, TransferState as State,
 };
 
 use crate::{
+    components::query_fields::QueryFields,
     config,
     services::{
         api,
@@ -174,13 +177,8 @@ pub(crate) struct Entry {
     requested_at: Timestamp,
     ended_at: Option<Timestamp>,
     error: Option<String>,
-    /// See [`haystack`].
-    haystack: String,
-}
-
-/// What the text filter searches: `username\nfilename` in lower case.
-fn haystack(file: &Transfer) -> String {
-    format!("{}\n{}", file.username, file.filename).to_lowercase()
+    /// What the search looks at.
+    searchable: Searchable,
 }
 
 impl Entry {
@@ -196,7 +194,7 @@ impl Entry {
             requested_at: file.requested_at,
             ended_at: file.ended_at,
             error: file.error.clone(),
-            haystack: haystack(file),
+            searchable: Searchable::new(file),
         }
     }
 
@@ -309,10 +307,11 @@ struct UserLayout {
     last_error: Option<(Timestamp, String)>,
 }
 
-/// Groups the matching entries by user, then by remote directory, in first-seen order;
-/// files are sorted by name within a directory.
-fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout> {
-    let query = query.trim().to_lowercase();
+/// Groups the entries matching the state filter and the search `text` by user, then
+/// by remote directory, in first-seen order; files are sorted by name within a directory.
+fn build_layout(index: &[Entry], filter: Filter, text: &str) -> Vec<UserLayout> {
+    let query = TransferQuery::parse(text);
+    let now = Timestamp::now();
     let mut users = Vec::<UserLayout>::new();
     let mut user_positions = HashMap::<&str, usize>::new();
     let mut dir_positions = HashMap::<(usize, &str), usize>::new();
@@ -329,7 +328,7 @@ fn build_layout(index: &[Entry], filter: Filter, query: &str) -> Vec<UserLayout>
             Some(users) => users.contains(entry.username.as_str()),
             None => filter.matches(entry.category()),
         };
-        if !shown || (!query.is_empty() && !entry.haystack.contains(&query)) {
+        if !shown || !query.matches(&entry.searchable, now) {
             continue;
         }
         let user = *user_positions
@@ -520,7 +519,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     let is_download = direction == TransferDirection::Download;
     let noun = if is_download { "download" } else { "upload" };
 
-    // The text filter applies to the loaded rows at once, and to the daemon's list (so
+    // The search applies to the loaded rows at once, and to the daemon's list (so
     // that pages hold only matches) once typing pauses.
     let server_query = RwSignal::new(query.with_untracked(|q| q.trim().to_lowercase()));
     let query_edits = StoredValue::new(0_u64);
@@ -673,7 +672,10 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 .map(|(_, etag)| etag.clone())
         });
         live.update_value(|live| {
-            live.begin_fetch(page == 0, server_query.get_untracked());
+            live.begin_fetch(
+                page == 0,
+                server_query.with_untracked(|text| TransferQuery::parse(text)),
+            );
         });
         fetch_summary();
         spawn_in(owner, async move {
@@ -857,6 +859,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
     };
 
     let compact = util::stored(COMPACT_KEY, false);
+    let fields_open = util::stored(search::OPEN_KEY, false);
     // Retrying acts on the loaded rows.
     let is_failed = |entry: &Entry| entry.category() == Category::Failed;
     let has_failed = Memo::new(move |_| index.with(|index| index.iter().any(is_failed)));
@@ -945,12 +948,7 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
 
             <div class="card card--compact transfers-toolbar">
                 <div class="card__content toolbar">
-                    <div class="input-icon grow">
-                        <Icon name="search"/>
-                        <input class="input" type="search" aria-label=format!("Filter {noun}s")
-                            placeholder="Filter by user or file name" aria-keyshortcuts="/" title="Press / to filter"
-                            prop:value=query on:input=move |event| query.set(event_target_value(&event))/>
-                    </div>
+                    <search::SearchBox query open=fields_open noun/>
                     <div class="tabs transfers-filter" role="group" aria-label="Filter by state">
                         {Filter::ALL.into_iter().map(|option| {
                             let label = option.display_label(is_download);
@@ -976,6 +974,9 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                             on_click=Callback::new(move |_| compact.update(|value| *value = !*value))/>
                     </div>
                 </div>
+                <Show when=move || fields_open.get()>
+                    <div class="card__content stack stack--sm transfers-filters"><QueryFields query fields=search::FIELDS id="transfers"/></div>
+                </Show>
             </div>
 
             {move || load_error.get().map(|error| view! {
@@ -1040,9 +1041,10 @@ pub fn Transfers(direction: TransferDirection) -> impl IntoView {
                 actions=vec![
                     ModalAction::new("Keep them"),
                     ModalAction::new("Cancel all").negative().on_click(move || {
-                        let text = query.with_untracked(|query| query.trim().to_lowercase());
-                        change.run((Operation::Cancel,
-                            page.targets(Operation::Cancel, None, |entry| entry.haystack.contains(&text))));
+                        let query = query.with_untracked(|text| TransferQuery::parse(text));
+                        let now = Timestamp::now();
+                        change.run((Operation::Cancel, page.targets(Operation::Cancel, None,
+                            |entry| query.matches(&entry.searchable, now))));
                     }),
                 ]>
                 <p>{move || {
@@ -1265,19 +1267,16 @@ mod tests {
     use super::*;
 
     fn entry(id: &str, username: &str, filename: &str, state: State) -> Entry {
-        Entry {
-            root: None,
-            id: id.into(),
-            username: username.into(),
-            filename: filename.into(),
-            size: 10,
-            state,
-            retry_at: None,
-            requested_at: Timestamp::UNIX_EPOCH,
-            ended_at: None,
-            error: None,
-            haystack: format!("{username}\n{filename}").to_lowercase(),
-        }
+        let file = serde_json::json!({
+            "id": id,
+            "username": username,
+            "direction": TransferDirection::Download,
+            "filename": filename,
+            "size": 10,
+            "state": state,
+            "requested_at": Timestamp::UNIX_EPOCH,
+        });
+        Entry::new(&serde_json::from_value(file).unwrap())
     }
 
     type Row = (String, String, Vec<String>);
@@ -1340,6 +1339,10 @@ mod tests {
         assert_eq!(
             rows(&build_layout(&index, Filter::All, " SONG ")),
             vec![row("alice", "@@x", &["2"])]
+        );
+        assert_eq!(
+            rows(&build_layout(&index, Filter::All, "user:bob -file:a.")),
+            vec![row("bob", "@@a\\Dir", &["1"])]
         );
         assert!(build_layout(&index, Filter::Queued, "").is_empty());
     }

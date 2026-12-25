@@ -66,13 +66,10 @@ const fn direction<const UPLOAD: bool>() -> TransferDirection {
     }
 }
 
-/// A list query as given: an empty `username` or `query` is none, and `query` is lowered.
+/// A list query as given: an empty `username` or `query` is none.
 fn list_filter(Query(mut filter): Query<ListFilter>) -> ListFilter {
     filter.username = filter.username.filter(|name| !name.is_empty());
-    filter.query = filter
-        .query
-        .map(|query| query.trim().to_lowercase())
-        .filter(|query| !query.is_empty());
+    filter.query = filter.query.filter(|query| !query.is_empty());
     filter
 }
 
@@ -111,11 +108,15 @@ async fn list<const UPLOAD: bool>(
     let direction = direction::<UPLOAD>();
     let filter = list_filter(query);
     let username = filter.username.clone();
-    let revision = transfers.idle_list_revision(direction, username.as_deref());
+    // Without a write, an age term still changes the list.
+    let has_age = filter.query.as_ref().is_some_and(|query| query.has_age());
+    let revision = transfers
+        .idle_list_revision(direction, username.as_deref())
+        .filter(|_| !has_age);
     // A weak tag works across compression variants. Scope it to this list and daemon instance.
     let tag = revision.map(|revision| {
         let user = Sha256::digest(username.as_deref().unwrap_or_default().as_bytes());
-        let text = Sha256::digest(filter.query.as_deref().unwrap_or_default().as_bytes());
+        let text = Sha256::digest(format!("{:?}", filter.query));
         format!(
             "W/\"{}-{revision}-{UPLOAD}-{}-{}-{}-{}-{user:x}-{text:x}\"",
             transfers.0.list_epoch,

@@ -232,20 +232,6 @@
 .results-filter > .input-icon { flex: 1 1 auto; }
 .results-toolbar__toggles { gap: var(--space-2) var(--space-5); }
 .results-toolbar__count { margin-left: auto; min-height: 2.25rem; display: flex; align-items: center; }
-.results-help__popover {
-  top: calc(100% + 0.25rem);
-  right: 0;
-  width: min(26rem, calc(100vw - 2rem));
-}
-.results-help__list {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: var(--space-2) var(--space-3);
-  margin: var(--space-3) 0 0;
-  font-size: 0.75rem;
-}
-.results-help__list > dt { white-space: nowrap; }
-.results-help__list > dd { margin: 0; color: hsl(var(--muted-foreground)); }
 
 @media (max-width: 639px) {
   /* Phones: the state badge shows only its icon (the label stays in its title). */

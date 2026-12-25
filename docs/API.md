@@ -212,10 +212,10 @@ Outside `/api`: `GET {url_base}/health` answers `200` without authentication, an
 With `recent_completed`, transfer lists return every active transfer and at most that
 many completed transfers, newest first by end time, skipping the first `completed_offset`
 (pages). `completed` picks which completed transfers: `all`, `succeeded`, `failed` (every
-other final state) or `none`. `query` keeps transfers whose user or file name contains
-the text, ignoring case. The summary counts every transfer in the list by state, as
-stored; without `username` and `query` it reads counts kept as rows change, so it stays
-cheap on lists with hundreds of thousands of rows.
+other final state) or `none`. `query` [searches](#searching-transfers) the list. The
+summary counts every transfer in the list by state, as stored; without `username` and
+`query` it reads counts kept as rows change, so it stays cheap on lists with hundreds of
+thousands of rows.
 
 Without `recent_completed` and `query`, the whole list is sent while it is read, so
 transfers that change meanwhile appear in either state and an error cuts the response
@@ -227,6 +227,27 @@ the snapshot on a bodyless `304`. Lists with live transfers or changing elapsed 
 return a fresh snapshot without a tag. The daemon tracks its own writes to each list
 (downloads and uploads separately), so a change to one list leaves the other's tag valid.
 Stop the daemon before editing its transfer database directly.
+
+### Searching transfers
+
+`query` on the transfer lists and their summaries holds terms separated by spaces. A
+transfer must match every term, in any order; case is ignored.
+
+| Term | Keeps transfers |
+| --- | --- |
+| `word` | whose user name or path contains it |
+| `"two words"` | whose user name or path contains the phrase; also turns off the meaning of `-`, `NOT` and `:` |
+| `user:bob` | whose user name contains it |
+| `folder:album` | whose folder path (up to its last separator) contains it |
+| `file:track` | whose file name contains it |
+| `ext:flac,mp3` | whose file name has one of these extensions |
+| `error:reset` | whose error contains it |
+| `minsize:10mb`, `maxsize:1.5gb` | of at least or at most this size: bytes, or `kb`, `mb`, `gb`, `tb` of 1024 |
+| `newer:7d`, `older:12h` | that ended (or, while active, were requested) within or before this time: `h`, `d`, `w`, `m` (30 days), `y` (365 days) |
+
+A leading `-`, or `NOT` in capitals before a term, keeps the transfers the term does not
+match (`-live`, `NOT live`, `-ext:mp3`), and values can be quoted (`folder:"two words"`). A term without a value is ignored, and one with a
+value its key cannot have (`newer:soon`) is searched for as text.
 
 ### Upload capacity
 

@@ -6,15 +6,19 @@
 //! kept and applied again on top of its result; the last event about a transfer is always
 //! its newest state, because the daemon publishes every change.
 
-use slskr_types::transfers::{Transfer, TransferDirection};
+use jiff::Timestamp;
+use slskr_types::{
+    transfer_query::{Searchable, TransferQuery},
+    transfers::{Transfer, TransferDirection},
+};
 
 pub(super) struct LiveList {
     direction: TransferDirection,
     /// Whether the newest completed transfers are shown: only then do transfers that
     /// complete join the list (on later pages they belong to page one).
     first_page: bool,
-    /// The lower-case text the daemon filters the list by; other transfers stay out.
-    query: String,
+    /// What the daemon searches the list for; other transfers stay out.
+    query: TransferQuery,
     /// In the order of the list route: downloads as requested; uploads active first, then
     /// completed ones newest first.
     list: Vec<Transfer>,
@@ -28,7 +32,7 @@ impl LiveList {
         Self {
             direction,
             first_page: true,
-            query: String::new(),
+            query: TransferQuery::default(),
             list: Vec::new(),
             since_fetch: None,
         }
@@ -44,7 +48,7 @@ impl LiveList {
 
     /// A fetch of the first or a later page filtered by `query` starts; changes from now on
     /// are applied again on top of its result.
-    pub(super) fn begin_fetch(&mut self, first_page: bool, query: String) {
+    pub(super) fn begin_fetch(&mut self, first_page: bool, query: TransferQuery) {
         self.first_page = first_page;
         self.query = query;
         self.since_fetch = Some(Vec::new());
@@ -94,7 +98,10 @@ impl LiveList {
     }
 
     fn upsert(&mut self, file: Transfer) {
-        if !super::haystack(&file).contains(&self.query) {
+        if !self
+            .query
+            .matches(&Searchable::new(&file), Timestamp::now())
+        {
             return;
         }
         if file.removed {
@@ -142,7 +149,6 @@ fn record(changes: &mut Vec<(String, Option<Transfer>)>, id: &str, change: Optio
 
 #[cfg(test)]
 mod tests {
-    use jiff::Timestamp;
     use slskr_types::transfers::TransferState;
 
     use super::*;
@@ -169,7 +175,7 @@ mod tests {
         use TransferState::*;
         let down = |id, state| transfer(id, TransferDirection::Download, state);
         let mut live = LiveList::new(TransferDirection::Download);
-        live.begin_fetch(true, String::new());
+        live.begin_fetch(true, TransferQuery::default());
         assert!(live.is_fetching());
         // Events arrive while the request runs.
         live.update(&[down("b", InProgress)]);
@@ -193,7 +199,7 @@ mod tests {
         use TransferState::*;
         let names: Vec<String> = (0..20).map(|n| n.to_string()).collect();
         let mut live = LiveList::new(TransferDirection::Download);
-        live.begin_fetch(true, String::new());
+        live.begin_fetch(true, TransferQuery::default());
         for state in [QueuedLocally, InProgress] {
             for id in &names {
                 live.update(&[transfer(id, TransferDirection::Download, state)]);
@@ -206,7 +212,7 @@ mod tests {
         // The upload that completed last leads the completed ones.
         let up = |id, state| transfer(id, TransferDirection::Upload, state);
         let mut live = LiveList::new(TransferDirection::Upload);
-        live.begin_fetch(true, String::new());
+        live.begin_fetch(true, TransferQuery::default());
         live.update(&[up("a", InProgress), up("b", InProgress)]);
         live.update(&[up("b", Succeeded)]);
         live.update(&[up("a", Succeeded)]);
@@ -231,7 +237,7 @@ mod tests {
         use TransferState::*;
         let up = |id, state| transfer(id, TransferDirection::Upload, state);
         let mut live = LiveList::new(TransferDirection::Upload);
-        live.begin_fetch(true, String::new());
+        live.begin_fetch(true, TransferQuery::default());
         live.finish_fetch(vec![up("a", InProgress), up("old", Succeeded)]);
         live.update(&[up("b", QueuedLocally)]);
         assert_eq!(ids(&live), ["a", "b", "old"]);

@@ -3,9 +3,10 @@
 .transfers-header { margin-bottom: 0; }
 .transfers-summary:empty { display: none; }
 
-/* Toolbar: search grows, the state filter and the view buttons wrap below it on phones. */
+/* Toolbar: search on its own line, the state filter and the view buttons below it. */
 .transfers-toolbar .toolbar { margin-bottom: 0; }
-.transfers-toolbar .input-icon { flex-basis: 12rem; }
+.transfers-search { flex: 1 1 100%; }
+.transfers-toolbar > .transfers-filters { padding-top: 0; }
 .transfers-filter { max-width: 100%; }
 .transfers-tab-count {
   min-width: 1.25rem;
@@ -24,7 +25,6 @@
 }
 .transfers-view { margin-left: auto; }
 @media (max-width: 639px) {
-  .transfers-toolbar .input-icon { flex-basis: 100%; }
   .transfers-toolbar .transfers-filter { min-width: 0; width: 100%; flex-wrap: wrap; }
   .transfers-filter .tabs__tab { flex: 1 1 auto; justify-content: center; min-height: 2.75rem; }
   .transfers-view { margin-left: 0; }

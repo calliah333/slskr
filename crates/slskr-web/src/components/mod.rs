@@ -4,6 +4,7 @@ pub mod chat;
 pub mod dashboard;
 mod directory_picker;
 mod login_form;
+pub mod query_fields;
 pub mod rooms;
 pub mod search;
 mod setup;

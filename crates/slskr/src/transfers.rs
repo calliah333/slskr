@@ -69,6 +69,8 @@ struct Inner {
     users: UserService,
     shares: ShareService,
     db: Database,
+    /// Searches of the lists: one can read every row, which must not hold up writes.
+    search_db: Database,
     list_epoch: Uuid,
     /// Per direction, bumped after every write to that direction's stored transfers (see
     /// [`TransferService::wrote`]), so a write to one list does not invalidate the other's ETag.
@@ -346,12 +348,14 @@ impl TransferService {
         shares: &ShareService,
     ) -> anyhow::Result<Self> {
         let path = core.paths.db_dir.join("transfers.db");
+        let db = Database::open(&path, store::MIGRATIONS)?;
         Ok(Self(Arc::new(Inner {
             core: core.clone(),
             events: events.clone(),
             users: users.clone(),
             shares: shares.clone(),
-            db: Database::open(&path, store::MIGRATIONS)?,
+            search_db: db.reader()?,
+            db,
             list_epoch: Uuid::new_v4(),
             list_revisions: Default::default(),
             runtime: Mutex::default(),
@@ -472,6 +476,15 @@ impl TransferService {
 
     pub fn database(&self) -> &Database {
         &self.0.db
+    }
+
+    /// The connection to read a list or its summary with `filter`.
+    fn list_database(&self, filter: &store::ListFilter) -> &Database {
+        if filter.query.is_some() {
+            &self.0.search_db
+        } else {
+            &self.0.db
+        }
     }
 
     async fn ready(&self) -> anyhow::Result<()> {
@@ -1592,7 +1605,8 @@ impl TransferService {
     ) -> anyhow::Result<Vec<Transfer>> {
         self.ready().await?;
         let include_removed = filter.include_removed;
-        let mut transfers = store::list(self.database(), direction, filter).await?;
+        let database = self.list_database(&filter);
+        let mut transfers = store::list(database, direction, filter).await?;
         self.overlay(&mut transfers);
         if !include_removed {
             transfers.retain(|t| !t.removed);
@@ -1623,7 +1637,7 @@ impl TransferService {
         filter: store::ListFilter,
     ) -> anyhow::Result<Vec<TransferStateCount>> {
         self.ready().await?;
-        store::summary(self.database(), direction, filter).await
+        store::summary(self.list_database(&filter), direction, filter).await
     }
 
     async fn find(

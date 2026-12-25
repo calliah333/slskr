@@ -200,7 +200,6 @@ summary { cursor: pointer; }
 .text-xs { font-size: 0.75rem; line-height: 1rem; }
 .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
 .font-medium { font-weight: 500; }
-.font-semibold { font-weight: 600; }
 .mono { font-family: var(--font-mono); }
 .tabular { font-variant-numeric: tabular-nums; }
 .text-center { text-align: center; }
@@ -656,6 +655,13 @@ summary { cursor: pointer; }
 /* A toolbar above a table: count on the left, search + actions on the right. */
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-bottom: var(--space-3); }
 .toolbar > .grow { min-width: min(100%, 12rem); }
+/* The "Filters" of a search box (components/query_fields.rs). */
+.query-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 11.5rem), 1fr));
+  gap: var(--space-3);
+}
+@media (max-width: 639px) { .query-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* ---------- stat ---------- */
 .stats { display: grid; gap: var(--space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); }
