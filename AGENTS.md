@@ -2,13 +2,15 @@
 
 slskr is a Soulseek client daemon with a browser UI: `crates/soulseek` (Tokio wire protocol
 library), `crates/slskr-types` (HTTP and live event types, shared with the UI),
-`crates/slskr` (daemon: routes, services, SQLite) and `crates/slskr-web` (Leptos UI).
+`crates/slskr` (daemon: routes, services, SQLite), `crates/slskr-bin` (the executable, with
+the UI embedded) and `crates/slskr-web` (Leptos UI).
 [README.md](README.md) covers setup; [docs/API.md](docs/API.md) and
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md) are the user-facing references.
 
-Run `scripts/check.sh` before you finish (`--ui` also builds the UI). Its tests enforce the
-API and configuration references, crate boundaries, JSON conventions, the UI design rules
-and doc links, and each failure says what to change.
+Run `scripts/check.sh` before you finish (`--ui` also builds the UI and
+`target/debug/slskr`, and finds code only tests use). Its tests enforce the API and
+configuration references, crate boundaries, JSON conventions, the UI design rules and doc
+links, and each failure says what to change.
 
 What the checks cannot judge:
 
