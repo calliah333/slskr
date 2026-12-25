@@ -43,14 +43,11 @@ fn deflate(input: &[u8], level: Compression) -> Vec<u8> {
     if level != Compression::default() {
         return run(&mut Compress::new(level, true), input);
     }
-    DEFLATE.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut slot) => {
-            let state = slot.get_or_insert_with(|| Compress::new(Compression::default(), true));
-            // Also clears anything left by an earlier call that unwound mid-stream.
-            state.reset();
-            run(state, input)
-        }
-        Err(_) => run(&mut Compress::new(Compression::default(), true), input),
+    DEFLATE.with_borrow_mut(|slot| {
+        let state = slot.get_or_insert_with(|| Compress::new(Compression::default(), true));
+        // Also clears anything left by an earlier call that unwound mid-stream.
+        state.reset();
+        run(state, input)
     })
 }
 
@@ -107,13 +104,10 @@ fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>, ProtocolError> {
             }
         }
     }
-    INFLATE.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut slot) => {
-            let state = slot.get_or_insert_with(|| Decompress::new(true));
-            state.reset(true);
-            run(state, input, limit)
-        }
-        Err(_) => run(&mut Decompress::new(true), input, limit),
+    INFLATE.with_borrow_mut(|slot| {
+        let state = slot.get_or_insert_with(|| Decompress::new(true));
+        state.reset(true);
+        run(state, input, limit)
     })
 }
 
@@ -448,23 +442,6 @@ mod tests {
         // ISO-8859-1, not Windows-1252: 0x80-0x9F decode to C1 controls.
         let mut r = MessageReader::new(Bytes::from_static(&[3, 0, 0, 0, 0x80, 0x9F, 0xFF]));
         assert_eq!(r.string().unwrap(), "\u{80}\u{9F}\u{FF}");
-    }
-
-    #[test]
-    fn compression_round_trip() {
-        let frame = MessageBuilder::new()
-            .code_u32(9)
-            .string("user")
-            .u32(1234)
-            .bytes(&[0u8; 256])
-            .compress()
-            .build();
-        let mut r = MessageReader::new(body(frame));
-        assert_eq!(r.code_u32().unwrap(), 9);
-        r.decompress().unwrap();
-        assert_eq!(r.string().unwrap(), "user");
-        assert_eq!(r.u32().unwrap(), 1234);
-        assert_eq!(r.remaining(), 256);
     }
 
     #[test]

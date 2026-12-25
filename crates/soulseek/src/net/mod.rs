@@ -8,7 +8,8 @@ pub(crate) mod waiter;
 pub(crate) mod test_support {
     use std::net::{Ipv4Addr, SocketAddr};
 
-    use bytes::{Bytes, BytesMut};
+    use crate::protocol::{codec::MessageBuilder, codes::ServerCode};
+    use bytes::{Buf, Bytes, BytesMut};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -23,6 +24,22 @@ pub(crate) mod test_support {
 
         pub(crate) fn addr(&self) -> SocketAddr {
             self.0.local_addr().unwrap()
+        }
+        pub(crate) async fn accept_login(&self, supporter: bool) -> TcpStream {
+            let mut stream = self.accept().await;
+            for code in [ServerCode::Login, ServerCode::SetListenPort] {
+                assert_eq!(read_frame(&mut stream).await.get_u32_le(), code as u32);
+            }
+            let login = MessageBuilder::new()
+                .code_u32(ServerCode::Login as u32)
+                .bool(true)
+                .string("")
+                .ip(Ipv4Addr::LOCALHOST)
+                .string("")
+                .bool(supporter)
+                .build();
+            stream.write_all(&login).await.unwrap();
+            stream
         }
 
         pub(crate) async fn accept(&self) -> TcpStream {

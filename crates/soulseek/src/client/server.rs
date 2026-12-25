@@ -711,7 +711,6 @@ fn dispatch(client: &SoulseekClient, active: &mut Active, message: ServerIncomin
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
-    use std::net::Ipv4Addr;
 
     use bytes::Buf;
     use tokio_util::sync::CancellationToken;
@@ -756,24 +755,7 @@ mod tests {
             )
         };
         let server = async {
-            let mut stream = server.accept().await;
-            assert_eq!(
-                read_frame(&mut stream).await.get_u32_le(),
-                ServerCode::Login as u32
-            );
-            assert_eq!(
-                read_frame(&mut stream).await.get_u32_le(),
-                ServerCode::SetListenPort as u32
-            );
-            let login = MessageBuilder::new()
-                .code_u32(ServerCode::Login as u32)
-                .bool(true)
-                .string("")
-                .ip(Ipv4Addr::LOCALHOST)
-                .string("")
-                .bool(true)
-                .build();
-            write_frame(&mut stream, &login[4..]).await;
+            let stream = server.accept_login(true).await;
             close.await.unwrap();
             drop(stream);
         };
@@ -824,24 +806,7 @@ mod tests {
         );
         let mut events = client.subscribe();
         let protocol = async {
-            let mut stream = server.accept().await;
-            assert_eq!(
-                read_frame(&mut stream).await.get_u32_le(),
-                ServerCode::Login as u32
-            );
-            assert_eq!(
-                read_frame(&mut stream).await.get_u32_le(),
-                ServerCode::SetListenPort as u32
-            );
-            let login = MessageBuilder::new()
-                .code_u32(ServerCode::Login as u32)
-                .bool(true)
-                .string("")
-                .ip(Ipv4Addr::LOCALHOST)
-                .string("")
-                .bool(false)
-                .build();
-            write_frame(&mut stream, &login[4..]).await;
+            let mut stream = server.accept_login(false).await;
             let message = MessageBuilder::new()
                 .code_u32(ServerCode::PrivateMessage as u32)
                 .u32(42)

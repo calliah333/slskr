@@ -99,12 +99,7 @@ impl RateLimiter {
     }
 
     pub async fn acquire(&self, wanted: usize) -> Reservation<'_> {
-        if wanted == 0 {
-            return Reservation {
-                limiter: None,
-                remaining: 0,
-            };
-        }
+        debug_assert!(wanted > 0);
         // Without a limit nobody waits; do not serialize callers.
         let _turn = if self.bucket.locked().rate == 0 {
             None
@@ -184,14 +179,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn unlimited_grants_everything_and_zero_consumes_nothing() {
+    async fn unlimited_grants_everything() {
         let limiter = RateLimiter::new(0);
         assert_eq!(take(&limiter, usize::MAX).await, usize::MAX);
         limiter.set_rate(5);
         let start = Instant::now();
-        assert_eq!(take(&limiter, 0).await, 0);
         assert_eq!(take(&limiter, 5).await, 5);
-        assert_eq!(take(&limiter, 0).await, 0);
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 

@@ -125,20 +125,17 @@ async fn handle_init(client: Weak<ClientInner>, stop: &CancellationToken, mut co
         .server
         .with_live_listener(client.inner(), stop, || match init {
             InitIncoming::PierceFirewall(PierceFirewall { token }) => {
-                client
-                    .inner()
-                    .peers
-                    .handle_pierce_firewall(&client, token, conn);
+                client.inner().peers.handle_pierce_firewall(token, conn);
             }
             InitIncoming::PeerInit(PeerInit {
                 username,
                 connection_type,
-                token,
+                ..
             }) => match connection_type.as_str() {
                 "P" => client
                     .inner()
                     .peers
-                    .handle_incoming_peer_init(&client, username, token, conn),
+                    .handle_incoming_peer_init(&client, username, conn),
                 "F" => client
                     .inner()
                     .transfers

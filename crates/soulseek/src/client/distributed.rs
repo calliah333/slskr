@@ -167,36 +167,22 @@ impl Scope {
     fn publish_status(&self) {
         let depth = self.depth();
         if let Some(parent) = &self.parent {
-            parent.control.send_if_modified(|control| {
-                if control.depth == depth {
-                    return false;
-                }
-                control.depth = depth;
-                true
-            });
+            parent
+                .control
+                .send_if_modified(|control| std::mem::replace(&mut control.depth, depth) != depth);
         }
-        let level = self.level() as u32;
-        let root = self.branch_root();
-        let accept = self.can_accept();
-        let no_parents = self.enabled && self.parent.is_none();
-        let depth = depth as u32;
+        let status = Some(Status {
+            level: self.level() as u32,
+            root: self.branch_root().into(),
+            accept: self.can_accept(),
+            no_parents: self.enabled && self.parent.is_none(),
+            depth: depth as u32,
+        });
         self.status.updates.send_if_modified(|old| {
-            if old.as_ref().is_some_and(|old| {
-                old.level == level
-                    && old.root == root
-                    && old.accept == accept
-                    && old.no_parents == no_parents
-                    && old.depth == depth
-            }) {
+            if *old == status {
                 return false;
             }
-            *old = Some(Status {
-                level,
-                root: root.into(),
-                accept,
-                no_parents,
-                depth,
-            });
+            *old = status;
             true
         });
     }
@@ -253,10 +239,6 @@ impl Scope {
 }
 
 impl DistributedManager {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.locked()
     }
@@ -431,8 +413,6 @@ impl DistributedManager {
                 }
                 scope.handle_search(client, search, SearchFrame::Embedded(embedded.clone()));
             }
-            // Server-side eligibility/cache hints and the wishlist cadence do not
-            // change the local child limit or the client-driven search schedule.
             _ => {}
         }
     }
@@ -519,13 +499,7 @@ impl DistributedManager {
             old.conn.close();
         }
         scope.publish(client.inner());
-        tokio::spawn(run_child(
-            scope.client.clone(),
-            scope.stop.clone(),
-            username,
-            conn,
-            incoming,
-        ));
+        tokio::spawn(run_child(scope.client.clone(), username, conn, incoming));
     }
 
     fn select_parent(state: &mut State) {
@@ -558,7 +532,6 @@ impl DistributedManager {
             scope.stop.clone(),
             candidates,
             state.candidate_revision,
-            MESSAGE_TIMEOUT,
         ));
     }
 }
@@ -609,7 +582,7 @@ async fn send_status(
             }
             .to_bytes(),
         ] {
-            if !send_link(&stop, &transport, frame).await {
+            if transport.send(frame).await.is_err() {
                 return;
             }
         }
@@ -630,19 +603,13 @@ async fn select_parent(
     stop: CancellationToken,
     candidates: Vec<NetInfoParent>,
     revision: u64,
-    wait: Duration,
 ) {
     let mut connected = Vec::new();
     {
         let dials = stream::iter(candidates.into_iter().enumerate().map(|(rank, candidate)| {
             let client = client.clone();
             let stop = stop.clone();
-            async move {
-                (
-                    rank,
-                    connect_candidate(client, stop, &candidate, wait).await,
-                )
-            }
+            async move { (rank, connect_candidate(client, stop, &candidate).await) }
         }))
         .buffer_unordered(CANDIDATE_CONCURRENCY);
         tokio::pin!(dials);
@@ -721,7 +688,6 @@ async fn select_parent(
     scope.handle_search(&client, first_search.0, first_search.1);
     tokio::spawn(run_parent(
         scope.client.clone(),
-        stop,
         peer,
         conn,
         incoming,
@@ -733,7 +699,6 @@ async fn connect_candidate(
     client: Weak<ClientInner>,
     stop: CancellationToken,
     candidate: &NetInfoParent,
-    wait: Duration,
 ) -> Option<Candidate> {
     let client = SoulseekClient::from_inner(client.upgrade()?);
     let endpoint = candidate.endpoint().into();
@@ -748,10 +713,12 @@ async fn connect_candidate(
     let (conn, mut incoming) = MessageConnection::spawn(conn);
     // A TCP handshake and branch advertisement alone are not proof of a live
     // upstream: require the first distributed search, as Soulseek.NET does.
-    let (level, root, first_search) =
-        timeout(wait, candidate_info(&candidate.username, &mut incoming))
-            .await
-            .ok()??;
+    let (level, root, first_search) = timeout(
+        MESSAGE_TIMEOUT,
+        candidate_info(&candidate.username, &mut incoming),
+    )
+    .await
+    .ok()??;
     let peer = DistributedPeer {
         username: candidate.username.clone(),
         ip_endpoint: conn.remote(),
@@ -844,7 +811,6 @@ async fn deadline(at: Option<Instant>) {
 
 async fn run_parent(
     client: Weak<ClientInner>,
-    stop: CancellationToken,
     peer: DistributedPeer,
     conn: MessageConnection,
     mut incoming: mpsc::Receiver<Bytes>,
@@ -856,15 +822,15 @@ async fn run_parent(
     loop {
         let control = *controls.borrow_and_update();
         if sent_depth != Some(control.depth) {
-            if !send_link(
-                &stop,
-                &conn,
-                DistributedChildDepth {
-                    depth: control.depth,
-                }
-                .to_bytes(),
-            )
-            .await
+            if conn
+                .send(
+                    DistributedChildDepth {
+                        depth: control.depth,
+                    }
+                    .to_bytes(),
+                )
+                .await
+                .is_err()
             {
                 break;
             }
@@ -872,12 +838,11 @@ async fn run_parent(
         }
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break,
             _ = conn.closed() => break,
             _ = deadline(control.idle.map(|idle| last_received + idle)) => break,
             changed = controls.changed() => if changed.is_err() { break; },
             _ = deadline(control.ping.map(|ping| last_ping + ping)) => {
-                if !send_link(&stop, &conn, DistributedPingRequest.to_bytes()).await { break; }
+                if conn.send(DistributedPingRequest.to_bytes()).await.is_err() { break; }
                 last_ping = Instant::now();
             }
             body = incoming.recv() => {
@@ -887,11 +852,11 @@ async fn run_parent(
                 if matches!(message, DistributedIncoming::Ping(_)) && body.len() == 1 {
                     let Some(inner) = client.upgrade() else { break };
                     let token = SoulseekClient::from_inner(inner).get_next_token();
-                    if !send_link(&stop, &conn, DistributedPingResponse { token }.to_bytes()).await { break; }
+                    if conn.send(DistributedPingResponse { token }.to_bytes()).await.is_err() { break; }
                     continue;
                 }
                 let Some(inner) = client.upgrade() else { break };
-                parent_message(&SoulseekClient::from_inner(inner), &stop, conn.id(), &peer.username, message, body);
+                parent_message(&SoulseekClient::from_inner(inner), conn.id(), &peer.username, message, body);
             }
         }
     }
@@ -902,11 +867,10 @@ async fn run_parent(
     let client = SoulseekClient::from_inner(inner);
     let mut state = client.inner().distributed.lock();
     let Some(scope) = state.scope.as_mut().filter(|scope| {
-        !stop.is_cancelled()
-            && scope
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.conn.id() == conn.id())
+        scope
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.conn.id() == conn.id())
     }) else {
         return;
     };
@@ -921,14 +885,13 @@ async fn run_parent(
 
 fn parent_message(
     client: &SoulseekClient,
-    stop: &CancellationToken,
     id: u64,
     username: &str,
     message: DistributedIncoming,
     body: Bytes,
 ) {
     let mut state = client.inner().distributed.lock();
-    let Some(scope) = state.scope.as_mut().filter(|_| !stop.is_cancelled()) else {
+    let Some(scope) = state.scope.as_mut() else {
         return;
     };
     let Some(parent) = scope
@@ -967,24 +930,14 @@ fn parent_message(
     scope.broadcast_branch();
 }
 
-async fn send_link(stop: &CancellationToken, conn: &MessageConnection, frame: Bytes) -> bool {
-    tokio::select! {
-        biased;
-        _ = stop.cancelled() => false,
-        result = conn.send(frame) => result.is_ok(),
-    }
-}
-
 async fn run_child(
     client: Weak<ClientInner>,
-    stop: CancellationToken,
     username: String,
     conn: MessageConnection,
     mut incoming: mpsc::Receiver<Bytes>,
 ) {
     loop {
         tokio::select! {
-            _ = stop.cancelled() => break,
             _ = conn.closed() => break,
             body = incoming.recv() => {
                 let Some(body) = body else { break };
@@ -993,7 +946,7 @@ async fn run_child(
                     Ok(DistributedIncoming::ChildDepth(value)) if value.depth >= 0 => {
                         let Some(client) = client.upgrade() else { break };
                         let mut state = client.distributed.lock();
-                        if let Some(scope) = child_owner(&mut state, &stop, &username, conn.id()) {
+                        if let Some(scope) = child_owner(&mut state, &username, conn.id()) {
                             scope.children.get_mut(&username).expect("child identity checked").depth = value.depth;
                             scope.publish_status();
                         }
@@ -1001,7 +954,7 @@ async fn run_child(
                     Ok(DistributedIncoming::Ping(_)) if ping => {
                         let Some(inner) = client.upgrade() else { break };
                         let token = SoulseekClient::from_inner(inner).get_next_token();
-                        if !send_link(&stop, &conn, DistributedPingResponse { token }.to_bytes()).await { break; }
+                        if conn.send(DistributedPingResponse { token }.to_bytes()).await.is_err() { break; }
                     }
                     _ => {}
                 }
@@ -1013,7 +966,7 @@ async fn run_child(
         return;
     };
     let mut state = client.distributed.lock();
-    if let Some(scope) = child_owner(&mut state, &stop, &username, conn.id()) {
+    if let Some(scope) = child_owner(&mut state, &username, conn.id()) {
         scope.children.remove(&username);
         client.emit(Event::DistributedChildDisconnected {
             username,
@@ -1023,18 +976,12 @@ async fn run_child(
     }
 }
 
-fn child_owner<'a>(
-    state: &'a mut State,
-    stop: &CancellationToken,
-    username: &str,
-    id: u64,
-) -> Option<&'a mut Scope> {
+fn child_owner<'a>(state: &'a mut State, username: &str, id: u64) -> Option<&'a mut Scope> {
     state.scope.as_mut().filter(|scope| {
-        !stop.is_cancelled()
-            && scope
-                .children
-                .get(username)
-                .is_some_and(|child| child.conn.id() == id)
+        scope
+            .children
+            .get(username)
+            .is_some_and(|child| child.conn.id() == id)
     })
 }
 
@@ -1057,21 +1004,7 @@ mod tests {
         let server = FakeServer::bind().await;
         let (login, stream) = tokio::join!(
             client.connect("127.0.0.1", server.addr().port(), "local", "password"),
-            async {
-                let mut stream = server.accept().await;
-                read_frame(&mut stream).await;
-                read_frame(&mut stream).await;
-                let login = MessageBuilder::new()
-                    .code_u32(ServerCode::Login as u32)
-                    .bool(true)
-                    .string("")
-                    .ip(Ipv4Addr::LOCALHOST)
-                    .string("")
-                    .bool(false)
-                    .build();
-                stream.write_all(&login).await.unwrap();
-                stream
-            },
+            async { server.accept_login(false).await },
         );
         login.unwrap();
         stream

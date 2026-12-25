@@ -157,7 +157,7 @@ async fn transmit_data(
         }
     }
     drop(input);
-    linger(&mut socket, MAXIMUM_LINGER_TIME).await;
+    linger(&mut socket).await;
     Ok(())
 }
 
@@ -227,11 +227,8 @@ fn stream_error(error: io::Error) -> Error {
 /// After an upload completes, how long to wait for the downloader to close the connection.
 const MAXIMUM_LINGER_TIME: Duration = Duration::from_secs(3);
 
-async fn linger(socket: &mut TcpStream, limit: Duration) {
-    if limit.is_zero() {
-        return;
-    }
-    let _ = timeout(limit, async {
+async fn linger(socket: &mut TcpStream) {
+    let _ = timeout(MAXIMUM_LINGER_TIME, async {
         let mut scratch = [0; 256];
         while let Ok(1..) = socket.read(&mut scratch).await {}
     })

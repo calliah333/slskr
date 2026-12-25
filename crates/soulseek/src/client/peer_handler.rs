@@ -53,17 +53,7 @@ pub(super) fn info_key(username: &str) -> WaitKey {
 
 /// Browse responses read (or being read) on one connection, in frame order;
 /// `true` when the frame's start was claimed by a waiting [`SoulseekClient::browse`].
-#[derive(Default)]
-pub(super) struct BrowseTracking {
-    frames: VecDeque<bool>,
-    current: bool,
-}
-
-pub(super) type Tracking = Arc<Mutex<BrowseTracking>>;
-
-fn lock(tracking: &Tracking) -> std::sync::MutexGuard<'_, BrowseTracking> {
-    tracking.locked()
-}
+pub(super) type Tracking = Arc<Mutex<VecDeque<bool>>>;
 
 /// Whether an answer of this kind from `username` is expected now.
 pub(super) fn awaited(inner: &ClientInner, username: &str, code: u32) -> bool {
@@ -101,7 +91,7 @@ pub(super) fn observer(client: &SoulseekClient, username: &str) -> (FrameObserve
         if !browse {
             return awaited(&inner, &username, progress.code);
         }
-        let mut state = lock(&state);
+        let mut state = state.locked();
         if progress.first {
             let claimed = inner
                 .waiter
@@ -109,10 +99,9 @@ pub(super) fn observer(client: &SoulseekClient, username: &str) -> (FrameObserve
             if !claimed && oversized {
                 return false;
             }
-            state.frames.push_back(claimed);
-            state.current = claimed;
+            state.push_back(claimed);
         }
-        let report = state.current && progress.received < progress.total;
+        let report = state.back() == Some(&true) && progress.received < progress.total;
         drop(state);
         if report {
             // The completed size is reported by browse() once the response is decoded.
@@ -159,7 +148,7 @@ pub(super) fn spawn(
             // Compressed responses can inflate a thousandfold, so ones nobody asked for are
             // dropped before inflating them.
             let wanted = match code {
-                Some(PeerCode::BrowseResponse) => lock(&tracking).frames.pop_front() == Some(true),
+                Some(PeerCode::BrowseResponse) => tracking.locked().pop_front() == Some(true),
                 Some(PeerCode::SearchResponse) => weak
                     .upgrade()
                     .is_some_and(|inner| inner.searches.any_active()),
@@ -226,7 +215,7 @@ pub(super) fn spawn(
                     );
                 }
                 PeerIncoming::SearchResponse(response) => {
-                    inner.searches.handle_search_response(&client, response);
+                    inner.searches.handle_search_response(response);
                 }
                 message @ (PeerIncoming::TransferRequest(_)
                 | PeerIncoming::TransferResponse(_)
@@ -287,8 +276,8 @@ pub(super) fn spawn(
         connection.close();
         if let Some(inner) = weak.upgrade() {
             // A browse response cut off mid-frame must not leave its caller waiting.
-            let interrupted = lock(&tracking)
-                .frames
+            let interrupted = tracking
+                .locked()
                 .drain(..)
                 .filter(|&claimed| claimed)
                 .count();

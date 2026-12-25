@@ -47,15 +47,6 @@ impl Field for u32 {
     }
 }
 
-impl Field for i32 {
-    fn put(&self, b: &mut MessageBuilder) {
-        b.i32(*self);
-    }
-    fn get(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        r.i32()
-    }
-}
-
 impl Field for bool {
     fn put(&self, b: &mut MessageBuilder) {
         b.u8(u8::from(*self));
@@ -80,13 +71,11 @@ fn builder(code: ServerCode) -> MessageBuilder {
     b
 }
 
-fn read_strings(r: &mut MessageReader) -> Result<Vec<String>, ProtocolError> {
-    let n = r.u32()? as usize;
-    let mut v = Vec::with_capacity(n.min(4096));
-    for _ in 0..n {
-        v.push(r.string()?);
-    }
-    Ok(v)
+fn read_list<T>(
+    r: &mut MessageReader,
+    read: impl Fn(&mut MessageReader) -> Result<T, ProtocolError>,
+) -> Result<Vec<T>, ProtocolError> {
+    (0..r.u32()?).map(|_| read(r)).collect()
 }
 
 fn read_port(r: &mut MessageReader) -> Result<u16, ProtocolError> {
@@ -267,17 +256,10 @@ message! {
 impl UserStatus {
     /// Decodes a GetStatus (7) response.
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let username = r.string()?;
-        let presence = UserPresence::get(r)?;
-        let is_privileged = if r.has_remaining() {
-            r.u8()? > 0
-        } else {
-            false
-        };
         Ok(Self {
-            username,
-            presence,
-            is_privileged,
+            username: r.string()?,
+            presence: UserPresence::get(r)?,
+            is_privileged: r.has_remaining() && r.bool()?,
         })
     }
 }
@@ -331,23 +313,13 @@ impl ConnectToPeerResponse {
     }
 
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let username = r.string()?;
-        let connection_type = r.string()?;
-        let ip_address = r.ip()?;
-        let port = read_port(r)?;
-        let token = r.u32()?;
-        let is_privileged = if r.has_remaining() {
-            r.u8()? > 0
-        } else {
-            false
-        };
         Ok(Self {
-            username,
-            connection_type,
-            ip_address,
-            port,
-            token,
-            is_privileged,
+            username: r.string()?,
+            connection_type: r.string()?,
+            ip_address: r.ip()?,
+            port: read_port(r)?,
+            token: r.u32()?,
+            is_privileged: r.has_remaining() && r.bool()?,
         })
     }
 }
@@ -370,13 +342,10 @@ impl CannotConnect {
     }
 
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let token = r.u32()?;
-        let username = if r.has_remaining() {
-            Some(r.string()?)
-        } else {
-            None
-        };
-        Ok(Self { token, username })
+        Ok(Self {
+            token: r.u32()?,
+            username: r.has_remaining().then(|| r.string()).transpose()?,
+        })
     }
 }
 
@@ -400,11 +369,7 @@ impl PrivateMessage {
         let seconds = r.u32()?;
         let username = r.string()?;
         let message = r.string()?;
-        let replayed = if r.has_remaining() {
-            r.u8()? != 1
-        } else {
-            false
-        };
+        let replayed = r.has_remaining() && r.u8()? != 1;
         Ok(Self {
             id,
             timestamp: UNIX_EPOCH + Duration::from_secs(u64::from(seconds)),
@@ -426,7 +391,7 @@ message! {
 }
 
 impl RoomMessage {
-    /// Decodes SayInChatRoom (13) or PublicChat (152).
+    /// Decodes SayInChatRoom (13).
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
         Ok(Self {
             room: r.string()?,
@@ -455,27 +420,11 @@ impl RoomData {
     /// Decodes a JoinRoom (14) response.
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
         let name = r.string()?;
-        let names = read_strings(r)?;
-
-        let n = r.u32()? as usize;
-        let mut statuses = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            statuses.push(UserPresence::get(r)?);
-        }
-
-        let n = r.u32()? as usize;
-        let mut stats = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            stats.push((r.u32()?, r.u64()?, r.u32()?, r.u32()?));
-        }
-
-        let n = r.u32()? as usize;
-        let mut slots = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            slots.push(r.u32()?);
-        }
-
-        let countries = read_strings(r)?;
+        let names = read_list(r, MessageReader::string)?;
+        let statuses = read_list(r, UserPresence::get)?;
+        let stats = read_list(r, |r| Ok((r.u32()?, r.u64()?, r.u32()?, r.u32()?)))?;
+        let slots = read_list(r, MessageReader::u32)?;
+        let countries = read_list(r, MessageReader::string)?;
 
         let users = names
             .into_iter()
@@ -497,7 +446,7 @@ impl RoomData {
             .collect();
 
         let (owner, operators) = if r.has_remaining() {
-            (Some(r.string()?), read_strings(r)?)
+            (Some(r.string()?), read_list(r, MessageReader::string)?)
         } else {
             (None, Vec::new())
         };
@@ -530,30 +479,17 @@ pub struct UserJoinedRoomNotification {
 
 impl UserJoinedRoomNotification {
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let room_name = r.string()?;
-        let username = r.string()?;
-        let status = UserPresence::get(r)?;
-        let average_speed = r.u32()?;
-        let upload_count = r.u64()?;
-        let file_count = r.u32()?;
-        let directory_count = r.u32()?;
-        let slots_free = r.u32()?;
-        let country_code = if r.has_remaining() {
-            Some(r.string()?)
-        } else {
-            None
-        };
         Ok(Self {
-            room_name,
+            room_name: r.string()?,
             user_data: UserData {
-                username,
-                status,
-                average_speed,
-                upload_count,
-                file_count,
-                directory_count,
-                country_code,
-                slots_free: Some(slots_free),
+                username: r.string()?,
+                status: UserPresence::get(r)?,
+                average_speed: r.u32()?,
+                upload_count: r.u64()?,
+                file_count: r.u32()?,
+                directory_count: r.u32()?,
+                slots_free: Some(r.u32()?),
+                country_code: r.has_remaining().then(|| r.string()).transpose()?,
             },
         })
     }
@@ -569,12 +505,8 @@ message! {
 }
 
 fn read_room_info_list(r: &mut MessageReader) -> Result<Vec<RoomInfo>, ProtocolError> {
-    let names = read_strings(r)?;
-    let n = r.u32()? as usize;
-    let mut counts = Vec::with_capacity(n.min(4096));
-    for _ in 0..n {
-        counts.push(r.u32()?);
-    }
+    let names = read_list(r, MessageReader::string)?;
+    let counts = read_list(r, MessageReader::u32)?;
     Ok(names
         .into_iter()
         .enumerate()
@@ -597,7 +529,7 @@ impl RoomList {
             Vec::new()
         };
         let moderated_rooms = if r.has_remaining() {
-            read_strings(r)?
+            read_list(r, MessageReader::string)?
                 .into_iter()
                 .map(|n| RoomInfo::with_count(n, 0))
                 .collect()
@@ -623,14 +555,12 @@ pub struct RoomTickerListNotification {
 impl RoomTickerListNotification {
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
         let room_name = r.string()?;
-        let n = r.u32()? as usize;
-        let mut tickers = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            tickers.push(RoomTicker {
+        let tickers = read_list(r, |r| {
+            Ok(RoomTicker {
                 username: r.string()?,
                 message: r.string()?,
-            });
-        }
+            })
+        })?;
         Ok(Self { room_name, tickers })
     }
 }
@@ -775,18 +705,13 @@ pub struct NetInfoNotification {
 
 impl NetInfoNotification {
     pub fn decode(r: &mut MessageReader) -> Result<Self, ProtocolError> {
-        let n = r.u32()? as usize;
-        let mut parents = Vec::with_capacity(n.min(4096));
-        for _ in 0..n {
-            let username = r.string()?;
-            let ip_address = r.ip()?;
-            let port = read_port(r)?;
-            parents.push(NetInfoParent {
-                username,
-                ip_address,
-                port,
-            });
-        }
+        let parents = read_list(r, |r| {
+            Ok(NetInfoParent {
+                username: r.string()?,
+                ip_address: r.ip()?,
+                port: read_port(r)?,
+            })
+        })?;
         Ok(Self { parents })
     }
 }
@@ -863,7 +788,7 @@ impl ServerIncoming {
             Ok(S::GetUserStats) => Self::UserStatistics(UserStatistics::decode(r)?),
             Ok(S::KickedFromServer) => Self::KickedFromServer,
             Ok(S::RoomList) => Self::RoomList(RoomList::decode(r)?),
-            Ok(S::PrivilegedUsers) => Self::PrivilegedUsers(read_strings(r)?),
+            Ok(S::PrivilegedUsers) => Self::PrivilegedUsers(read_list(r, MessageReader::string)?),
             Ok(S::ParentInactivityTimeout) => Self::ParentInactivityTimeout(r.u32()?),
             Ok(S::DistributedAliveInterval) => Self::DistributedAliveInterval(r.u32()?),
             Ok(S::CheckPrivileges) => Self::CheckPrivileges(r.u32()?),
@@ -885,7 +810,9 @@ impl ServerIncoming {
             Ok(S::PrivateRoomAddUser) => Self::PrivateRoomAddUser(PrivateRoomAddUser::decode(r)?),
             Ok(S::PrivateRoomOperatorAdded) => Self::PrivateRoomOperatorAdded(r.string()?),
             Ok(S::PrivateRoomOperatorRemoved) => Self::PrivateRoomOperatorRemoved(r.string()?),
-            Ok(S::ExcludedSearchPhrases) => Self::ExcludedSearchPhrases(read_strings(r)?),
+            Ok(S::ExcludedSearchPhrases) => {
+                Self::ExcludedSearchPhrases(read_list(r, MessageReader::string)?)
+            }
             Ok(S::CannotConnect) => Self::CannotConnect(CannotConnect::decode(r)?),
             Ok(S::CannotJoinRoom) => Self::CannotJoinRoom(CannotJoinRoomNotification::decode(r)?),
             _ => {

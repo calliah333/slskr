@@ -2,7 +2,7 @@
 
 use crate::sync::Locked as _;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep};
@@ -55,10 +55,9 @@ struct Session {
     recent_requests: RecentRequests,
 }
 
-#[derive(Default)]
 pub(crate) struct SearchManager {
     session: Mutex<Session>,
-    slots: OnceLock<Semaphore>,
+    slots: Semaphore,
 }
 
 struct Registration<'a> {
@@ -80,7 +79,10 @@ impl Drop for Registration<'_> {
 
 impl SearchManager {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            session: Mutex::default(),
+            slots: Semaphore::new(MAXIMUM_CONCURRENT_SEARCHES),
+        }
     }
 
     fn session(&self) -> MutexGuard<'_, Session> {
@@ -123,11 +125,7 @@ impl SearchManager {
         *session = Session::default();
     }
 
-    pub(crate) fn handle_search_response(
-        &self,
-        _client: &SoulseekClient,
-        response: SearchResponse,
-    ) {
+    pub(crate) fn handle_search_response(&self, response: SearchResponse) {
         if let Some(sender) = self
             .session()
             .searches
@@ -260,7 +258,7 @@ impl SoulseekClient {
             _ = cancel.cancelled() => Err(Error::Cancelled),
             _ = registration.disconnected.cancelled() => Err(search_disconnected()),
             result = async {
-                let slots = manager.slots.get_or_init(|| Semaphore::new(MAXIMUM_CONCURRENT_SEARCHES));
+                let slots = &manager.slots;
                 let _permit = if let Ok(permit) = slots.try_acquire() {
                     permit
                 } else {

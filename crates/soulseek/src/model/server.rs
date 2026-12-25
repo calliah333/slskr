@@ -46,7 +46,7 @@ pub struct UserStatistics {
     pub directory_count: u32,
 }
 
-/// User data as reported in room and watch messages.
+/// User data as reported in room messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserData {
     pub username: String,

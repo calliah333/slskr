@@ -1,6 +1,5 @@
 use std::assert_matches;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -262,23 +261,6 @@ impl Resolvers for UploadShare {
     }
 }
 
-struct TransferDirectory(PathBuf);
-
-impl TransferDirectory {
-    async fn create() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("soulseek-interop-{:016x}", rand::random::<u64>()));
-        tokio::fs::create_dir(&path).await.unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TransferDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn client(account: &Account, resolvers: impl Resolvers) -> SoulseekClient {
     SoulseekClient::new(
         ClientOptions {
@@ -325,8 +307,8 @@ async fn real_clients_log_in_browse_find_and_resume_a_file() {
         let (queued, enqueued) = oneshot::channel();
         let downloader = client(&download_account, DefaultResolvers);
         let uploader = client(&upload_account, UploadShare(Mutex::new(Some(queued))));
-        let directory = TransferDirectory::create().await;
-        let destination = directory.0.join("partial.bin");
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("partial.bin");
         tokio::fs::write(&destination, &CONTENT[..OFFSET])
             .await
             .unwrap();

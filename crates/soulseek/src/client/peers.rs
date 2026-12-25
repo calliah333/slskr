@@ -178,17 +178,12 @@ impl State {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct PeerManager {
     state: Mutex<State>,
 }
 
 impl PeerManager {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new(State::default()),
-        }
-    }
-
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.locked()
     }
@@ -214,14 +209,7 @@ impl PeerManager {
                     let (dial, result) = watch::channel(None);
                     let dial = Arc::new(dial);
                     let username = entry.key().clone();
-                    match entry {
-                        Entry::Occupied(mut entry) => {
-                            entry.insert(dial.clone());
-                        }
-                        Entry::Vacant(entry) => {
-                            entry.insert(dial.clone());
-                        }
-                    }
+                    entry.insert_entry(dial.clone());
                     let client = client.clone();
                     tokio::spawn(async move {
                         client
@@ -502,26 +490,16 @@ impl PeerManager {
         &self,
         client: &SoulseekClient,
         username: String,
-        _token: u32,
         conn: Connection,
     ) {
-        // The init token is assigned by the peer, not one of our solicitations.
         let mut state = self.lock();
-        if !client.state().is_logged_in() {
-            return;
-        }
         if let Some(reverse) = state.reverse_message_dials.remove(&username) {
             reverse.cancel();
         }
         self.install_message(client, &mut state, username, conn, true);
     }
 
-    pub(crate) fn handle_pierce_firewall(
-        &self,
-        _client: &SoulseekClient,
-        token: u32,
-        conn: Connection,
-    ) {
+    pub(crate) fn handle_pierce_firewall(&self, token: u32, conn: Connection) {
         let mut state = self.lock();
         if let Some(pending) = state.solicitations.remove(&token) {
             // The initiating operation already knows whether this is a P, F or D socket.
@@ -817,7 +795,6 @@ async fn request<T: Send + 'static>(
     username: &str,
     message: Bytes,
     key: WaitKey,
-    timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<T> {
     let conn = client
@@ -827,7 +804,7 @@ async fn request<T: Send + 'static>(
         .await?;
     cancellable(cancel, async {
         // Keyed by user: the reply may arrive on any of the user's connections.
-        let response = client.inner().waiter.wait(key, Some(timeout));
+        let response = client.inner().waiter.wait(key, Some(MESSAGE_TIMEOUT));
         conn.send(message).await?;
         response.await
     })
@@ -906,7 +883,6 @@ impl SoulseekClient {
         require_non_blank(directory, "directory name")?;
         self.inner().ensure_logged_in("get directory contents")?;
         let token = token.unwrap_or_else(|| self.get_next_token());
-        let timeout = MESSAGE_TIMEOUT;
         request(
             self,
             username,
@@ -916,7 +892,6 @@ impl SoulseekClient {
             }
             .to_bytes(),
             peer_handler::directory_key(username, token),
-            timeout,
             &cancel,
         )
         .await
@@ -935,13 +910,11 @@ impl SoulseekClient {
     ) -> Result<UserInfo> {
         require_non_blank(username, "username")?;
         self.inner().ensure_logged_in("retrieve user info")?;
-        let timeout = MESSAGE_TIMEOUT;
         request(
             self,
             username,
             UserInfoRequest.to_bytes(),
             peer_handler::info_key(username),
-            timeout,
             &cancel,
         )
         .await
@@ -1040,7 +1013,7 @@ mod tests {
         client
             .inner()
             .peers
-            .handle_incoming_peer_init(client, "peer".into(), 0, conn);
+            .handle_incoming_peer_init(client, "peer".into(), conn);
         remote
     }
 
@@ -1486,21 +1459,7 @@ mod dial_tests {
         let server = FakeServer::bind().await;
         let (login, stream) = tokio::join!(
             client.connect("127.0.0.1", server.addr().port(), "local", "password"),
-            async {
-                let mut stream = server.accept().await;
-                read_frame(&mut stream).await;
-                read_frame(&mut stream).await;
-                let login = MessageBuilder::new()
-                    .code_u32(ServerCode::Login as u32)
-                    .bool(true)
-                    .string("")
-                    .ip(Ipv4Addr::LOCALHOST)
-                    .string("")
-                    .bool(false)
-                    .build();
-                stream.write_all(&login).await.unwrap();
-                stream
-            },
+            async { server.accept_login(false).await },
         );
         login.unwrap();
         (client, stream)
@@ -1561,7 +1520,7 @@ mod dial_tests {
 
     #[test]
     fn only_timed_out_solicitations_are_remembered_for_late_answers() {
-        let manager = PeerManager::new();
+        let manager = PeerManager::default();
         for (token, timed_out) in [(7, true), (8, false)] {
             let (result, _) = oneshot::channel();
             manager.lock().solicitations.insert(
@@ -1604,10 +1563,7 @@ mod dial_tests {
                 let remote = accepted.peer_addr().unwrap();
                 let conn =
                     Connection::from_accepted(accepted, remote, &ConnectionOptions::default());
-                client
-                    .inner()
-                    .peers
-                    .handle_pierce_firewall(&client, token, conn);
+                client.inner().peers.handle_pierce_firewall(token, conn);
             };
             let (result, ()) = tokio::join!(dial, remote);
             result.unwrap();

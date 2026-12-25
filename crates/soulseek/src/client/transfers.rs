@@ -47,9 +47,7 @@ impl Registry {
             .entry(pending.username.clone())
             .or_default()
             .push(token);
-        if let Some(old) = self.active.insert(token, pending) {
-            self.unindex(token, &old.username);
-        }
+        self.active.insert(token, pending);
     }
 
     fn remove(&mut self, token: u32) {
@@ -118,6 +116,15 @@ struct Pending {
     failure: Option<oneshot::Sender<Error>>,
     remote_token: Option<u32>,
     incoming: Option<oneshot::Sender<Connection>>,
+}
+
+impl Pending {
+    /// Whether this is a live download of `filename`.
+    fn wants(&self, filename: &str) -> bool {
+        self.direction == Direction::Download
+            && self.filename == filename
+            && !self.session.is_cancelled()
+    }
 }
 
 impl TransferManager {
@@ -256,11 +263,8 @@ impl TransferManager {
                     }
                     return;
                 }
-                let entry = registry.find_user_mut(username, |entry| {
-                    entry.direction == Direction::Download
-                        && entry.filename == request.filename
-                        && !entry.session.is_cancelled()
-                });
+                let entry =
+                    registry.find_user_mut(username, |entry| entry.wants(&request.filename));
                 if let Some(entry) = entry {
                     if let Some(sender) = entry.offer.take()
                         && sender.send(request).is_ok()
@@ -308,10 +312,7 @@ impl TransferManager {
 
     fn fail_download(&self, username: &str, filename: &str, error: Error) {
         let sender = self.registry().find_map_user(username, |entry| {
-            if entry.direction == Direction::Download
-                && entry.filename == filename
-                && !entry.session.is_cancelled()
-            {
+            if entry.wants(filename) {
                 entry.failure.take()
             } else {
                 None
@@ -416,17 +417,10 @@ impl Reply {
         remote: SocketAddr,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let peers = &client.inner.peers;
+        let send = |frame| client.inner.peers.send_to(client, username, frame, cancel);
         let filename = match self {
             Self::RejectOffer(token) => {
-                return peers
-                    .send_to(
-                        client,
-                        username,
-                        TransferResponse::rejected(token, "Cancelled").to_bytes(),
-                        cancel,
-                    )
-                    .await;
+                return send(TransferResponse::rejected(token, "Cancelled").to_bytes()).await;
             }
             Self::Enqueue(filename, legacy_token) => {
                 let decision = client
@@ -437,33 +431,12 @@ impl Reply {
                 if let Err(error) = decision {
                     let message = error.enqueue_rejection_message();
                     if let Some(token) = legacy_token {
-                        peers
-                            .send_to(
-                                client,
-                                username,
-                                TransferResponse::rejected(token, &message).to_bytes(),
-                                cancel,
-                            )
-                            .await?;
+                        send(TransferResponse::rejected(token, &message).to_bytes()).await?;
                     }
-                    return peers
-                        .send_to(
-                            client,
-                            username,
-                            UploadDenied { filename, message }.to_bytes(),
-                            cancel,
-                        )
-                        .await;
+                    return send(UploadDenied { filename, message }.to_bytes()).await;
                 }
                 if let Some(token) = legacy_token {
-                    peers
-                        .send_to(
-                            client,
-                            username,
-                            TransferResponse::rejected(token, "Queued").to_bytes(),
-                            cancel,
-                        )
-                        .await?;
+                    send(TransferResponse::rejected(token, "Queued").to_bytes()).await?;
                 }
                 filename
             }
@@ -475,18 +448,14 @@ impl Reply {
             .place_in_queue(username.into(), remote, filename.clone())
             .await
         {
-            peers
-                .send_to(
-                    client,
-                    username,
-                    PlaceInQueueResponse {
-                        filename,
-                        place_in_queue,
-                    }
-                    .to_bytes(),
-                    cancel,
-                )
-                .await?;
+            send(
+                PlaceInQueueResponse {
+                    filename,
+                    place_in_queue,
+                }
+                .to_bytes(),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -919,11 +888,7 @@ impl SoulseekClient {
             let registry = self.inner.transfers.registry();
             registry
                 .user(username)
-                .find(|entry| {
-                    entry.direction == Direction::Download
-                        && entry.filename == filename
-                        && !entry.session.is_cancelled()
-                })
+                .find(|entry| entry.wants(filename))
                 .map(|entry| entry.session.clone())
         }
         .ok_or_else(|| {

@@ -22,10 +22,9 @@ pub fn write_file(b: &mut MessageBuilder, file: &File) {
         .string(&file.filename)
         .u64(file.size)
         .string(&file.extension)
-        .u32(file.attributes.len() as u32);
-    for a in &file.attributes {
-        b.u32(a.kind.into()).u32(a.value);
-    }
+        .counted(&file.attributes, |b, a| {
+            b.u32(a.kind.into()).u32(a.value);
+        });
 }
 
 /// Reads a file entry.
@@ -117,10 +116,7 @@ fn read_files(
 
 /// Writes a directory entry.
 pub fn write_directory(b: &mut MessageBuilder, dir: &Directory) {
-    b.string(&dir.name).u32(dir.files.len() as u32);
-    for f in &dir.files {
-        write_file(b, f);
-    }
+    b.string(&dir.name).counted(&dir.files, write_file);
 }
 
 fn read_directory_budgeted(
@@ -244,18 +240,12 @@ impl SearchResponse {
         let mut b = builder(PeerCode::SearchResponse);
         b.string(&self.username)
             .u32(self.token)
-            .u32(self.files.len() as u32);
-        for f in &self.files {
-            write_file(&mut b, f);
-        }
+            .counted(&self.files, write_file);
         b.bool(self.has_free_upload_slot)
             .u32(self.upload_speed)
             .u32(self.queue_length.min(i32::MAX as u64) as u32)
             .u32(0)
-            .u32(self.locked_files.len() as u32);
-        for f in &self.locked_files {
-            write_file(&mut b, f);
-        }
+            .counted(&self.locked_files, write_file);
         b.compress().build()
     }
 
@@ -383,10 +373,7 @@ impl FolderContentsResponse {
         let mut b = builder(PeerCode::FolderContentsResponse);
         b.u32(self.token)
             .string(&self.directory_name)
-            .u32(self.directories.len() as u32);
-        for d in &self.directories {
-            write_directory(&mut b, d);
-        }
+            .counted(&self.directories, write_directory);
         b.compress().build()
     }
 

@@ -128,18 +128,6 @@ pub(crate) struct Session {
     pub(crate) server_info: ServerInfo,
 }
 
-impl Default for Session {
-    fn default() -> Self {
-        Self {
-            state: ClientState::DISCONNECTED,
-            address: None,
-            ip_endpoint: None,
-            username: None,
-            server_info: ServerInfo::default(),
-        }
-    }
-}
-
 /// Shared client state and runtime managers.
 pub(crate) struct ClientInner {
     pub(crate) options: RwLock<ClientOptions>,
@@ -250,13 +238,19 @@ impl SoulseekClient {
                 options: RwLock::new(options),
                 resolvers,
                 events,
-                session: RwLock::new(Session::default()),
+                session: RwLock::new(Session {
+                    state: ClientState::DISCONNECTED,
+                    address: None,
+                    ip_endpoint: None,
+                    username: None,
+                    server_info: ServerInfo::default(),
+                }),
                 waiter: Waiter::new(),
                 server: server::ServerConnection::default(),
-                peers: peers::PeerManager::new(),
+                peers: peers::PeerManager::default(),
                 transfers: transfers::TransferManager::new(),
                 searches: search::SearchManager::new(),
-                distributed: distributed::DistributedManager::new(),
+                distributed: distributed::DistributedManager::default(),
                 upload_limiter,
                 download_limiter,
             }),
@@ -271,10 +265,6 @@ impl SoulseekClient {
         Self { inner }
     }
 
-    fn read_session<T>(&self, f: impl FnOnce(&Session) -> T) -> T {
-        f(&self.inner.session.reading())
-    }
-
     /// Subscribes to client events. Events raised before subscribing are not delivered.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.inner.events.subscribe()
@@ -287,22 +277,22 @@ impl SoulseekClient {
 
     /// Logged in username (kept after disconnect until the next login).
     pub fn username(&self) -> Option<String> {
-        self.read_session(|s| s.username.clone())
+        self.inner.session.reading().username.clone()
     }
 
     /// Unresolved server address of the current/last connection.
     pub fn address(&self) -> Option<String> {
-        self.read_session(|s| s.address.clone())
+        self.inner.session.reading().address.clone()
     }
 
     /// Resolved server endpoint of the current/last connection.
     pub fn ip_endpoint(&self) -> Option<SocketAddr> {
-        self.read_session(|s| s.ip_endpoint)
+        self.inner.session.reading().ip_endpoint
     }
 
     /// Information sent by the server upon login.
     pub fn server_info(&self) -> ServerInfo {
-        self.read_session(|s| s.server_info.clone())
+        self.inner.session.reading().server_info.clone()
     }
 
     /// Snapshot of the distributed network state.

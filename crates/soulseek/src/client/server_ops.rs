@@ -129,11 +129,7 @@ impl SoulseekClient {
     /// Sends a private message without waiting for a response.
     pub async fn send_private_message(&self, username: &str, message: &str) -> Result<()> {
         require_non_blank(username, "username")?;
-        if message.is_empty() {
-            return Err(Error::Argument(
-                "The message must not be a null or empty string".into(),
-            ));
-        }
+        require_message(message)?;
         self.inner.ensure_logged_in("send a private message")?;
         send(
             self,
@@ -194,11 +190,7 @@ impl SoulseekClient {
     /// Sends a chat message to a room.
     pub async fn send_room_message(&self, room: &str, message: &str) -> Result<()> {
         require_non_blank(room, "room name")?;
-        if message.is_empty() {
-            return Err(Error::Argument(
-                "The message must not be a null or empty string".into(),
-            ));
-        }
+        require_message(message)?;
         self.inner.ensure_logged_in("send a chat room message")?;
         send(
             self,
@@ -213,11 +205,7 @@ impl SoulseekClient {
     /// Sets our ticker in a room.
     pub async fn set_room_ticker(&self, room: &str, message: &str) -> Result<()> {
         require_non_blank(room, "room name")?;
-        if message.is_empty() {
-            return Err(Error::Argument(
-                "The message must not be a null or empty string".into(),
-            ));
-        }
+        require_message(message)?;
         self.inner.ensure_logged_in("set a chat room ticker")?;
         send(
             self,
@@ -246,6 +234,15 @@ impl SoulseekClient {
         )
         .await
     }
+}
+
+fn require_message(message: &str) -> Result<()> {
+    if message.is_empty() {
+        return Err(Error::Argument(
+            "The message must not be a null or empty string".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn room_timeout(error: Error) -> Error {
