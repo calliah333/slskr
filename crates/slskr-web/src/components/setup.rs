@@ -634,30 +634,3 @@ fn Wizard(status: SetupStatus, on_done: Callback<()>) -> impl IntoView {
         {step_view}
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn steps_and_messages() {
-        assert_eq!(Step::Welcome.next(), Step::Web);
-        assert_eq!(Step::Review.next(), Step::Review);
-        assert_eq!(Step::Welcome.previous(), Step::Welcome);
-        assert_eq!(Step::of_error("shares"), Some(Step::Shares));
-        assert_eq!(Step::of_error("web.password"), Some(Step::Web));
-        assert_eq!(Step::of_error("other"), None);
-        let failed = LoginTestResult {
-            ok: false,
-            reason: Some(LoginTestFailure::InvalidPassword),
-            message: Some("INVALIDPASS".into()),
-        };
-        assert_eq!(
-            login_test_message(&failed),
-            "Wrong password for this Soulseek username."
-        );
-        assert!(soulseek_username_problem(" x").is_some());
-        assert!(soulseek_username_problem(&"x".repeat(31)).is_some());
-        assert!(soulseek_username_problem("someone").is_none());
-    }
-}

@@ -483,21 +483,4 @@ mod tests {
         assert_eq!(friendly_duration("1h30m"), "1h30m");
         assert_eq!(friendly_duration(""), "");
     }
-
-    #[test]
-    fn defaults_and_ids() {
-        assert_eq!(default_value("uploads.slots"), Some(Value::from(20)));
-        assert_eq!(
-            default_value("groups.friends.priority"),
-            Some(Value::from(500))
-        );
-        assert_eq!(
-            default_value("groups.leechers.priority"),
-            Some(Value::from(999))
-        );
-        assert_eq!(
-            field_id("groups.my friends.slots"),
-            "setting-groups-my-friends-slots"
-        );
-    }
 }

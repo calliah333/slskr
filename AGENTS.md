@@ -7,8 +7,8 @@ the UI embedded) and `crates/slskr-web` (Leptos UI).
 [README.md](README.md) covers setup; [docs/API.md](docs/API.md) and
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md) are the user-facing references.
 
-Run `scripts/check.sh` before you finish (`--ui` also builds the UI and
-`target/debug/slskr`, and finds code only tests use). Its tests enforce the API and
+Run `scripts/check.sh` before you finish (`--ui` also runs the UI's unit tests, builds the
+UI and `target/debug/slskr`, and finds code only tests use). Its tests enforce the API and
 configuration references, crate boundaries, JSON conventions, the UI design rules and doc
 links, and each failure says what to change.
 

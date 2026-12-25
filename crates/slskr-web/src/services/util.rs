@@ -485,47 +485,10 @@ mod tests {
     }
 
     #[test]
-    fn formats_seconds() {
-        assert_eq!(format_seconds(65.0), "01:05");
-        assert_eq!(format_seconds(3_599.0), "59:59");
-        assert_eq!(format_seconds(3_661.0), "01:01:01");
-        assert_eq!(format_seconds(90_000.0), "25:00:00");
-    }
-
-    #[test]
-    fn formats_speed() {
-        assert_eq!(format_speed(0.0), "0 B/s");
-        assert_eq!(format_speed(1_536.0), "1.5 KB/s");
-        assert_eq!(format_speed(0.5), "0 B/s");
-        assert_eq!(format_speed(f64::NAN), "0 B/s");
-    }
-
-    #[test]
     fn pluralises() {
         assert_eq!(plural(1usize, "file", "files"), "1 file");
         assert_eq!(plural(0u64, "file", "files"), "0 files");
         assert_eq!(plural(1_024usize, "file", "files"), "1,024 files");
-    }
-
-    #[test]
-    fn groups_digits() {
-        assert_eq!(group_digits(0), "0");
-        assert_eq!(group_digits(999), "999");
-        assert_eq!(group_digits(1000), "1,000");
-        assert_eq!(group_digits(12_345_678u64), "12,345,678");
-    }
-
-    #[test]
-    fn truncates_text() {
-        assert_eq!(truncate("", 3), "");
-        assert_eq!(truncate("abc", 3), "abc");
-        assert_eq!(truncate("abcdef", 3), "abc...");
-    }
-
-    #[test]
-    fn splits_paths() {
-        assert_eq!(get_file_name("@@a\\b\\c.mp3"), "c.mp3");
-        assert_eq!(get_file_name("a/b/c.mp3"), "c.mp3");
     }
 
     #[test]

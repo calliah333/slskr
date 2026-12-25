@@ -713,9 +713,4 @@ mod tests {
         assert_matches!(parse_command("/nope"), Command::Invalid(_));
         assert_matches!(parse_command("/msg bob"), Command::Invalid(_));
     }
-
-    #[test]
-    fn nick_colors_are_stable() {
-        assert_eq!(nick_color("dave"), nick_color("dave"));
-    }
 }

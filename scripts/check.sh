@@ -3,8 +3,8 @@
 # re-enters `nix develop` when the toolchain is not on PATH.
 #
 #   scripts/check.sh          format, clippy, all native tests, the wasm UI type check
-#   scripts/check.sh --ui     also build the executable (target/debug/slskr) and the UI
-#                             with trunk (writes dist/)
+#   scripts/check.sh --ui     also run the UI's unit tests, and build the executable
+#                             (target/debug/slskr) and the UI with trunk (writes dist/)
 #   scripts/check.sh --nix    also build the packaged binary with the embedded UI
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -36,7 +36,8 @@ trap 'kill "$wasm" 2>/dev/null || true; rm -f "$wasm_log"' EXIT
 # soulseek (incl. the two-peer interop suite), slskr (http_smoke, web, documented routes),
 # slskr-types (API.md tables) and repo-checks (UI, boundaries, docs, tracked files).
 export RUSTC_WORKSPACE_WRAPPER=clippy-driver CARGO_BUILD_WARNINGS=deny
-step cargo test --locked
+# The UI's unit tests need Leptos built for this machine too, so only --ui runs them.
+if $ui; then step cargo test --locked --workspace; else step cargo test --locked; fi
 # The tests never compile the daemon library or executable without their test code, so only
 # this sees what nothing but a test uses.
 $ui && step cargo build --locked

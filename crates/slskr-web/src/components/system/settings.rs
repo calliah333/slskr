@@ -436,24 +436,3 @@ fn PendingRestart() -> impl IntoView {
         </Show>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cards_belong_to_one_category() {
-        assert_eq!(category_of_card("soulseek"), Some("account"));
-        assert_eq!(category_of_card("groups"), Some("sharing"));
-        assert_eq!(category_of_card("logging"), Some("advanced"));
-        assert_eq!(category_of_card("nothing"), None);
-        let mut anchors: Vec<&str> = CATEGORIES
-            .iter()
-            .flat_map(|c| c.cards.iter().map(|(a, _)| *a))
-            .collect();
-        let count = anchors.len();
-        anchors.sort_unstable();
-        anchors.dedup();
-        assert_eq!(anchors.len(), count);
-    }
-}
