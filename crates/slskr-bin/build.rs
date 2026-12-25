@@ -3,8 +3,8 @@
 //! `SLSKR_EMBED_UI` names a built UI (the trunk output directory, e.g. `dist/`; relative
 //! paths resolve against the workspace root). Every file in it is compiled into the
 //! binary with its content type, ETag and cache policy, plus brotli and gzip variants
-//! where they are smaller. Without it, the binary carries a placeholder page that
-//! explains how to build the UI, so plain `cargo build` and `cargo test` need no UI.
+//! where they are smaller. Without it the list is empty and the daemon serves a page that
+//! explains how to build the UI, so plain `cargo build` needs no UI.
 
 use std::{
     env,
@@ -15,20 +15,19 @@ use std::{
 };
 
 #[allow(dead_code)]
-#[path = "src/web/meta.rs"]
+#[path = "../slskr/src/web/meta.rs"]
 mod meta;
 
 const ENV: &str = "SLSKR_EMBED_UI";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/web/meta.rs");
-    println!("cargo:rerun-if-changed=src/web/placeholder.html");
+    println!("cargo:rerun-if-changed=../slskr/src/web/meta.rs");
     println!("cargo:rerun-if-env-changed={ENV}");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let (files, built) = match env::var_os(ENV).filter(|value| !value.is_empty()) {
+    let files = match env::var_os(ENV).filter(|value| !value.is_empty()) {
         Some(dir) => {
             if cfg!(not(feature = "embed-ui")) {
                 panic!("{ENV} is set: build with `--features embed-ui` to embed the web UI");
@@ -46,21 +45,14 @@ fn main() {
             let mut files = Vec::new();
             walk(&dir, &dir, &mut files);
             files.sort();
-            (files, true)
+            files
         }
-        None => (
-            vec![(
-                "index.html".to_owned(),
-                manifest_dir.join("src/web/placeholder.html"),
-            )],
-            false,
-        ),
+        None => Vec::new(),
     };
 
     let variants = out_dir.join("web-ui");
     fs::create_dir_all(&variants).expect("create variants directory");
-    let mut code =
-        format!("pub const BUILT: bool = {built};\npub static FILES: &[Embedded] = &[\n");
+    let mut code = String::from("static WEB_UI: &[slskr::web::Embedded] = &[\n");
     // Compression dominates, and one file (the WebAssembly) dominates that.
     let embedded: Vec<_> = thread::scope(|scope| {
         let workers: Vec<_> = files
@@ -68,7 +60,7 @@ fn main() {
             .enumerate()
             .map(|(index, (path, source))| {
                 let variants = &variants;
-                scope.spawn(move || embed(variants, index, path, source, built))
+                scope.spawn(move || embed(variants, index, path, source))
             })
             .collect();
         let join = |worker: thread::ScopedJoinHandle<_>| worker.join().expect("embed a file");
@@ -78,7 +70,7 @@ fn main() {
         let content_type = meta::content_type(path);
         writeln!(
             code,
-            "    Embedded {{ path: {path:?}, content_type: {content_type:?}, etag: {etag:?}, \
+            "    slskr::web::Embedded {{ path: {path:?}, content_type: {content_type:?}, etag: {etag:?}, \
              immutable: {immutable}, raw: include_bytes!({raw:?}), br: {br}, gzip: {gzip} }},",
             immutable = meta::is_hashed(path),
             raw = path_str(source),
@@ -97,12 +89,11 @@ fn embed(
     index: usize,
     path: &str,
     source: &Path,
-    built: bool,
 ) -> (String, Option<PathBuf>, Option<PathBuf>) {
     let bytes = fs::read(source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
     // index.html is rewritten for `web.url_base` at startup, so precompressing it is
     // pointless; it is small anyway.
-    let compress = built && path != "index.html" && meta::is_compressible(meta::content_type(path));
+    let compress = path != "index.html" && meta::is_compressible(meta::content_type(path));
     let (br, gzip) = compressed_variants(variants, index, &bytes, compress);
     (meta::etag(&bytes), br, gzip)
 }
@@ -152,7 +143,7 @@ fn compressed_variants(
     )
 }
 
-/// Without `embed-ui` only the placeholder page is embedded, which is never compressed.
+/// Without `embed-ui` nothing is embedded.
 #[cfg(not(feature = "embed-ui"))]
 fn compressed_variants(
     _: &Path,

@@ -1,3 +1,8 @@
+//! The whole daemon in its own process, driven over HTTP and the events WebSocket.
+//!
+//! A unit test rather than an integration test, which would need the library and the
+//! executable compiled again: the process is this test binary running only [`daemon`].
+
 use std::{
     net::{Ipv4Addr, TcpListener},
     process::Stdio,
@@ -16,6 +21,9 @@ use tokio_tungstenite::{
     connect_async,
     tungstenite::{Error as WsError, Message as WsMessage, client::IntoClientRequest},
 };
+
+/// Tells [`daemon`] its arguments, one per line.
+const ARGS: &str = "HTTP_SMOKE_ARGS";
 
 /// The web password chosen during first-run setup.
 const PASSWORD: &str = "smoke-secret";
@@ -45,6 +53,18 @@ async fn error(response: reqwest::Response, status: StatusCode) -> String {
     body["error"].as_str().expect("a JSON error").to_owned()
 }
 
+#[test]
+#[ignore = "the daemon process of daemon_http_smoke"]
+fn daemon() {
+    let Ok(args) = std::env::var(ARGS) else {
+        return;
+    };
+    let args = ["slskr"].into_iter().chain(args.lines());
+    let cli = crate::Cli::parse_from(args, |_| None).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(crate::run(cli, &[])).unwrap();
+}
+
 #[tokio::test]
 async fn daemon_http_smoke() {
     let data_dir = tempfile::tempdir().unwrap();
@@ -69,18 +89,20 @@ async fn daemon_http_smoke() {
     );
     std::fs::write(data_dir.path().join("slskr.toml"), &config).unwrap();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_slskr"));
+    let mut command = Command::new(std::env::current_exe().unwrap());
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"SLSKR_") {
             command.env_remove(name);
         }
     }
+    let args = format!(
+        "--no-connect\n--data-dir\n{}\n--web-dir\n{}",
+        data_dir.path().display(),
+        content_dir.display()
+    );
     let mut daemon = command
-        .arg("--no-connect")
-        .arg("--data-dir")
-        .arg(data_dir.path())
-        .arg("--web-dir")
-        .arg(&content_dir)
+        .args(["http_smoke::daemon", "--exact", "--ignored", "--nocapture"])
+        .env(ARGS, args)
         .kill_on_drop(true)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

@@ -32,10 +32,13 @@ use crate::{
     resolvers::AppResolvers,
     search, setup, shares,
     state::StateStore,
-    telemetry, transfers, users, web,
+    telemetry, transfers, users,
+    web::{self, WebSource},
 };
 
-pub async fn run(cli: Cli) -> Result<()> {
+/// Runs the daemon until it is told to stop. `embedded_ui` is the web UI compiled into the
+/// executable, served unless `--web-dir` names another; empty if there is none.
+pub async fn run(cli: Cli, embedded_ui: &'static [web::Embedded]) -> Result<()> {
     let data_dir = std::path::absolute(cli.data_dir.map_or_else(default_data_dir, Ok)?)?;
     let lock = lock_data_dir(&data_dir)?;
     let config_file = std::path::absolute(
@@ -54,6 +57,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             dir.display()
         );
     }
+    let web_ui = web_dir.map_or(WebSource::Embedded(embedded_ui), WebSource::Directory);
     let sources = Sources::from_env(data_dir.clone(), cli.no_connect)?;
     let options = ConfigStore::load(config_file.clone(), sources).await?;
     let listen = options.startup().web.listen;
@@ -61,7 +65,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         .await
         .with_context(|| format!("binding web.listen {listen}"))?;
 
-    let app = build(data_dir, config_file, web_dir, options).await?;
+    let app = build(data_dir, config_file, web_ui, options).await?;
 
     let address = tcp.local_addr()?;
     app.setup.listening_on(address);
@@ -141,21 +145,23 @@ pub async fn run(cli: Cli) -> Result<()> {
 async fn build(
     data_dir: PathBuf,
     config_file: PathBuf,
-    web_dir: Option<PathBuf>,
+    web_ui: WebSource,
     options: ConfigStore,
 ) -> Result<AppState> {
     let startup = options.startup();
-    let paths = Paths::new(data_dir, config_file, web_dir);
+    let paths = Paths::new(data_dir, config_file, web_ui);
     create_dirs(&paths, startup).await?;
     let bus = EventBus::new();
     let logs = logging::init(startup, &paths, bus.clone())?;
     warn_about_web_access(startup);
-    match &paths.web_dir {
-        Some(dir) => tracing::info!(dir = %dir.display(), "serving the web UI from a directory"),
-        None if !web::EMBEDDED => tracing::warn!(
+    match &paths.web_ui {
+        WebSource::Directory(dir) => {
+            tracing::info!(dir = %dir.display(), "serving the web UI from a directory")
+        }
+        WebSource::Embedded([]) => tracing::warn!(
             "this build does not include the web UI; build it with trunk and pass --web-dir, or rebuild with SLSKR_EMBED_UI"
         ),
-        None => {}
+        WebSource::Embedded(_) => {}
     }
     assemble(paths, options, bus, logs).await
 }
@@ -303,7 +309,7 @@ pub(crate) fn router(app: &AppState) -> Router {
     } else {
         endpoints.clone().nest(base, endpoints)
     };
-    router = router.merge(web::router(app.paths.web_dir.clone(), base));
+    router = router.merge(web::router(app.paths.web_ui.clone(), base));
     router = router.layer(axum::middleware::from_fn_with_state(
         app.auth.clone(),
         auth::refresh_session_cookie,
@@ -446,7 +452,7 @@ pub(crate) async fn test_app(
     let vars = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
     let sources = Sources::new(data_dir.into(), vars, false)?;
     let options = ConfigStore::load(config_file.clone(), sources).await?;
-    let paths = Paths::new(data_dir.into(), config_file, None);
+    let paths = Paths::new(data_dir.into(), config_file, WebSource::Embedded(&[]));
     create_dirs(&paths, options.startup()).await?;
     let bus = EventBus::new();
     let logs = logging::LogBuffer::new(bus.clone());

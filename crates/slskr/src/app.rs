@@ -43,6 +43,7 @@ use crate::{
     telemetry::TelemetryService,
     transfers::TransferService,
     users::UserService,
+    web::WebSource,
 };
 
 /// Filesystem locations resolved at startup.
@@ -56,17 +57,16 @@ pub struct Paths {
     pub db_dir: PathBuf,
     /// Log files (`{data_dir}/logs`).
     pub logs_dir: PathBuf,
-    /// Web UI directory from `--web-dir`; `None` serves the UI embedded in the binary.
-    pub web_dir: Option<PathBuf>,
+    pub web_ui: WebSource,
 }
 
 impl Paths {
-    pub fn new(data_dir: PathBuf, config_file: PathBuf, web_dir: Option<PathBuf>) -> Self {
+    pub fn new(data_dir: PathBuf, config_file: PathBuf, web_ui: WebSource) -> Self {
         Self {
             config_file,
             db_dir: data_dir.join("db"),
             logs_dir: data_dir.join("logs"),
-            web_dir,
+            web_ui,
             data_dir,
         }
     }

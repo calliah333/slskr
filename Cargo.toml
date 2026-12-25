@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/soulseek", "crates/slskr-types", "crates/slskr", "crates/slskr-web", "crates/repo-checks"]
-default-members = ["crates/soulseek", "crates/slskr-types", "crates/slskr", "crates/repo-checks"]
+members = ["crates/soulseek", "crates/slskr-types", "crates/slskr", "crates/slskr-bin", "crates/slskr-web", "crates/repo-checks"]
+default-members = ["crates/soulseek", "crates/slskr-types", "crates/slskr", "crates/slskr-bin", "crates/repo-checks"]
 
 [workspace.package]
 version = "0.7.0"
@@ -35,7 +35,7 @@ lto = "off"
 
 # The same level as the profile, but naming the package also applies it to build.rs, whose
 # brotli pass over the embedded UI is several times slower unoptimized.
-[profile.release.package.slskr]
+[profile.release.package.slskr-bin]
 opt-level = 3
 
 # Matching searches against shares is its hot loop. Without LTO, splitting it into codegen

@@ -36,7 +36,7 @@ async fn directory_spa_fallback_is_scoped_to_configured_base() {
     )
     .unwrap();
     std::fs::write(dir.path().join("LICENSE"), "license text").unwrap();
-    let app = router(Some(dir.path().to_owned()), "/client/");
+    let app = router(WebSource::Directory(dir.path().to_owned()), "/client/");
 
     let response = get(&app, "/client/route", &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -103,14 +103,14 @@ async fn directory_mode_does_not_follow_links_out_of_the_root() {
     std::fs::write(dir.path().join("index.html"), "<head></head>").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
-    let app = router(Some(dir.path().to_owned()), "/");
+    let app = router(WebSource::Directory(dir.path().to_owned()), "/");
     let response = get(&app, "/linked/secret.txt", &[]).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn embedded_index_is_rewritten_for_the_url_base() {
-    let app = router(None, "/client");
+    let app = router(WebSource::Embedded(&[]), "/client");
     let response = get(&app, "/client/searches", &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");

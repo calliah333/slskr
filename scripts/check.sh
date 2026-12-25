@@ -3,7 +3,8 @@
 # re-enters `nix develop` when the toolchain is not on PATH.
 #
 #   scripts/check.sh          format, clippy, all native tests, the wasm UI type check
-#   scripts/check.sh --ui     also build the UI with trunk (writes dist/)
+#   scripts/check.sh --ui     also build the executable (target/debug/slskr) and the UI
+#                             with trunk (writes dist/)
 #   scripts/check.sh --nix    also build the packaged binary with the embedded UI
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -36,6 +37,9 @@ trap 'kill "$wasm" 2>/dev/null || true; rm -f "$wasm_log"' EXIT
 # slskr-types (API.md tables) and repo-checks (UI, boundaries, docs, tracked files).
 export RUSTC_WORKSPACE_WRAPPER=clippy-driver CARGO_BUILD_WARNINGS=deny
 step cargo test --locked
+# The tests never compile the daemon library or executable without their test code, so only
+# this sees what nothing but a test uses.
+$ui && step cargo build --locked
 unset RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_WARNINGS
 
 printf '\n== cargo clippy -p slskr-web (wasm32)\n'

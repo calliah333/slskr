@@ -1,4 +1,4 @@
-//! Serves the web UI: the copy compiled into the binary (see `build.rs`), or a directory
+//! Serves the web UI: the copy compiled into the executable (see `slskr-bin`), or a directory
 //! given with `--web-dir` while working on the UI.
 //!
 //! Hashed asset names are cached for a year; `index.html` and other unhashed files are
@@ -11,7 +11,7 @@ mod meta;
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 use axum::{
@@ -24,32 +24,30 @@ use axum::{
 };
 use bytes::Bytes;
 
-/// One file compiled into the binary.
-struct Embedded {
-    path: &'static str,
-    content_type: &'static str,
-    etag: &'static str,
-    immutable: bool,
-    raw: &'static [u8],
-    br: Option<&'static [u8]>,
-    gzip: Option<&'static [u8]>,
+/// One UI file compiled into the executable.
+#[derive(Debug)]
+pub struct Embedded {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub etag: &'static str,
+    pub immutable: bool,
+    pub raw: &'static [u8],
+    pub br: Option<&'static [u8]>,
+    pub gzip: Option<&'static [u8]>,
 }
 
-mod generated {
-    use super::Embedded;
-    include!(concat!(env!("OUT_DIR"), "/web_ui.rs"));
+/// Where the web UI comes from.
+#[derive(Clone, Debug)]
+pub enum WebSource {
+    /// The files compiled into the executable. Without any, every page explains how to
+    /// build the UI.
+    Embedded(&'static [Embedded]),
+    /// `--web-dir`.
+    Directory(PathBuf),
 }
 
-/// Whether the web UI was compiled into this binary. Without it the binary serves a page
-/// explaining how to build the UI, unless `--web-dir` points at one.
-pub const EMBEDDED: bool = generated::BUILT;
-
-static FILES: LazyLock<HashMap<&'static str, &'static Embedded>> = LazyLock::new(|| {
-    generated::FILES
-        .iter()
-        .map(|file| (file.path, file))
-        .collect()
-});
+/// Served when no UI was embedded.
+const PLACEHOLDER: &str = include_str!("web/placeholder.html");
 
 /// A file ready to send.
 #[derive(Clone)]
@@ -99,24 +97,26 @@ enum Source {
     /// The embedded UI, with `index.html` rewritten for the URL base once.
     Embedded {
         index: Asset,
+        files: HashMap<&'static str, &'static Embedded>,
     },
     Directory(PathBuf),
 }
 
 /// Router for the UI under `url_base`. Mount it beside the API, never in front of it, so
 /// a missing route under `api/` can not turn into `index.html`.
-pub fn router(web_dir: Option<PathBuf>, url_base: &str) -> Router {
+pub fn router(source: WebSource, url_base: &str) -> Router {
     let base = normalize_base(url_base);
-    let source = match web_dir {
-        Some(dir) => Source::Directory(dir),
-        None => {
-            let file = FILES
-                .get("index.html")
-                .expect("index.html is always embedded");
-            let html = std::str::from_utf8(file.raw).expect("index.html is UTF-8");
+    let source = match source {
+        WebSource::Directory(dir) => Source::Directory(dir),
+        WebSource::Embedded(files) => {
+            let files: HashMap<_, _> = files.iter().map(|file| (file.path, file)).collect();
+            let html = files.get("index.html").map_or(PLACEHOLDER, |file| {
+                std::str::from_utf8(file.raw).expect("index.html is UTF-8")
+            });
             let body = Bytes::from(rewrite_index(html, &base));
             Source::Embedded {
                 index: Asset::from_bytes("index.html", body),
+                files,
             }
         }
     };
@@ -167,7 +167,7 @@ async fn serve_path(
 impl WebUi {
     async fn index(&self) -> Option<Asset> {
         match &self.0.source {
-            Source::Embedded { index } => Some(index.clone()),
+            Source::Embedded { index, .. } => Some(index.clone()),
             Source::Directory(root) => {
                 let bytes = read_under(root, "index.html").await?;
                 let html = String::from_utf8(bytes).ok()?;
@@ -182,7 +182,7 @@ impl WebUi {
             return self.index().await;
         }
         match &self.0.source {
-            Source::Embedded { .. } => FILES.get(path).map(|file| Asset::embedded(file)),
+            Source::Embedded { files, .. } => files.get(path).map(|file| Asset::embedded(file)),
             Source::Directory(root) => {
                 let bytes = read_under(root, path).await?;
                 Some(Asset::from_bytes(path, bytes.into()))

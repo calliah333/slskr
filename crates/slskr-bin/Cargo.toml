@@ -1,0 +1,32 @@
+[package]
+name = "slskr-bin"
+description = "The slskr executable: the daemon with the web UI embedded"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# Separate from the daemon library so that build.rs compresses the UI while the library
+# compiles, instead of before it. Without tests of its own, `cargo test` skips it.
+[[bin]]
+name = "slskr"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+slskr = { path = "../slskr" }
+anyhow = "1"
+tokio.workspace = true
+
+[features]
+# Precompress the UI named by SLSKR_EMBED_UI (brotli and gzip variants). Release builds
+# that embed the UI enable it; plain dev builds skip compiling the compressors.
+embed-ui = ["dep:brotli", "dep:flate2"]
+
+[build-dependencies]
+brotli = { version = "8", optional = true }
+flate2 = { version = "1", optional = true }
+sha2 = "0.10"

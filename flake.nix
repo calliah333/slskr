@@ -84,7 +84,8 @@
             cd $out/crates
             for crate in *; do mkdir $crate/src; touch $crate/src/lib.rs; done
             rm slskr-web/src/lib.rs
-            echo 'fn main() {}' | tee slskr/build.rs slskr/src/main.rs > slskr-web/src/main.rs
+            rm slskr-bin/src/lib.rs
+            echo 'fn main() {}' | tee slskr-bin/build.rs slskr-bin/src/main.rs > slskr-web/src/main.rs
           '';
 
           # The third-party crates of a package, compiled, so that a source change compiles
@@ -146,7 +147,7 @@
           daemonBuild = {
             cargoBuildFlags = [
               "-p"
-              "slskr"
+              "slskr-bin"
             ];
             buildFeatures = [ "embed-ui" ];
             # nixpkgs' cargo setup hook sets LIBSQLITE3_SYS_USE_PKG_CONFIG=1, so the package

@@ -10,6 +10,8 @@ pub mod db;
 pub mod events;
 pub mod files;
 pub mod http;
+#[cfg(test)]
+mod http_smoke;
 pub mod logging;
 pub mod messaging;
 pub mod profiling;

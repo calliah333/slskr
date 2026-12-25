@@ -9,6 +9,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+# Doc tests, which there are none of, would make `cargo test` compile the library a second
+# time without its unit tests.
+[lib]
+doctest = false
+
 [dependencies]
 soulseek.workspace = true
 slskr-types.workspace = true
@@ -50,13 +55,3 @@ tokio = { workspace = true, features = ["process", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
-
-[features]
-# Precompress the UI named by SLSKR_EMBED_UI (brotli and gzip variants). Release builds
-# that embed the UI enable it; plain dev builds skip compiling the compressors.
-embed-ui = ["dep:brotli", "dep:flate2"]
-
-[build-dependencies]
-brotli = { version = "8", optional = true }
-flate2 = { version = "1", optional = true }
-sha2 = "0.10"

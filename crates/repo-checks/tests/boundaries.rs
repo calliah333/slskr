@@ -60,7 +60,7 @@ fn api_types_stay_free_of_io() {
 fn crates_depend_in_one_direction() {
     // (crate, dependencies it must not have)
     let rules = [
-        ("soulseek", &["slskr", "slskr-types"][..]),
+        ("soulseek", &["slskr", "slskr-bin", "slskr-types"][..]),
         (
             "slskr-web",
             &["soulseek", "slskr", "tokio", "rusqlite", "axum"][..],
@@ -88,6 +88,7 @@ fn dates_use_jiff() {
         "soulseek",
         "slskr-types",
         "slskr",
+        "slskr-bin",
         "slskr-web",
         "repo-checks",
     ] {
